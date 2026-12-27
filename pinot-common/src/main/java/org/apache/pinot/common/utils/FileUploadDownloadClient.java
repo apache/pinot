@@ -1039,6 +1039,14 @@ public class FileUploadDownloadClient implements AutoCloseable {
     return _httpClient.downloadFile(uri, connectionRequestTimeoutMs, socketTimeoutMs, dest, authProvider, httpHeaders);
   }
 
+  /// Download a file without following redirects, using the configured transport and authentication.
+  public int downloadFileWithoutRedirects(URI uri, File dest, AuthProvider authProvider, List<Header> httpHeaders,
+      int connectionRequestTimeoutMs, int socketTimeoutMs)
+      throws IOException, HttpErrorStatusException {
+    return _httpClient.downloadFile(uri, connectionRequestTimeoutMs, socketTimeoutMs, dest, authProvider, httpHeaders,
+        false);
+  }
+
   /// Download and untar a file in a streamed way with rate limit
   ///
   /// @param uri URI
@@ -1073,6 +1081,14 @@ public class FileUploadDownloadClient implements AutoCloseable {
       throws IOException, HttpErrorStatusException {
     return _httpClient.downloadUntarFileStreamed(uri, connectionRequestTimeoutMs, socketTimeoutMs, dest, authProvider,
         httpHeaders, maxStreamRateInByte);
+  }
+
+  /// Streams and extracts a segment without following redirects.
+  public File downloadUntarFileStreamedWithoutRedirects(URI uri, File dest, AuthProvider authProvider,
+      List<Header> httpHeaders, long maxStreamRateInByte, int connectionRequestTimeoutMs, int socketTimeoutMs)
+      throws IOException, HttpErrorStatusException {
+    return _httpClient.downloadUntarFileStreamed(uri, connectionRequestTimeoutMs, socketTimeoutMs, dest, authProvider,
+        httpHeaders, maxStreamRateInByte, false);
   }
 
   /// Generate a param list with a table name attribute.

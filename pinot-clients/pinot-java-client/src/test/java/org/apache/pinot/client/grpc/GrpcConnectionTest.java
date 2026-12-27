@@ -56,6 +56,23 @@ public class GrpcConnectionTest {
     }
   }
 
+  @Test
+  public void testGetJsonResponseDrainsStreamAfterQueryException()
+      throws Exception {
+    RecordingBrokerStreamingQueryClient grpcQueryClient = new RecordingBrokerStreamingQueryClient();
+    try (GrpcConnection connection =
+        new GrpcConnection(new Properties(), new FixedBrokerSelector("localhost:8099"), grpcQueryClient)) {
+      Iterator<Broker.BrokerResponse> responses = List.of(Broker.BrokerResponse.newBuilder()
+          .setPayload(ByteString.copyFromUtf8("{\"exceptions\":[{\"errorCode\":500,\"message\":\"query failed\"}]}"))
+          .build(), Broker.BrokerResponse.getDefaultInstance()).iterator();
+      grpcQueryClient._queryResponses = responses;
+
+      Assert.assertEquals(connection.getJsonResponse("SELECT * FROM testTable", Map.of())
+          .get("exceptions").get(0).get("message").asText(), "query failed");
+      Assert.assertFalse(responses.hasNext());
+    }
+  }
+
   private static final class FixedBrokerSelector implements BrokerSelector {
     private final String _broker;
 
@@ -80,6 +97,7 @@ public class GrpcConnectionTest {
 
   private static final class RecordingBrokerStreamingQueryClient extends GrpcConnection.BrokerStreamingQueryClient {
     private final List<Broker.BrokerRequest> _submittedRequests = new ArrayList<>();
+    private Iterator<Broker.BrokerResponse> _queryResponses;
 
     private RecordingBrokerStreamingQueryClient() {
       super(new GrpcConfig(Map.of()));
@@ -89,6 +107,9 @@ public class GrpcConnectionTest {
     public Iterator<Broker.BrokerResponse> submit(String brokerHost, int brokerGrpcPort,
         Broker.BrokerRequest brokerRequest) {
       _submittedRequests.add(brokerRequest);
+      if (_queryResponses != null) {
+        return _queryResponses;
+      }
       return List.of(Broker.BrokerResponse.newBuilder()
           .setPayload(ByteString.copyFromUtf8("{}"))
           .build()).iterator();

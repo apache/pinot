@@ -18,9 +18,11 @@
  */
 package org.apache.pinot.segment.spi.index.reader;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.segment.spi.index.IndexReader;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
@@ -29,25 +31,23 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 /// Reader for json index.
 public interface JsonIndexReader extends IndexReader {
 
-  /// Returns the matching document ids for the given filter string.
+  /// Returns the ids of the documents matching the given filter string among the first `numDocs` documents, see
+  /// [IndexReader].
   ///
-  /// The returned bitmap MUST be treated as read-only. It may be a borrowed view backed by the index's underlying
-  /// (possibly memory-mapped) storage, so it is valid only while the segment/index is held open and must not be
-  /// mutated. Callers that need to mutate the result should first copy it via
-  /// [ImmutableRoaringBitmap#toMutableRoaringBitmap()]. Stock readers still return a freshly-allocated bitmap; an
-  /// mmap-backed reader may return the posting list directly to avoid a per-call copy.
-  ImmutableRoaringBitmap getMatchingDocIds(String filterString);
+  /// The returned bitmap can be a posting list backed by the (possibly memory-mapped) storage of the index, so it is
+  /// valid only while the segment is held open.
+  ImmutableRoaringBitmap getMatchingDocIds(String filterString, int numDocs);
 
-  /// Returns the matching document ids for the given filter context. See [#getMatchingDocIds(String)] for the
-  /// read-only borrowed-bitmap contract.
-  ImmutableRoaringBitmap getMatchingDocIds(Object filterCtx);
+  /// Returns the ids of the documents matching the given filter context among the first `numDocs` documents, see
+  /// [#getMatchingDocIds(String, int)].
+  ImmutableRoaringBitmap getMatchingDocIds(Object filterCtx, int numDocs);
 
-  /// Returns the matching document ids for the given filter. See [#getMatchingDocIds(String)] for the read-only
-  /// borrowed-bitmap contract.
+  /// Returns the ids of the documents matching the given filter among the first `numDocs` documents, see
+  /// [#getMatchingDocIds(String, int)].
   ///
   /// @param flatDocCountFilter predicate used to filter results based on number of matched flattened document
-  default ImmutableRoaringBitmap getMatchingDocIds(String documentFilter, String flatDocCountFilter) {
-    return getMatchingDocIds(documentFilter);
+  default ImmutableRoaringBitmap getMatchingDocIds(String documentFilter, String flatDocCountFilter, int numDocs) {
+    return getMatchingDocIds(documentFilter, numDocs);
   }
 
   /// For an array of docIds and context specific to a JSON key, returns the corresponding sv value for each docId.
@@ -68,22 +68,23 @@ public interface JsonIndexReader extends IndexReader {
   /// @return String\[\]\[\] where String\[i\] is the mv array for docIds\[i\]
   String[][] getValuesMV(int[] docIds, int length, Map<String, RoaringBitmap> matchingValueToFlattenedDocs);
 
-  /// For a JSON key, returns a Map from each value to the flattened docId posting list. This map should be used to
-  /// avoid reading and converting the posting list of flattened docIds to real docIds
-  Map<String, RoaringBitmap> getMatchingFlattenedDocsMap(String key, @Nullable String filterJsonString);
+  /// For a JSON key, returns a Map from each value to the flattened docId posting list, among the first `numDocs`
+  /// documents, see [IndexReader]. A value that none of them holds is left out. This map should be used to avoid
+  /// reading and converting the posting list of flattened docIds to real docIds
+  Map<String, RoaringBitmap> getMatchingFlattenedDocsMap(String key, @Nullable String filterJsonString, int numDocs);
 
   /// Converts the flattened docIds to real docIds using the map returned by getMatchingFlattenedDocsMap
   void convertFlattenedDocIdsToDocIds(Map<String, RoaringBitmap> flattenedDocIdsMap);
 
-  /// Returns only the distinct value strings for the given key that match the optional filter, without materializing
-  /// per-value posting list bitmaps or converting flattened doc IDs. This is significantly faster than
-  /// [#getMatchingFlattenedDocsMap] followed by [#convertFlattenedDocIdsToDocIds] when only the distinct
-  /// values are needed (e.g. fully-pushed-down DISTINCT queries).
+  /// Returns only the distinct value strings for the given key that match the optional filter among the first
+  /// `numDocs` documents, without materializing per-value posting list bitmaps or converting flattened doc IDs. This
+  /// is significantly faster than [#getMatchingFlattenedDocsMap] followed by [#convertFlattenedDocIdsToDocIds] when
+  /// only the distinct values are needed (e.g. fully-pushed-down DISTINCT queries).
   ///
   /// The default implementation delegates to [#getMatchingFlattenedDocsMap] and returns its key set.
   /// Implementations should override for better performance.
-  default Set<String> getMatchingDistinctValues(String key, @Nullable String filterJsonString) {
-    return getMatchingFlattenedDocsMap(key, filterJsonString).keySet();
+  default Set<String> getMatchingDistinctValues(String key, @Nullable String filterJsonString, int numDocs) {
+    return getMatchingFlattenedDocsMap(key, filterJsonString, numDocs).keySet();
   }
 
   /// Returns true if the given JSON path is indexed and can be used for index-based operations
@@ -92,5 +93,13 @@ public interface JsonIndexReader extends IndexReader {
   /// selective indexing returns true only for paths in invertedIndexConfigs.
   default boolean isPathIndexed(String jsonPath) {
     return true;
+  }
+
+  /// Returns the sub-index that answers each predicate of the given filter, as `(JSON path, sub-index)` pairs in filter
+  /// order, for EXPLAIN output, or null when the reader has no sub-indexes to report (the default). E.g. a composite
+  /// JSON index can report `($.city, fst)`. A path can repeat when several predicates use it.
+  @Nullable
+  default List<Pair<String, String>> explainSubIndexes(String filterString) {
+    return null;
   }
 }

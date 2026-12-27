@@ -30,8 +30,9 @@ import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.operator.dociditerators.AndDocIdIterator;
-import org.apache.pinot.core.operator.dociditerators.BitmapBasedDocIdIterator;
-import org.apache.pinot.core.operator.dociditerators.RangelessBitmapDocIdIterator;
+import org.apache.pinot.core.operator.dociditerators.BitmapDocIdIterator;
+import org.apache.pinot.core.operator.dociditerators.EmptyDocIdIterator;
+import org.apache.pinot.core.operator.dociditerators.RestrictedScanDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.ScanBasedDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.SortedDocIdIterator;
 import org.apache.pinot.core.util.SortedRangeIntersection;
@@ -45,17 +46,17 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 /// The AndBlockDocIdSet will construct the BlockDocIdIterator based on the BlockDocIdIterators from the child
 /// BlockDocIdSets:
 ///
-/// - When there are at least one index-base BlockDocIdIterator (SortedDocIdIterator or BitmapBasedDocIdIterator) and
-///   at least one ScanBasedDocIdIterator, or more than one index-based BlockDocIdIterator, merge them and construct a
-///   RangelessBitmapDocIdIterator from the merged document ids. If there is no remaining BlockDocIdIterator, directly
-///   return the merged RangelessBitmapDocIdIterator; otherwise, construct and return an AndDocIdIterator with the
-///   merged RangelessBitmapDocIdIterator and the remaining BlockDocIdIterators.
+/// - When there are at least one index-based BlockDocIdIterator (SortedDocIdIterator or BitmapDocIdIterator) and at
+///   least one ScanBasedDocIdIterator, or more than one index-based BlockDocIdIterator, merge them and construct a
+///   BitmapDocIdIterator from the merged document ids. If there is no remaining BlockDocIdIterator, directly return
+///   the merged BitmapDocIdIterator; otherwise, construct and return an AndDocIdIterator with the merged
+///   BitmapDocIdIterator and the remaining BlockDocIdIterators.
 /// - Otherwise, construct and return an AndDocIdIterator with all BlockDocIdIterators.
 public final class AndDocIdSet implements BlockDocIdSet {
   // Keep the scan based BlockDocIdSets to be accessed when collecting query execution stats
   private final AtomicReference<List<BlockDocIdSet>> _scanBasedDocIdSets = new AtomicReference<>();
   private final boolean _cardinalityBasedRankingForScan;
-  private final boolean _restrictionPushdownEnabled;
+  private final AndRestrictionPushdown _restrictionPushdown;
   private List<BlockDocIdSet> _docIdSets;
   private volatile long _numEntriesScannedInFilter;
 
@@ -64,33 +65,45 @@ public final class AndDocIdSet implements BlockDocIdSet {
     this(docIdSets, queryOptions, false);
   }
 
-  /// @param restrictionPushdownEnabled whether the matching document ids may be handed to the composite (AND/OR/NOT)
-  ///                                   children. Resolved once per query from the `andRestrictionPushdown` query
-  ///                                   option and the server default, see `QueryContext`.
+  /// @param restrictionPushdownEnabled `true` for [AndRestrictionPushdown#EAGER], `false` for
+  ///                                   [AndRestrictionPushdown#OFF]
   public AndDocIdSet(List<BlockDocIdSet> docIdSets, @Nullable Map<String, String> queryOptions,
       boolean restrictionPushdownEnabled) {
+    this(docIdSets, queryOptions, AndRestrictionPushdown.of(restrictionPushdownEnabled));
+  }
+
+  /// @param restrictionPushdown how the matching document ids are handed to the other children. Resolved once per
+  ///                            query from the `andRestrictionPushdownMode` query option and the server default, see
+  ///                            `QueryContext#getAndRestrictionPushdown()`. `null` means
+  ///                            [AndRestrictionPushdown#OFF]: a mocked `QueryContext` returns `null` where the
+  ///                            boolean it replaces returned `false`.
+  public AndDocIdSet(List<BlockDocIdSet> docIdSets, @Nullable Map<String, String> queryOptions,
+      @Nullable AndRestrictionPushdown restrictionPushdown) {
     _docIdSets = docIdSets;
     _cardinalityBasedRankingForScan =
         queryOptions != null && QueryOptionsUtils.isAndScanReorderingEnabled(queryOptions);
-    _restrictionPushdownEnabled = restrictionPushdownEnabled;
+    _restrictionPushdown = restrictionPushdown != null ? restrictionPushdown : AndRestrictionPushdown.OFF;
   }
 
   @Override
   public BlockDocIdIterator iterator() {
     List<BlockDocIdSet> docIdSets = _docIdSets;
     Preconditions.checkState(docIdSets != null, "iterator() called on an already consumed AndDocIdSet");
-    return buildIterator(docIdSets);
+    return buildIterator(docIdSets, true);
   }
 
-  /// Builds the iterator over the given children and consumes this DocIdSet. [#applyAnd] passes the children with
-  /// the candidate set prepended, which is why they are not read from `_docIdSets` here.
-  private BlockDocIdIterator buildIterator(List<BlockDocIdSet> docIdSets) {
+  /// Builds the iterator over the given children and consumes this DocIdSet. [#applyAnd] and [#restrictedIterator]
+  /// pass the children with the candidate set prepended, which is why they are not read from `_docIdSets` here.
+  ///
+  /// @param streamingAllowed whether the result may be a lazy iterator under the streaming push-down. [#applyAnd]
+  ///                         materializes its result anyway, so it does not stream.
+  private BlockDocIdIterator buildIterator(List<BlockDocIdSet> docIdSets, boolean streamingAllowed) {
     int numDocIdSets = docIdSets.size();
     // NOTE: Keep the order of BlockDocIdSets to preserve the order decided within FilterOperatorUtils.
     // TODO: Consider deciding the order based on the stats of BlockDocIdIterators
     BlockDocIdIterator[] allDocIdIterators = new BlockDocIdIterator[numDocIdSets];
     List<SortedDocIdIterator> sortedDocIdIterators = new ArrayList<>();
-    List<BitmapBasedDocIdIterator> bitmapBasedDocIdIterators = new ArrayList<>();
+    List<BitmapDocIdIterator> bitmapDocIdIterators = new ArrayList<>();
     List<ScanBasedDocIdIterator> scanBasedDocIdIterators = new ArrayList<>();
     List<BlockDocIdIterator> remainingDocIdIterators = new ArrayList<>();
     // Composite (AND/OR/NOT) children whose evaluation is deferred so that the merged index document ids can be
@@ -101,7 +114,7 @@ public final class AndDocIdSet implements BlockDocIdSet {
 
     for (int i = 0; i < numDocIdSets; i++) {
       BlockDocIdSet docIdSet = docIdSets.get(i);
-      if (_restrictionPushdownEnabled && docIdSet.isApplyAndDeferrable()) {
+      if (_restrictionPushdown.isEnabled() && docIdSet.isApplyAndDeferrable()) {
         // NOTE: Do not call iterator() here. That evaluates the whole subtree over the segment, which is exactly what
         //       the push-down below avoids.
         restrictableDocIdSets.add(docIdSet);
@@ -113,8 +126,8 @@ public final class AndDocIdSet implements BlockDocIdSet {
       if (docIdIterator instanceof SortedDocIdIterator) {
         sortedDocIdIterators.add((SortedDocIdIterator) docIdIterator);
         numEntriesScannedForNonScanBasedDocIdSets += docIdSet.getNumEntriesScannedInFilter();
-      } else if (docIdIterator instanceof BitmapBasedDocIdIterator) {
-        bitmapBasedDocIdIterators.add((BitmapBasedDocIdIterator) docIdIterator);
+      } else if (docIdIterator instanceof BitmapDocIdIterator) {
+        bitmapDocIdIterators.add((BitmapDocIdIterator) docIdIterator);
         numEntriesScannedForNonScanBasedDocIdSets += docIdSet.getNumEntriesScannedInFilter();
       } else if (docIdIterator instanceof ScanBasedDocIdIterator) {
         scanBasedDocIdIterators.add((ScanBasedDocIdIterator) docIdIterator);
@@ -134,7 +147,7 @@ public final class AndDocIdSet implements BlockDocIdSet {
 
     // evaluate the bitmaps in the order of the lowest matching num docIds comes first, so that we minimize the number
     // of containers (range) for comparison from the beginning, as will minimize the effort of bitmap AND application
-    bitmapBasedDocIdIterators.sort(Comparator.comparing(x -> x.getDocIds().getCardinality()));
+    bitmapDocIdIterators.sort(Comparator.comparing(x -> x.getDocIds().getCardinality()));
 
     // Evaluate the scan based operator with the highest cardinality coming first, this potentially reduce the range of
     // scanning from the beginning. Automatically place N/A cardinality column (negative infinity) to the back as we
@@ -147,18 +160,18 @@ public final class AndDocIdSet implements BlockDocIdSet {
     }
 
     int numSortedDocIdIterators = sortedDocIdIterators.size();
-    int numBitmapBasedDocIdIterators = bitmapBasedDocIdIterators.size();
+    int numBitmapDocIdIterators = bitmapDocIdIterators.size();
     int numScanBasedDocIdIterators = scanBasedDocIdIterators.size();
     int numRemainingDocIdIterators = remainingDocIdIterators.size();
     int numRestrictableDocIdSets = restrictableDocIdSets.size();
-    int numIndexBasedDocIdIterators = numSortedDocIdIterators + numBitmapBasedDocIdIterators;
+    int numIndexBasedDocIdIterators = numSortedDocIdIterators + numBitmapDocIdIterators;
     if ((numIndexBasedDocIdIterators > 0 && (numScanBasedDocIdIterators > 0 || numRestrictableDocIdSets > 0))
         || numIndexBasedDocIdIterators > 1) {
-      // When there are at least one index-base BlockDocIdIterator (SortedDocIdIterator or BitmapBasedDocIdIterator)
-      // and at least one ScanBasedDocIdIterator, or more than one index-based BlockDocIdIterator, merge them and
-      // construct a RangelessBitmapDocIdIterator from the merged document ids. If there is no remaining
-      // BlockDocIdIterator, directly return the merged RangelessBitmapDocIdIterator; otherwise, construct and return
-      // an AndDocIdIterator with the merged RangelessBitmapDocIdIterator and the remaining BlockDocIdIterators.
+      // When there are at least one index-based BlockDocIdIterator (SortedDocIdIterator or BitmapDocIdIterator) and
+      // at least one ScanBasedDocIdIterator, or more than one index-based BlockDocIdIterator, merge them and construct
+      // a BitmapDocIdIterator from the merged document ids. If there is no remaining BlockDocIdIterator, directly
+      // return the merged BitmapDocIdIterator; otherwise, construct and return an AndDocIdIterator with the merged
+      // BitmapDocIdIterator and the remaining BlockDocIdIterators.
 
       ImmutableRoaringBitmap docIds;
       if (numSortedDocIdIterators > 0) {
@@ -174,25 +187,29 @@ public final class AndDocIdSet implements BlockDocIdSet {
           docIdRanges = SortedRangeIntersection.intersectSortedRangeSets(docIdRangesList);
         }
         MutableRoaringBitmap mutableDocIds = RoaringBitmapUtils.fromInclusiveRanges(docIdRanges);
-        for (BitmapBasedDocIdIterator bitmapBasedDocIdIterator : bitmapBasedDocIdIterators) {
-          mutableDocIds.and(bitmapBasedDocIdIterator.getDocIds());
+        for (BitmapDocIdIterator bitmapDocIdIterator : bitmapDocIdIterators) {
+          mutableDocIds.and(bitmapDocIdIterator.getDocIds());
         }
         docIds = mutableDocIds;
       } else {
-        if (numBitmapBasedDocIdIterators == 1) {
-          docIds = bitmapBasedDocIdIterators.get(0).getDocIds();
+        if (numBitmapDocIdIterators == 1) {
+          docIds = bitmapDocIdIterators.get(0).getDocIds();
         } else {
           // NOTE: Intersect the two lowest-cardinality bitmaps (guaranteed by the sort above) into a fresh result
           //       with the static and(), which allocates only the intersection's containers, then intersect the
           //       remaining bitmaps into it in place (the intersection is usually much smaller than any operand).
           //       Inputs are never mutated.
           MutableRoaringBitmap mutableDocIds = ImmutableRoaringBitmap.and(
-              bitmapBasedDocIdIterators.get(0).getDocIds(), bitmapBasedDocIdIterators.get(1).getDocIds());
-          for (int i = 2; i < numBitmapBasedDocIdIterators; i++) {
-            mutableDocIds.and(bitmapBasedDocIdIterators.get(i).getDocIds());
+              bitmapDocIdIterators.get(0).getDocIds(), bitmapDocIdIterators.get(1).getDocIds());
+          for (int i = 2; i < numBitmapDocIdIterators; i++) {
+            mutableDocIds.and(bitmapDocIdIterators.get(i).getDocIds());
           }
           docIds = mutableDocIds;
         }
+      }
+      if (streamingAllowed && shouldStream(docIds, numScanBasedDocIdIterators, numRestrictableDocIdSets)) {
+        return buildStreamingIterator(docIds, scanBasedDocIdIterators, restrictableDocIdSets,
+            remainingDocIdIterators);
       }
       for (ScanBasedDocIdIterator scanBasedDocIdIterator : scanBasedDocIdIterators) {
         docIds = scanBasedDocIdIterator.applyAnd(docIds);
@@ -209,12 +226,12 @@ public final class AndDocIdSet implements BlockDocIdSet {
         }
         docIds = restrictableDocIdSets.get(i).applyAnd(docIds);
       }
-      RangelessBitmapDocIdIterator rangelessBitmapDocIdIterator = new RangelessBitmapDocIdIterator(docIds);
+      BitmapDocIdIterator mergedDocIdIterator = new BitmapDocIdIterator(docIds);
       if (numRemainingDocIdIterators == 0) {
-        return rangelessBitmapDocIdIterator;
+        return mergedDocIdIterator;
       } else {
         BlockDocIdIterator[] docIdIterators = new BlockDocIdIterator[numRemainingDocIdIterators + 1];
-        docIdIterators[0] = rangelessBitmapDocIdIterator;
+        docIdIterators[0] = mergedDocIdIterator;
         for (int i = 0; i < numRemainingDocIdIterators; i++) {
           docIdIterators[i + 1] = remainingDocIdIterators.get(i);
         }
@@ -231,6 +248,41 @@ public final class AndDocIdSet implements BlockDocIdSet {
       }
       return new AndDocIdIterator(allDocIdIterators);
     }
+  }
+
+  /// Returns whether to evaluate the scan and composite children lazily on `docIds`, the merged index document ids.
+  /// Only under [AndRestrictionPushdown.Strategy#STREAMING], only when there is something to evaluate lazily, and only
+  /// when the query can stop before reading every candidate: when it reads at least as many documents as there are
+  /// candidates, it reads them all, and the eager path is faster for that.
+  private boolean shouldStream(ImmutableRoaringBitmap docIds, int numScanBasedDocIdIterators,
+      int numRestrictableDocIdSets) {
+    return _restrictionPushdown.getStrategy() == AndRestrictionPushdown.Strategy.STREAMING
+        && (numScanBasedDocIdIterators > 0 || numRestrictableDocIdSets > 0)
+        && _restrictionPushdown.getMaxDocsToRead() < docIds.getCardinality();
+  }
+
+  /// Builds the lazy iterator: one [RestrictedScanDocIdIterator] applies the scan children, in order, to each chunk
+  /// of `docIds`; then come the composite children restricted to `docIds`; then the remaining iterators. Every child
+  /// only sees document ids within `docIds`, and no scan is ever driven through [BlockDocIdIterator#advance], which
+  /// would scan forward over documents outside `docIds`.
+  private static BlockDocIdIterator buildStreamingIterator(ImmutableRoaringBitmap docIds,
+      List<ScanBasedDocIdIterator> scanBasedDocIdIterators, List<BlockDocIdSet> restrictableDocIdSets,
+      List<BlockDocIdIterator> remainingDocIdIterators) {
+    List<BlockDocIdIterator> docIdIterators =
+        new ArrayList<>(1 + restrictableDocIdSets.size() + remainingDocIdIterators.size());
+    if (!scanBasedDocIdIterators.isEmpty()) {
+      docIdIterators.add(new RestrictedScanDocIdIterator(docIds.getIntIterator(), scanBasedDocIdIterators));
+    }
+    for (BlockDocIdSet restrictableDocIdSet : restrictableDocIdSets) {
+      docIdIterators.add(restrictableDocIdSet.restrictedIterator(docIds));
+    }
+    for (BlockDocIdIterator remainingDocIdIterator : remainingDocIdIterators) {
+      assert !(remainingDocIdIterator instanceof ScanBasedDocIdIterator)
+          : "A scan must not be driven through advance() under the streaming push-down";
+      docIdIterators.add(remainingDocIdIterator);
+    }
+    return docIdIterators.size() == 1 ? docIdIterators.get(0)
+        : new AndDocIdIterator(docIdIterators.toArray(new BlockDocIdIterator[0]));
   }
 
   @Override
@@ -271,13 +323,37 @@ public final class AndDocIdSet implements BlockDocIdSet {
       return new MutableRoaringBitmap();
     }
     List<BlockDocIdSet> docIdSetsWithCandidates = new ArrayList<>(docIdSets.size() + 1);
-    docIdSetsWithCandidates.add(RangelessBitmapDocIdSet.create(docIds));
+    docIdSetsWithCandidates.add(BitmapDocIdSet.create(docIds));
     docIdSetsWithCandidates.addAll(docIdSets);
-    BlockDocIdIterator docIdIterator = buildIterator(docIdSetsWithCandidates);
+    BlockDocIdIterator docIdIterator = buildIterator(docIdSetsWithCandidates, false);
     // buildIterator() returns the merged document ids directly whenever it has no lazy child left, which is the usual
     // case once the candidate set has forced the merge branch
-    return docIdIterator instanceof BitmapBasedDocIdIterator ? ((BitmapBasedDocIdIterator) docIdIterator).getDocIds()
+    return docIdIterator instanceof BitmapDocIdIterator bitmapDocIdIterator
+        ? bitmapDocIdIterator.getDocIds()
         : BlockDocIdSet.collect(docIdIterator);
+  }
+
+  /// Intersects this AND with the candidate set lazily, like [#applyAnd] but through [#buildIterator] with streaming
+  /// allowed. Under [AndRestrictionPushdown.Strategy#STREAMING], the scans are evaluated one chunk at a time; under
+  /// the other strategies, or when the query reads every candidate, the result is the eager one, wrapped in an
+  /// iterator.
+  @Override
+  public BlockDocIdIterator restrictedIterator(ImmutableRoaringBitmap docIds) {
+    List<BlockDocIdSet> docIdSets = _docIdSets;
+    Preconditions.checkState(docIdSets != null, "restrictedIterator() called on an already consumed AndDocIdSet");
+    if (docIds.isEmpty()) {
+      // No child is evaluated, so none of them will close its own iterator
+      for (BlockDocIdSet docIdSet : docIdSets) {
+        docIdSet.release();
+      }
+      _scanBasedDocIdSets.set(docIdSets);
+      _docIdSets = null;
+      return EmptyDocIdIterator.getInstance();
+    }
+    List<BlockDocIdSet> docIdSetsWithCandidates = new ArrayList<>(docIdSets.size() + 1);
+    docIdSetsWithCandidates.add(BitmapDocIdSet.create(docIds));
+    docIdSetsWithCandidates.addAll(docIdSets);
+    return buildIterator(docIdSetsWithCandidates, true);
   }
 
   @Override

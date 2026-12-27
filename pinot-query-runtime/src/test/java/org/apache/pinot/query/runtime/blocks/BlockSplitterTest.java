@@ -27,6 +27,7 @@ import org.apache.pinot.common.datablock.RowDataBlock;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.core.common.datablock.DataBlockBuilder;
 import org.apache.pinot.core.common.datablock.DataBlockTestUtils;
+import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -128,5 +129,18 @@ public class BlockSplitterTest {
         rowId++;
       }
     }
+  }
+
+  /// A block that fits in one chunk is returned as it is, so a projected view does not create its rows.
+  @Test
+  public void singleChunkKeepsTheBlock() {
+    DataSchema schema = new DataSchema(new String[]{"a", "b"}, new ColumnDataType[]{ColumnDataType.INT,
+        ColumnDataType.INT});
+    RowHeapDataBlock view = Mockito.spy(new RowHeapDataBlock(List.<Object[]>of(new Object[]{1, 2}), schema)
+        .project(new int[]{1}, new DataSchema(new String[]{"b"}, new ColumnDataType[]{ColumnDataType.INT})));
+    Iterator<? extends MseBlock.Data> splits = BlockSplitter.DEFAULT.split(view, 4 * 1024 * 1024);
+    Assert.assertSame(splits.next(), view);
+    Assert.assertFalse(splits.hasNext());
+    Mockito.verify(view, Mockito.never()).getRows();
   }
 }

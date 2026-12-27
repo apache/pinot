@@ -26,7 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.commons.io.FileUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.loader.SegmentPreProcessor;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
@@ -99,6 +99,22 @@ public class OpenStructPerKeyIndexReloadTest {
 
     assertTrue(hasIndex(segmentDir, CHILD, StandardIndexes.inverted()),
         "a reload must apply the key's index settings, the way it does for any other column");
+  }
+
+  @Test
+  public void testMappedMetadataDetectsMissingPerKeyIndex()
+      throws Exception {
+    File segmentDir = buildSegment("mappedReloadDetectsIndex", withoutPerKeyIndex());
+    try (SegmentLocalFSDirectory directory =
+        new SegmentLocalFSDirectory(segmentDir, new SegmentMetadataImpl(segmentDir), ReadMode.mmap)) {
+      directory.loadMappedMetadata();
+      assertTrue(directory.getSegmentMetadata().isMapped());
+      assertTrue(directory.getSegmentMetadata().getColumnMetadataFor(CHILD).isMaterializedChild());
+      try (SegmentPreProcessor preProcessor =
+          new SegmentPreProcessor(directory, indexLoadingConfig(withPerKeyInvertedIndex()))) {
+        assertTrue(preProcessor.needProcess(), "mapped child metadata must trigger the missing index reload");
+      }
+    }
   }
 
   /// A segment whose keys already carry what the config asks for must need no reprocessing, and a reload of one
@@ -353,8 +369,7 @@ public class OpenStructPerKeyIndexReloadTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig(osConfig), schema());
     config.setOutDir(new File(TMP_DIR, segmentName).getAbsolutePath());
     config.setSegmentName(segmentName);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
     driver.build();
     return driver.getOutputDirectory();
   }

@@ -29,6 +29,7 @@ import org.apache.pinot.spi.config.table.TenantConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.FileFormat;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.util.TestUtils;
 import org.intellij.lang.annotations.Language;
@@ -54,6 +55,7 @@ import static org.testng.Assert.assertTrue;
 ///    for the known loss in the legacy flat-binary / inorder format when a set op has more than two inputs.
 /// 4. The cluster-level config (`pinot.broker.mse.stream.stats`) activates stream mode
 ///    for all queries without a per-query option.
+/// 5. A failed query reports the error that made the broker cancel it, not the cancellation itself.
 ///
 /// **Why this class spins up its own cluster instead of using the shared suite cluster:**
 /// [#testClusterLevelConfigActivatesStreamMode] requires the broker to start with
@@ -404,6 +406,33 @@ public class StreamStatsReportingIntegrationTest extends BaseClusterIntegrationT
       }
     }
     return false;
+  }
+
+  /// When an opchain fails, the broker cancels every opchain of the query, and the cancellation errors race the real
+  /// error through the mailboxes. Here the leaf on the outer join's probe (left) side fails at once. The outer join
+  /// still builds from its right side, a self-join that emits up to the join row limit, so the real error waits unread
+  /// in the probe mailbox when the cancel arrives. The client must still get the real error, not
+  /// "Cancelled on: <server>".
+  @Test
+  public void testFailureIsNotHiddenByFanOutCancel()
+      throws Exception {
+    @Language("sql")
+    String sql = "SELECT a.AirlineID "
+        + "FROM (SELECT AirlineID FROM mytable WHERE CAST(Carrier AS INT) > 0) a "
+        + "JOIN (SELECT x.AirlineID FROM mytable x JOIN mytable y ON x.AirlineID = y.AirlineID) b "
+        + "ON a.AirlineID = b.AirlineID";
+    // BREAK stops the joins at the row limit without an error, so the right side is slow but cannot fail.
+    String queryOptions = STREAM_OPTION + ";" + CommonConstants.Broker.Request.QueryOptionKey.JOIN_OVERFLOW_MODE
+        + "=BREAK";
+    // Which error wins the race depends on timing, so run the query several times.
+    for (int i = 0; i < 5; i++) {
+      JsonNode response = postQueryWithOptions(sql, queryOptions);
+      assertTrue(hasExceptions(response), "Query should fail: " + response);
+      JsonNode exception = response.get("exceptions").get(0);
+      String message = exception.get("message").asText();
+      assertEquals(exception.get("errorCode").asInt(), QueryErrorCode.QUERY_EXECUTION.getId(), message);
+      assertTrue(message.contains("For input string"), message);
+    }
   }
 
   /// Verifies that the cluster-level config `pinot.broker.mse.stream.stats=true`

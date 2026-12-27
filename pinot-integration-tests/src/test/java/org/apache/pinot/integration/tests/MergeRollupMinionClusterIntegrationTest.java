@@ -45,9 +45,8 @@ import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManag
 import org.apache.pinot.controller.helix.core.minion.PinotTaskManager;
 import org.apache.pinot.controller.helix.core.minion.TaskSchedulingContext;
 import org.apache.pinot.core.common.MinionConstants;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
 import org.apache.pinot.spi.config.table.SegmentPartitionConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -336,8 +335,7 @@ public class MergeRollupMinionClusterIntegrationTest extends BaseClusterIntegrat
         segmentGeneratorConfig.setSegmentNamePostfix(segmentIndex + "_" + postfix);
 
         // Build the segment
-        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-        driver.init(segmentGeneratorConfig);
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig);
         driver.build();
 
         // Tar the segment

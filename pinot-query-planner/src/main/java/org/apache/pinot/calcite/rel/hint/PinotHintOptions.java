@@ -44,7 +44,15 @@ public class PinotHintOptions {
 
   public static class AggregateOptions {
     public static final String IS_PARTITIONED_BY_GROUP_BY_KEYS = "is_partitioned_by_group_by_keys";
+
+    /// Asks the leaf stage to return final results instead of intermediate results for aggregations, and the final
+    /// stage to merge the final results. Can be applied to aggregation and group-by queries where the aggregated values
+    /// are partitioned across the leaf stage workers, but the group keys (if any) are not. A leaf stage worker
+    /// finalizes the OFFLINE and REALTIME parts of a hybrid table separately, so the aggregated values must be
+    /// partitioned between them as well. Similar to the `serverReturnFinalResultKeyUnpartitioned` (group-by) and
+    /// `serverReturnFinalResult` (aggregation) query options of the single-stage engine.
     public static final String IS_LEAF_RETURN_FINAL_RESULT = "is_leaf_return_final_result";
+
     public static final String IS_SKIP_LEAF_STAGE_GROUP_BY = "is_skip_leaf_stage_group_by";
 
     /// Enables trimming of aggregation intermediate results by pushing down order by and limit,
@@ -59,7 +67,9 @@ public class PinotHintOptions {
     /// Throw an exception on reaching num_groups_limit instead of just setting a flag.
     public static final String ERROR_ON_NUM_GROUPS_LIMIT = "error_on_num_groups_limit";
 
-    /// Max number of keys produced by MSQE aggregation.
+    /// Max number of groups kept by an aggregate in the multi-stage engine, overriding the `numGroupsLimit` query
+    /// option and server config. Applies to both the leaf stage (per segment in the single-stage engine) and
+    /// intermediate stages.
     public static final String NUM_GROUPS_LIMIT = "num_groups_limit";
 
     public static final String MAX_INITIAL_RESULT_HOLDER_CAPACITY = "max_initial_result_holder_capacity";
@@ -127,8 +137,27 @@ public class PinotHintOptions {
     // "lookup" can be used when the right table is a dimension table replicated to all workers
     public static final String LOOKUP_JOIN_STRATEGY = "lookup";
 
+    /// How the rows of each side reach the workers of the join, see [DistributionType].
+    ///
+    /// The query fails unless the two types bring the rows that can match to the same worker and emit each result row
+    /// once. Only `local` is trusted: the planner cannot check that the data is laid out as the join needs it, so a
+    /// wrong hint silently returns missing or repeated rows.
+    ///
+    /// A join without its own `joinOptions` takes those of the nearest enclosing query that has them, including the
+    /// SEMI join of an `IN` subquery. A dynamic broadcast join therefore only takes the two types from a hint that
+    /// also sets [#JOIN_STRATEGY] to `dynamic_broadcast`. It ignores them unless the left type is `local` or not set,
+    /// and the right type is `broadcast` or `local`.
     public static final String LEFT_DISTRIBUTION_TYPE = "left_distribution_type";
     public static final String RIGHT_DISTRIBUTION_TYPE = "right_distribution_type";
+
+    /// Skips the check that the distribution types of the join can produce its rows, so a wrong hint silently returns
+    /// missing or repeated rows. A dynamic broadcast join then also takes `hash` and `random` as its right type. This
+    /// does not skip the check for a join with a side that holds the same rows of a replicated table on every worker,
+    /// nor the check of where the rows of a replicated table go, see [TableHintOptions#IS_REPLICATED].
+    public static final String SKIP_DISTRIBUTION_TYPE_VALIDATION = "skip_distribution_type_validation";
+
+    /// Keep consecutive broadcast inner joins in the same stage when the probe rows are already distributed.
+    public static final String FUSE_BROADCAST_JOINS = "fuse_broadcast_joins";
 
     /// Max rows allowed to build the right table hash collection.
     public static final String MAX_ROWS_IN_JOIN = "max_rows_in_join";
@@ -167,6 +196,10 @@ public class PinotHintOptions {
     @Nullable
     public static DistributionType getRightDistributionType(Map<String, String> joinHintOptions) {
       return DistributionType.fromHint(joinHintOptions.get(RIGHT_DISTRIBUTION_TYPE));
+    }
+
+    public static boolean isSkipDistributionTypeValidation(Map<String, String> joinHintOptions) {
+      return Boolean.parseBoolean(joinHintOptions.get(SKIP_DISTRIBUTION_TYPE_VALIDATION));
     }
 
     @Nullable
@@ -234,6 +267,27 @@ public class PinotHintOptions {
 
     /// Indicates whether the table is replicated across all workers. When table is replicated across all workers,
     /// we can execute the same query on all workers to achieve broadcast without network shuffle.
+    ///
+    /// Every worker that scans the table reads all its rows, which gives these rules:
+    /// - The rows can only be sent with distribution type `local` into a join that is not a lookup join. Any other use,
+    ///   such as returning the rows, would repeat each row once per worker, so it fails the query. The distribution
+    ///   type is never inferred from this hint. An `IN` subquery over the table therefore needs
+    ///   `joinOptions(join_strategy='dynamic_broadcast', right_distribution_type='local')`.
+    /// - The join treats the table like a `broadcast` side, so the other side cannot be whole on every worker too.
+    /// - A `GROUP BY` or `DISTINCT` over the table runs whole on each worker, without the
+    ///   [AggregateOptions#IS_PARTITIONED_BY_GROUP_BY_KEYS] hint. This does not apply to a hybrid table, or to one that
+    ///   an `IN` subquery filters differently on each worker. Each worker computes the groups on its own, so an
+    ///   aggregate that is randomized, like `PERCENTILEKLL`, or depends on the order of the rows, like `ARRAY_AGG` or
+    ///   `ANY_VALUE`, can differ between workers. A join or filter on such a value can then lose a row or match it more
+    ///   than once.
+    /// - The result of a filter, `UNNEST`, `GROUP BY` or `DISTINCT` over the table follows the same rules. If an `IN`
+    ///   subquery sends different values to each worker, the workers keep different rows, and the join treats the
+    ///   result like any other `local` side. A value sent to several workers keeps its rows on each of them.
     public static final String IS_REPLICATED = "is_replicated";
+
+    /// Returns whether the given table hint options declare the table replicated across all workers.
+    public static boolean isReplicated(Map<String, String> tableOptions) {
+      return Boolean.parseBoolean(tableOptions.get(IS_REPLICATED));
+    }
   }
 }

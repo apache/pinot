@@ -78,7 +78,7 @@ public class BenchmarkInvertedIndexDistinct {
   private int[] _forwardIndex;
 
   // -- Sorted index ranges: dictId -> [startDocId, endDocId] (inclusive)
-  // Simulates SortedIndexReader.getDocIds(dictId) which returns contiguous doc ranges
+  // Simulates SortedIndexReader.getDocIds(dictId, numDocs) which returns contiguous doc ranges
   private int[] _sortedRangeStarts;
   private int[] _sortedRangeEnds;
 

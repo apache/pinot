@@ -43,8 +43,8 @@ import org.apache.pinot.spi.utils.CommonConstants;
  * Also note that this is ONE of many combinations of algorithms and types that can be used
  * for an Https client. Clearly, more configurations are possible, and can be added as needed.
  *
- * This implementation verifies the server's certificate against a Certifying Authority (CA)
- * if verification is turned on AND X509 certificate of the CA is configured.
+ * With legacy ssl.* settings, server certificate verification uses ssl.server.ca-cert when configured
+ * and the JVM's default trust store otherwise, unless ssl.server.enable-verification is explicitly false.
  *
  * This implementation provides for optional configuration for key managers (where client certificate
  * is stored). If configured, the client will present its certificate to the server during TLS

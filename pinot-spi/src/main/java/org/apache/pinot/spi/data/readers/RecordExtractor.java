@@ -82,7 +82,9 @@ public interface RecordExtractor<T> extends Serializable {
   /// Initializes the extractor.
   ///
   /// @param fields the include list — only these fields are written to the output [GenericRow]. `null` or empty means
-  ///        extract every field present in the input record.
+  ///        extract every field present in the input record. The list can name fields that an input record does not
+  ///        have: such a field is left out of the row or set to `null`, never set to a default value, and does not
+  ///        fail the extraction.
   /// @param config format-specific configuration (e.g. Avro logical-type toggle, Thrift field-id map, CSV multi-value
   ///        delimiter). May be `null` for formats that don't need config.
   void init(@Nullable Set<String> fields, @Nullable RecordExtractorConfig config);

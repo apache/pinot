@@ -31,6 +31,7 @@ import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
+import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 
 
 public class ScanBasedFilterOperator extends BaseColumnFilterOperator {
@@ -38,6 +39,7 @@ public class ScanBasedFilterOperator extends BaseColumnFilterOperator {
 
   private final PredicateEvaluator _predicateEvaluator;
   private final int _batchSize;
+  private final boolean _skipNullsInScan;
 
   public ScanBasedFilterOperator(QueryContext queryContext, PredicateEvaluator predicateEvaluator,
       DataSource dataSource, int numDocs) {
@@ -46,12 +48,32 @@ public class ScanBasedFilterOperator extends BaseColumnFilterOperator {
 
   public ScanBasedFilterOperator(QueryContext queryContext, PredicateEvaluator predicateEvaluator,
       DataSource dataSource, int numDocs, int batchSize) {
+    this(queryContext, predicateEvaluator, dataSource, numDocs, batchSize, false);
+  }
+
+  /// @param skipNullsInScan whether the scan of a single-value column skips the null documents itself. The true
+  ///                        documents are then the matches of the scan alone, which a parent AND can restrict to its
+  ///                        own candidates. Otherwise they are an AND of the scan and the non-null documents, which a
+  ///                        parent AND restricts only with the AND restriction push-down.
+  public ScanBasedFilterOperator(QueryContext queryContext, PredicateEvaluator predicateEvaluator,
+      DataSource dataSource, int numDocs, int batchSize, boolean skipNullsInScan) {
     super(queryContext, dataSource, numDocs);
     _predicateEvaluator = predicateEvaluator;
     Preconditions.checkState(_dataSource.getForwardIndex() != null,
         "Forward index disabled for column: %s, scan based filtering not supported!",
         _dataSource.getDataSourceMetadata().getFieldSpec().getName());
     _batchSize = batchSize;
+    _skipNullsInScan = skipNullsInScan;
+  }
+
+  @Override
+  protected BlockDocIdSet getTrues() {
+    ImmutableRoaringBitmap nullBitmap = getNullBitmap();
+    if (_skipNullsInScan && nullBitmap != null && _dataSource.getDataSourceMetadata().isSingleValue()) {
+      return new SVScanDocIdSet(_predicateEvaluator, _dataSource, _numDocs, _batchSize,
+          _queryContext.getQueryOptions(), nullBitmap);
+    }
+    return super.getTrues();
   }
 
   @Override
@@ -74,7 +96,7 @@ public class ScanBasedFilterOperator extends BaseColumnFilterOperator {
   @Override
   public String toExplainString() {
     StringBuilder stringBuilder =
-        new StringBuilder(EXPLAIN_NAME).append("(operator:").append(_predicateEvaluator.getPredicateType());
+        new StringBuilder(EXPLAIN_NAME).append("(operator:").append(_predicateEvaluator.getPredicate().getType());
     stringBuilder.append(",predicate:").append(_predicateEvaluator.getPredicate().toString());
     return stringBuilder.append(')').toString();
   }
@@ -87,7 +109,7 @@ public class ScanBasedFilterOperator extends BaseColumnFilterOperator {
   @Override
   protected void explainAttributes(ExplainAttributeBuilder attributeBuilder) {
     super.explainAttributes(attributeBuilder);
-    attributeBuilder.putString("operator", _predicateEvaluator.getPredicateType().name());
+    attributeBuilder.putString("operator", _predicateEvaluator.getPredicate().getType().name());
     attributeBuilder.putString("predicate", _predicateEvaluator.getPredicate().toString());
   }
 

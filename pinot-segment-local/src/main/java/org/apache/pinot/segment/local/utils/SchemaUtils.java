@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.utils;
 
 import com.google.common.base.Preconditions;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -31,6 +32,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.evaluator.FunctionEvaluatorFactory;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.BuiltInVirtualColumnDefinitions;
+import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.DateTimeGranularitySpec;
@@ -82,11 +84,14 @@ public class SchemaUtils {
     // loading. New / updated schemas submitted via the controller REST API are blocked.
     // See https://github.com/apache/pinot/issues/2756 for the TimeFieldSpec deprecation plan.
     rejectDeprecatedTimeFieldSpec(schema);
+    rejectUnrecognizedColumnNameMode(schema, existingSchema);
     validateIngestionTransformVolatility(schema, existingSchema);
     for (TableConfig tableConfig : tableConfigs) {
       validateCompatibilityWithTableConfig(schema, tableConfig);
     }
     validate(schema, isIgnoreCase);
+    // Like the rejects above, only on paths that accept new or updated schemas, so servers never stop over aliases
+    schema.validateQueryNames(isIgnoreCase);
   }
 
   /// Validates that new or changed legacy schema-level transform functions are immutable. An exact transform on the
@@ -112,6 +117,20 @@ public class SchemaUtils {
         continue;
       }
       TableConfigUtils.validateIngestionTransformFunctionVolatility(transformFunction);
+    }
+  }
+
+  /// Rejects a `columnNameMode` this version does not recognize, such as a typo, which would otherwise silently act as
+  /// the default mode. Like the TimeFieldSpec reject, this belongs only on paths that accept new or updated schemas
+  /// (not on server-side table loading), so a schema written by a newer version still loads everywhere. The mode of
+  /// the stored schema is accepted unchanged, so that after a rollback such a schema can still be updated, for example
+  /// to add a column. Queries on it are rejected until the version that wrote it is back.
+  public static void rejectUnrecognizedColumnNameMode(Schema schema, @Nullable Schema existingSchema) {
+    String columnNameMode = schema.getUnrecognizedColumnNameMode();
+    if (columnNameMode != null && (existingSchema == null
+        || !columnNameMode.equals(existingSchema.getUnrecognizedColumnNameMode()))) {
+      throw new IllegalStateException("Unrecognized columnNameMode: '" + columnNameMode + "', supported values: "
+          + Arrays.toString(ColumnNameMode.values()));
     }
   }
 

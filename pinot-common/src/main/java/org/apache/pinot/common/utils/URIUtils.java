@@ -24,6 +24,8 @@ import java.net.URISyntaxException;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Map;
 import java.util.StringJoiner;
 import java.util.StringTokenizer;
@@ -88,6 +90,43 @@ public class URIUtils {
 
   public static String decode(String string) {
     return URLDecoder.decode(string, StandardCharsets.UTF_8);
+  }
+
+  /// Matches LocalPinotFS, which form-decodes the raw path, including '+'.
+  public static Path toLocalPath(URI uri) {
+    return new File(decode(uri.getRawPath())).toPath();
+  }
+
+  public static URI toLocalUri(Path path) {
+    return URI.create(path.toUri().toASCIIString().replace("+", "%2B"));
+  }
+
+  public static boolean isHttp(URI uri) {
+    return CommonConstants.HTTP_PROTOCOL.equalsIgnoreCase(uri.getScheme())
+        || CommonConstants.HTTPS_PROTOCOL.equalsIgnoreCase(uri.getScheme());
+  }
+
+  /// Immutable HTTP(S) origin with case-insensitive scheme and host and explicit default port.
+  public record HttpOrigin(String scheme, String host, int port) {
+    public HttpOrigin {
+      scheme = scheme.toLowerCase(Locale.ROOT);
+      host = host.toLowerCase(Locale.ROOT);
+      if (port == -1) {
+        port = CommonConstants.HTTPS_PROTOCOL.equals(scheme) ? 443 : 80;
+      }
+    }
+
+    public static boolean isValid(URI uri) {
+      return isHttp(uri) && uri.getHost() != null && uri.getRawUserInfo() == null && uri.getRawFragment() == null
+          && uri.getPort() != 0 && uri.getPort() <= 65535;
+    }
+
+    public static HttpOrigin from(URI uri) {
+      if (!isValid(uri)) {
+        throw new IllegalArgumentException("Invalid HTTP origin");
+      }
+      return new HttpOrigin(uri.getScheme(), uri.getHost(), uri.getPort());
+    }
   }
 
   /// Builds the URI using the schema, host, port, path and map of params.

@@ -21,7 +21,10 @@ package org.apache.pinot.query.runtime.plan.server;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
+import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.common.request.DataSource;
 import org.apache.pinot.common.request.Expression;
@@ -30,6 +33,7 @@ import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.query.parser.CalciteRexExpressionParser;
+import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.apache.pinot.query.planner.plannode.EnrichedJoinNode;
 import org.apache.pinot.query.planner.plannode.ExchangeNode;
@@ -38,6 +42,7 @@ import org.apache.pinot.query.planner.plannode.FilterNode;
 import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.PlanNodeVisitor;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
@@ -49,7 +54,7 @@ import org.apache.pinot.query.planner.plannode.ValueNode;
 import org.apache.pinot.query.planner.plannode.WindowNode;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.query.runtime.plan.pipeline.PipelineBreakerResult;
-import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 
 
@@ -70,42 +75,74 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
   @Override
   public Void visitAggregate(AggregateNode node, ServerPlanRequestContext context) {
     if (visit(node.getInputs().get(0), context)) {
-      PinotQuery pinotQuery = context.getPinotQuery();
-      List<Expression> groupByList = CalciteRexExpressionParser.convertInputRefs(node.getGroupKeys(), pinotQuery);
-      if (!groupByList.isEmpty()) {
-        pinotQuery.setGroupByList(groupByList);
-      }
-      /// GROUP BY GROUPING SETS / ROLLUP / CUBE: push the per-set row expansion down to the single-stage engine. The
-      /// per-set column-index lists are over groupByList (== node.getGroupKeys()), so they transfer directly. The
-      /// single-stage leaf expands each row across the sets and appends the synthetic $groupingId ordinal column; the
-      /// multi-stage final stage then groups on it (it is one of the group keys), keeping the grouping sets distinct.
-      if (node.isGroupingSets()) {
-        pinotQuery.setGroupingSets(node.getGroupingSets());
-      }
-      List<Expression> selectList = CalciteRexExpressionParser.convertAggregateList(groupByList, node.getAggCalls(),
-          node.getFilterArgs(), pinotQuery.getSelectList());
-      for (Expression expression : selectList) {
-        applyTimestampIndex(expression, pinotQuery);
-      }
-      pinotQuery.setSelectList(selectList);
-      if (node.getAggType() == AggregateNode.AggType.DIRECT) {
-        pinotQuery.putToQueryOptions(CommonConstants.Broker.Request.QueryOptionKey.SERVER_RETURN_FINAL_RESULT, "true");
-      } else if (node.isLeafReturnFinalResult()) {
-        pinotQuery.putToQueryOptions(
-            CommonConstants.Broker.Request.QueryOptionKey.SERVER_RETURN_FINAL_RESULT_KEY_UNPARTITIONED, "true");
-      }
-      int limit = node.getLimit();
-      if (limit > 0) {
-        List<RelFieldCollation> collations = node.getCollations();
-        if (!collations.isEmpty()) {
-          pinotQuery.setOrderByList(CalciteRexExpressionParser.convertOrderByList(collations, pinotQuery));
-        }
-        pinotQuery.setLimit(limit);
-      }
-      // There cannot be any more modification of PinotQuery post agg, thus this is the last one possible.
-      context.setLeafStageBoundaryNode(node);
+      applyAggregate(node, node.getGroupKeys(), node.getGroupingSets(), node.getAggCalls(), node.getFilterArgs(),
+          node.getAggType(), node.isLeafReturnFinalResult(), node.getCollations(), node.getLimit(), context);
     }
     return null;
+  }
+
+  /// Pushes the MV aggregate to the single-stage engine as a plain `GROUP BY` on its keys. The planner rewrote each
+  /// MV key to the array expression under the aggregate (the `ARRAY_TO_MV` call is gone), so the group-by list holds
+  /// the multi-value column or the array transform. The single-stage engine groups by each element of an MV key, which
+  /// is the MV aggregate semantics, and types the key with its single-value type, which matches the node schema.
+  ///
+  /// When the input already set the leaf boundary (for example a lookup join), the node is not pushed down. It then
+  /// runs above the boundary as an `MvAggregateOperator`.
+  @Override
+  public Void visitMvAggregate(MvAggregateNode node, ServerPlanRequestContext context) {
+    if (visit(node.getInputs().get(0), context)) {
+      applyAggregate(node, node.getGroupKeys(), List.of(), node.getAggCalls(), node.getFilterArgs(), node.getAggType(),
+          node.isLeafReturnFinalResult(), node.getCollations(), node.getLimit(), context);
+    }
+    return null;
+  }
+
+  /// Translates an aggregate into the group-by, select list, options, order and limit of the leaf [PinotQuery] and
+  /// sets the aggregate as the leaf boundary.
+  private void applyAggregate(PlanNode node, List<Integer> groupKeys, List<List<Integer>> groupingSets,
+      List<RexExpression.FunctionCall> aggCalls, List<Integer> filterArgs, AggregateNode.AggType aggType,
+      boolean leafReturnFinalResult, List<RelFieldCollation> collations, int limit,
+      ServerPlanRequestContext context) {
+    PinotQuery pinotQuery = context.getPinotQuery();
+    List<Expression> groupByList = CalciteRexExpressionParser.convertInputRefs(groupKeys, pinotQuery);
+    if (!groupByList.isEmpty()) {
+      pinotQuery.setGroupByList(groupByList);
+      String numGroupsLimit = getNumGroupsLimitHint(node.getNodeHint());
+      if (numGroupsLimit != null) {
+        pinotQuery.putToQueryOptions(QueryOptionKey.NUM_GROUPS_LIMIT, numGroupsLimit);
+      }
+    }
+    /// GROUP BY GROUPING SETS / ROLLUP / CUBE: push the per-set row expansion down to the single-stage engine. The
+    /// per-set column-index lists are over groupByList (== groupKeys), so they transfer directly. The
+    /// single-stage leaf expands each row across the sets and appends the synthetic $groupingId ordinal column; the
+    /// multi-stage final stage then groups on it (it is one of the group keys), keeping the grouping sets distinct.
+    if (!groupingSets.isEmpty()) {
+      pinotQuery.setGroupingSets(groupingSets);
+    }
+    List<Expression> selectList =
+        CalciteRexExpressionParser.convertAggregateList(groupByList, aggCalls, filterArgs, pinotQuery.getSelectList());
+    for (Expression expression : selectList) {
+      applyTimestampIndex(expression, pinotQuery);
+    }
+    pinotQuery.setSelectList(selectList);
+    if (aggType == AggregateNode.AggType.DIRECT) {
+      pinotQuery.putToQueryOptions(QueryOptionKey.SERVER_RETURN_FINAL_RESULT, "true");
+    } else if (leafReturnFinalResult) {
+      // SERVER_RETURN_FINAL_RESULT_KEY_UNPARTITIONED only applies to group-by queries.
+      if (groupByList.isEmpty()) {
+        pinotQuery.putToQueryOptions(QueryOptionKey.SERVER_RETURN_FINAL_RESULT, "true");
+      } else {
+        pinotQuery.putToQueryOptions(QueryOptionKey.SERVER_RETURN_FINAL_RESULT_KEY_UNPARTITIONED, "true");
+      }
+    }
+    if (limit > 0) {
+      if (!collations.isEmpty()) {
+        pinotQuery.setOrderByList(CalciteRexExpressionParser.convertOrderByList(collations, pinotQuery));
+      }
+      pinotQuery.setLimit(limit);
+    }
+    // There cannot be any more modification of PinotQuery post agg, thus this is the last one possible.
+    context.setLeafStageBoundaryNode(node);
   }
 
   @Override
@@ -136,8 +173,8 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
     if (visit(node.getInputs().get(0), context)) {
       PinotQuery pinotQuery = context.getPinotQuery();
       if (pinotQuery.getFilterExpression() == null) {
-        Expression expression = CalciteRexExpressionParser.toExpression(node.getCondition(),
-            pinotQuery.getSelectList());
+        Expression expression =
+            CalciteRexExpressionParser.toExpression(node.getCondition(), pinotQuery.getSelectList());
         applyTimestampIndex(expression, pinotQuery);
         pinotQuery.setFilterExpression(expression);
       } else {
@@ -219,8 +256,8 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
           if (rex.getType() == EnrichedJoinNode.FilterProjectRexType.FILTER) {
             // filter logic here
             if (pinotQuery.getFilterExpression() == null) {
-              Expression expression = CalciteRexExpressionParser.toExpression(rex.getFilter(),
-                  pinotQuery.getSelectList());
+              Expression expression =
+                  CalciteRexExpressionParser.toExpression(rex.getFilter(), pinotQuery.getSelectList());
               applyTimestampIndex(expression, pinotQuery);
               pinotQuery.setFilterExpression(expression);
             } else {
@@ -230,8 +267,7 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
           } else {
             // project logic here
             List<Expression> selectList =
-                CalciteRexExpressionParser.convertRexNodes(
-                    rex.getProjectAndResultSchema().getProject(),
+                CalciteRexExpressionParser.convertRexNodes(rex.getProjectAndResultSchema().getProject(),
                     pinotQuery.getSelectList());
             for (Expression expression : selectList) {
               applyTimestampIndex(expression, pinotQuery);
@@ -269,8 +305,8 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
   public Void visitProject(ProjectNode node, ServerPlanRequestContext context) {
     if (visit(node.getInputs().get(0), context)) {
       PinotQuery pinotQuery = context.getPinotQuery();
-      List<Expression> selectList = CalciteRexExpressionParser.convertRexNodes(node.getProjects(),
-          pinotQuery.getSelectList());
+      List<Expression> selectList =
+          CalciteRexExpressionParser.convertRexNodes(node.getProjects(), pinotQuery.getSelectList());
       for (Expression expression : selectList) {
         applyTimestampIndex(expression, pinotQuery);
       }
@@ -340,6 +376,15 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
   private boolean visit(PlanNode node, ServerPlanRequestContext context) {
     node.visit(this, context);
     return context.getLeafStageBoundaryNode() == null;
+  }
+
+  @Nullable
+  private static String getNumGroupsLimitHint(@Nullable PlanNode.NodeHint nodeHint) {
+    if (nodeHint == null) {
+      return null;
+    }
+    Map<String, String> aggregateOptions = nodeHint.getHintOptions().get(PinotHintOptions.AGGREGATE_HINT_OPTIONS);
+    return aggregateOptions != null ? aggregateOptions.get(PinotHintOptions.AggregateOptions.NUM_GROUPS_LIMIT) : null;
   }
 
   private void applyTimestampIndex(Expression expression, PinotQuery pinotQuery) {

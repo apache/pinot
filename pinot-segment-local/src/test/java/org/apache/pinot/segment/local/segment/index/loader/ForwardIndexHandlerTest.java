@@ -39,7 +39,7 @@ import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.segment.local.io.util.PinotDataBitSet;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.dictionary.DictionaryIndexType;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.InvertedIndexHandler;
 import org.apache.pinot.segment.local.segment.index.loader.invertedindex.RangeIndexHandler;
@@ -509,8 +509,7 @@ public class ForwardIndexHandlerTest {
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(createTableConfig(), SCHEMA);
     config.setOutDir(TEMP_DIR.getPath());
     config.setSegmentName(SEGMENT_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config, new GenericRowRecordReader(TEST_DATA));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(TEST_DATA));
     driver.build();
   }
 
@@ -1825,8 +1824,7 @@ public class ForwardIndexHandlerTest {
       SegmentGeneratorConfig config = new SegmentGeneratorConfig(rawTableConfig, schema);
       config.setOutDir(tempDir.getPath());
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, new GenericRowRecordReader(rows));
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
       driver.build();
       File segmentDir = new File(tempDir, segmentName);
 

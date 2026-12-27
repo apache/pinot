@@ -174,7 +174,9 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   private static final RetryPolicy DEFAULT_RETRY_POLICY = RetryPolicies.exponentialBackoffRetryPolicy(10, 1000L, 1.2f);
   public static final String COMMITTING_SEGMENTS = "committingSegments";
   private static final int STARTING_SEQUENCE_NUMBER = 0; // Initial sequence number for new table segments
-  private static final String METADATA_EVENT_NOTIFIER_PREFIX = "metadata.event.notifier";
+  // Not imported: the controller's own Constants class is already imported here.
+  private static final String METADATA_TAR_GZ_FILE_EXT =
+      org.apache.pinot.spi.ingestion.batch.spec.Constants.METADATA_TAR_GZ_FILE_EXT;
 
   // Max time to wait for all LLC segments to complete committing their metadata while stopping the controller.
   private static final long MAX_LLC_SEGMENT_METADATA_COMMIT_TIME_MILLIS = 30_000L;
@@ -230,9 +232,8 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     _clusterName = helixResourceManager.getHelixClusterName();
     _controllerConf = controllerConf;
     _controllerMetrics = controllerMetrics;
-    _metadataEventNotifierFactory =
-        MetadataEventNotifierFactory.loadFactory(controllerConf.subset(METADATA_EVENT_NOTIFIER_PREFIX),
-            helixResourceManager);
+    _metadataEventNotifierFactory = MetadataEventNotifierFactory.loadFactory(
+        controllerConf.subset(CommonConstants.Minion.METADATA_EVENT_OBSERVER_PREFIX), helixResourceManager);
     _flushThresholdUpdateManager = new FlushThresholdUpdateManager();
 
     _isDeepStoreLLCSegmentUploadRetryEnabled = controllerConf.isDeepStoreRetryUploadLLCSegmentEnabled();
@@ -394,13 +395,11 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     int numPartitionGroups = getPartitionCountForRouting(streamMetadataList);
     int numReplicas = getNumReplicas(tableConfig, instancePartitions);
 
-    SegmentAssignment segmentAssignment =
-        SegmentAssignmentFactory.getSegmentAssignment(_helixManager, tableConfig, _controllerMetrics);
+    SegmentAssignment segmentAssignment = SegmentAssignmentFactory.getSegmentAssignment(_helixManager, tableConfig);
     Map<InstancePartitionsType, InstancePartitions> instancePartitionsMap =
         Map.of(InstancePartitionsType.CONSUMING, instancePartitions);
 
     long currentTimeMs = getCurrentTimeMs();
-    Map<String, Map<String, String>> instanceStatesMap = idealState.getRecord().getMapFields();
     for (StreamMetadata streamMetadata : streamMetadataList) {
       StreamConfig streamConfig = streamMetadata.getStreamConfig();
       for (PartitionGroupMetadata metadata : streamMetadata.getPartitionGroupMetadataList()) {
@@ -409,7 +408,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         String segmentName =
             setupNewPartitionGroup(tableConfig, streamConfig, metadata, sequenceNumber, currentTimeMs,
                 instancePartitions, numPartitionGroups, numReplicas);
-        updateInstanceStatesForNewConsumingSegment(instanceStatesMap, null, segmentName, segmentAssignment,
+        updateInstanceStatesForNewConsumingSegment(idealState, null, segmentName, segmentAssignment,
             instancePartitionsMap);
       }
     }
@@ -602,11 +601,14 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     URI tableDirURI = URIUtils.getUri(_controllerConf.getDataDir(), rawTableName);
     PinotFS pinotFS = PinotFSFactory.create(tableDirURI.getScheme());
     String uriToMoveTo = moveSegmentFile(rawTableName, segmentName, segmentLocation, pinotFS);
+    moveMetadataTarFile(realtimeTableName, rawTableName, segmentName,
+        committingSegmentDescriptor.getMetadataTarLocation(), pinotFS);
 
     if (!isTmpSegmentAsyncDeletionEnabled()) {
       try {
         for (String uri : pinotFS.listFiles(tableDirURI, false)) {
-          if (uri.contains(SegmentCompletionUtils.getTmpSegmentNamePrefix(segmentName))) {
+          if (uri.contains(SegmentCompletionUtils.getTmpSegmentNamePrefix(segmentName))
+              || uri.contains(SegmentCompletionUtils.getTmpSegmentNamePrefix(segmentName + METADATA_TAR_GZ_FILE_EXT))) {
             LOGGER.warn("Deleting temporary segment file: {}", uri);
             Preconditions.checkState(pinotFS.delete(new URI(uri), true), "Failed to delete file: %s", uri);
           }
@@ -621,6 +623,51 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   private boolean isPeerUrl(String segmentLocation) {
     return segmentLocation.regionMatches(true, 0, CommonConstants.Segment.PEER_SEGMENT_DOWNLOAD_SCHEME, 0,
         CommonConstants.Segment.PEER_SEGMENT_DOWNLOAD_SCHEME.length());
+  }
+
+  /// Moves the metadata sidecar the server uploaded under a tmp name to `<segment>.metadata.tar.gz`, like
+  /// [#moveSegmentFile] does for the segment file. Best effort: a failure is logged and counted, and never fails the
+  /// commit.
+  private void moveMetadataTarFile(String realtimeTableName, String rawTableName, String segmentName,
+      @Nullable String metadataTarLocation, PinotFS pinotFS) {
+    if (metadataTarLocation == null) {
+      return;
+    }
+    URI uriToMoveTo = createSegmentPath(rawTableName, segmentName + METADATA_TAR_GZ_FILE_EXT);
+    try {
+      if (pinotFS.move(URIUtils.getUri(metadataTarLocation), uriToMoveTo, true)) {
+        LOGGER.info("Moved metadata tar of segment: {} from: {} to: {}", segmentName, metadataTarLocation,
+            uriToMoveTo);
+        return;
+      }
+      LOGGER.warn("Failed to move metadata tar of segment: {} from: {} to: {}", segmentName, metadataTarLocation,
+          uriToMoveTo);
+    } catch (Exception e) {
+      LOGGER.warn("Caught exception while moving metadata tar of segment: {} from: {} to: {}", segmentName,
+          metadataTarLocation, uriToMoveTo, e);
+    }
+    _controllerMetrics.addMeteredTableValue(realtimeTableName, ControllerMeter.REALTIME_METADATA_TAR_MOVE_FAILURE,
+        1L);
+  }
+
+  /// Drops the sidecar of a segment that is about to be replaced, so a sidecar only ever describes the segment file
+  /// next to it. Unlike sidecar publication this is not best effort: if the previous sidecar cannot be ruled out, the
+  /// replace fails and is retried.
+  private void deleteMetadataTarFile(String rawTableName, String segmentName, PinotFS pinotFS)
+      throws IOException {
+    URI metadataTarUri = createSegmentPath(rawTableName, segmentName + METADATA_TAR_GZ_FILE_EXT);
+    try {
+      if (pinotFS.exists(metadataTarUri) && !pinotFS.delete(metadataTarUri, true)) {
+        throw new IOException("Failed to delete previous metadata tar of segment: " + segmentName + " at: "
+            + metadataTarUri);
+      }
+    } catch (Exception e) {
+      LOGGER.warn("Cannot invalidate previous metadata tar of segment: {} at: {}", segmentName, metadataTarUri, e);
+      _controllerMetrics.addMeteredTableValue(TableNameBuilder.REALTIME.tableNameWithType(rawTableName),
+          ControllerMeter.REALTIME_METADATA_TAR_INVALIDATE_FAILURE, 1L);
+      throw new IOException("Failed to invalidate previous metadata tar of segment: " + segmentName + " at: "
+          + metadataTarUri, e);
+    }
   }
 
   /// This method is invoked after the realtime segment is uploaded but before a response is sent to the server.
@@ -674,9 +721,16 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
 
     // Step-2: Create new segment metadata if needed
     long startTimeNs2 = System.nanoTime();
+    // Other attempts of the same commit start might have created the new segment already, even several ones when
+    // attempts on 2 controllers overlap. Find them before deciding whether the partition still needs a new segment, so
+    // that the unused ones can be removed.
+    List<String> newSegmentsOfEarlierAttempts =
+        resumed ? findNewSegmentsOfEarlierAttempts(realtimeTableName, new LLCSegmentName(committingSegmentName))
+            : List.of();
     String newConsumingSegmentName =
         createNewSegmentMetadata(tableConfig, committingSegmentDescriptor, committingSegmentZKMetadata,
-            instancePartitions, toCommitting, resumed);
+            instancePartitions, toCommitting,
+            newSegmentsOfEarlierAttempts.isEmpty() ? null : newSegmentsOfEarlierAttempts.get(0));
 
     preProcessCommitIdealStateUpdate();
 
@@ -708,17 +762,20 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     }
 
     Map<String, Map<String, String>> instanceStatesMapAfterStep3 = idealState.getRecord().getMapFields();
-    boolean newConsumingSegmentInIdealState = false;
+    boolean newConsumingSegmentInIdealState =
+        newConsumingSegmentName != null && instanceStatesMapAfterStep3.containsKey(newConsumingSegmentName);
+    // The committing segment is ONLINE now, so no attempt of the commit can add a new segment that is not in the
+    // IdealState anymore. Remove their ZK metadata so that RealtimeSegmentValidationManager does not add them either.
+    Set<String> unusedNewSegments = new HashSet<>(newSegmentsOfEarlierAttempts);
     if (newConsumingSegmentName != null) {
-      newConsumingSegmentInIdealState = instanceStatesMapAfterStep3.containsKey(newConsumingSegmentName);
-      if (!newConsumingSegmentInIdealState) {
-        LOGGER.info(
-            "Cleaning up segment ZK metadata for new consuming segment {} of table {} because it was not added to "
-                + "IdealState. This can happen when table/topic consumption is paused.",
-            newConsumingSegmentName, realtimeTableName);
-        removeSegmentZKMetadataBestEffort(realtimeTableName, newConsumingSegmentName);
-        newConsumingSegmentName = null;
-      }
+      unusedNewSegments.add(newConsumingSegmentName);
+    }
+    unusedNewSegments.removeIf(instanceStatesMapAfterStep3::containsKey);
+    if (!unusedNewSegments.isEmpty()) {
+      removeUnusedNewSegmentsZKMetadata(realtimeTableName, unusedNewSegments);
+    }
+    if (!newConsumingSegmentInIdealState) {
+      newConsumingSegmentName = null;
     }
 
     long endTimeNs = System.nanoTime();
@@ -849,7 +906,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return true;
   }
 
-  /// Returns the new segment created by an earlier attempt of a resumed commit start, or `null` if there is none.
+  /// Returns the new segments created by earlier attempts of a resumed commit start, oldest first.
   ///
   /// The new segment is named after its creation time with minute granularity, and is created between step 1 of the
   /// first attempt (the modification time of the committing segment ZK metadata) and now, which is bounded by the max
@@ -857,29 +914,34 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   /// clock differences between controllers and ZK. This relies on nothing rewriting the committing segment ZK metadata
   /// while it stays COMMITTING, as a later modification time would skip the minutes in which the new segment was
   /// created.
-  @Nullable
-  private String findNewSegmentOfEarlierAttempt(String realtimeTableName, LLCSegmentName committingLLCSegment) {
+  private List<String> findNewSegmentsOfEarlierAttempts(String realtimeTableName,
+      LLCSegmentName committingLLCSegment) {
     Stat stat = new Stat();
     getSegmentZKMetadata(realtimeTableName, committingLLCSegment.getSegmentName(), stat);
     long oneMinuteMs = TimeUnit.MINUTES.toMillis(1);
     long startTimeMs = Math.floorDiv(stat.getMtime(), oneMinuteMs) * oneMinuteMs - oneMinuteMs;
     long endTimeMs = Math.floorDiv(getCurrentTimeMs(), oneMinuteMs) * oneMinuteMs + oneMinuteMs;
+    List<String> newSegments = new ArrayList<>();
     for (long timeMs = startTimeMs; timeMs <= endTimeMs; timeMs += oneMinuteMs) {
       String segmentName = new LLCSegmentName(committingLLCSegment.getTableName(),
           committingLLCSegment.getPartitionGroupId(), committingLLCSegment.getSequenceNumber() + 1,
           timeMs).getSegmentName();
       if (segmentZKMetadataExists(realtimeTableName, segmentName)) {
-        return segmentName;
+        newSegments.add(segmentName);
       }
     }
-    return null;
+    return newSegments;
   }
 
   // Step 2: Create new segment metadata
+
+  /// Returns the new consuming segment of the partition of the committing segment, or `null` if the partition is no
+  /// longer in the stream, or the table/topic is paused. Uses `newSegmentOfEarlierAttempt` if not `null`, and creates
+  /// the new segment ZK metadata otherwise.
   @Nullable
   private String createNewSegmentMetadata(TableConfig tableConfig,
       CommittingSegmentDescriptor committingSegmentDescriptor, SegmentZKMetadata committingSegmentZKMetadata,
-      InstancePartitions instancePartitions, boolean createIfAbsent, boolean resumed) {
+      InstancePartitions instancePartitions, boolean createIfAbsent, @Nullable String newSegmentOfEarlierAttempt) {
     String committingSegmentName = committingSegmentDescriptor.getSegmentName();
 
     String realtimeTableName = tableConfig.getTableName();
@@ -905,14 +967,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
             + "paused.", committingSegmentName);
         return null;
       }
-      // Another attempt of the same commit start might have created the new segment already, and the segment might be
-      // consuming or even committed, so never overwrite its ZK metadata
-      if (resumed) {
-        String existingNewSegmentName = findNewSegmentOfEarlierAttempt(realtimeTableName, committingLLCSegment);
-        if (existingNewSegmentName != null) {
-          LOGGER.info("Using existing segment metadata for new segment: {}", existingNewSegmentName);
-          return existingNewSegmentName;
-        }
+      // The new segment of an earlier attempt might be consuming or even committed, so never overwrite its ZK metadata
+      if (newSegmentOfEarlierAttempt != null) {
+        LOGGER.info("Using existing segment metadata for new segment: {}", newSegmentOfEarlierAttempt);
+        return newSegmentOfEarlierAttempt;
       }
       String rawTableName = TableNameBuilder.extractRawTableName(realtimeTableName);
       long newSegmentCreationTimeMs = getCurrentTimeMs();
@@ -942,6 +1000,27 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
               + "found in upstream metadata.", committingSegmentName, committingSegmentPartitionGroupId);
     }
     return newConsumingSegmentName;
+  }
+
+  /// Removes the ZK metadata of new segments that are not added to the IdealState, e.g. when table/topic consumption is
+  /// paused, or the partition is no longer in the stream. The removal is fenced against concurrent IdealState updates
+  /// that add one of them, e.g. by RealtimeSegmentValidationManager (see
+  /// PinotHelixResourceManager#removeInProgressSegmentsZKMetadataNotInIdealState).
+  @VisibleForTesting
+  void removeUnusedNewSegmentsZKMetadata(String realtimeTableName, Set<String> segmentNames) {
+    LOGGER.info("Cleaning up segment ZK metadata for new segments: {} of table: {} which are not in the IdealState",
+        segmentNames, realtimeTableName);
+    try {
+      Set<String> removedSegments =
+          _helixResourceManager.removeInProgressSegmentsZKMetadataNotInIdealState(realtimeTableName, segmentNames);
+      if (removedSegments.size() < segmentNames.size()) {
+        LOGGER.info("Removed segment ZK metadata for segments: {} of table: {}, the others were added to the "
+            + "IdealState or removed concurrently", removedSegments, realtimeTableName);
+      }
+    } catch (Exception e) {
+      LOGGER.warn("Caught exception while removing segment ZK metadata for segments: {} of table: {}", segmentNames,
+          realtimeTableName, e);
+    }
   }
 
   private void removeSegmentZKMetadataBestEffort(String realtimeTableName, String segmentName) {
@@ -1031,8 +1110,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   private IdealState updateIdealStateForSegments(TableConfig tableConfig, String committingSegmentName,
       String newConsumingSegmentName, InstancePartitions instancePartitions) {
 
-    SegmentAssignment segmentAssignment =
-        SegmentAssignmentFactory.getSegmentAssignment(_helixManager, tableConfig, _controllerMetrics);
+    SegmentAssignment segmentAssignment = SegmentAssignmentFactory.getSegmentAssignment(_helixManager, tableConfig);
     Map<InstancePartitionsType, InstancePartitions> instancePartitionsMap =
         Map.of(InstancePartitionsType.CONSUMING, instancePartitions);
 
@@ -1690,7 +1768,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
             realtimeTableName, committingSegmentName);
         return idealState;
       }
-      updateInstanceStatesForNewConsumingSegment(idealState.getRecord().getMapFields(), committingSegmentName,
+      updateInstanceStatesForNewConsumingSegment(idealState, committingSegmentName,
           isTablePaused(idealState) || isTopicPaused(idealState, committingSegmentName), newSegmentName,
           segmentAssignment, instancePartitionsMap);
       return idealState;
@@ -1759,16 +1837,17 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   }
 
   @VisibleForTesting
-  void updateInstanceStatesForNewConsumingSegment(Map<String, Map<String, String>> instanceStatesMap,
-      @Nullable String committingSegmentName, @Nullable String newSegmentName, SegmentAssignment segmentAssignment,
+  void updateInstanceStatesForNewConsumingSegment(IdealState idealState, @Nullable String committingSegmentName,
+      @Nullable String newSegmentName, SegmentAssignment segmentAssignment,
       Map<InstancePartitionsType, InstancePartitions> instancePartitionsMap) {
-    updateInstanceStatesForNewConsumingSegment(instanceStatesMap, committingSegmentName, false, newSegmentName,
+    updateInstanceStatesForNewConsumingSegment(idealState, committingSegmentName, false, newSegmentName,
         segmentAssignment, instancePartitionsMap);
   }
 
-  private void updateInstanceStatesForNewConsumingSegment(Map<String, Map<String, String>> instanceStatesMap,
+  private void updateInstanceStatesForNewConsumingSegment(IdealState idealState,
       @Nullable String committingSegmentName, boolean isTableOrTopicPaused, @Nullable String newSegmentName,
       SegmentAssignment segmentAssignment, Map<InstancePartitionsType, InstancePartitions> instancePartitionsMap) {
+    Map<String, Map<String, String>> instanceStatesMap = idealState.getRecord().getMapFields();
     if (committingSegmentName != null) {
       // Change committing segment state to ONLINE
       Map<String, String> committingSegmentInstanceStateMap = instanceStatesMap.get(committingSegmentName);
@@ -1809,7 +1888,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       }
       // Assign instances to the new segment and add instances as state CONSUMING
       List<String> instancesAssigned =
-          segmentAssignment.assignSegment(newSegmentName, instanceStatesMap, instancePartitionsMap);
+          segmentAssignment.assignSegment(newSegmentName, idealState, instancePartitionsMap);
       instanceStatesMap.put(newSegmentName,
           SegmentAssignmentUtils.getInstanceStateMap(instancesAssigned, SegmentStateModel.CONSUMING));
       LOGGER.info("Adding new CONSUMING segment: {} to instances: {}", newSegmentName, instancesAssigned);
@@ -1936,8 +2015,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     int numReplicas = getNumReplicas(tableConfig, instancePartitions);
     int numPartitions = getPartitionCountForRouting(streamMetadataList);
 
-    SegmentAssignment segmentAssignment =
-        SegmentAssignmentFactory.getSegmentAssignment(_helixManager, tableConfig, _controllerMetrics);
+    SegmentAssignment segmentAssignment = SegmentAssignmentFactory.getSegmentAssignment(_helixManager, tableConfig);
     Map<InstancePartitionsType, InstancePartitions> instancePartitionsMap =
         Map.of(InstancePartitionsType.CONSUMING, instancePartitions);
 
@@ -2023,13 +2101,13 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
                   currentTimeMs,
                   committingSegmentDescriptor, latestSegmentZKMetadata, instancePartitions, numPartitions, numReplicas);
               newSegmentsCreated.put(newSegmentName, true);
-              updateInstanceStatesForNewConsumingSegment(instanceStatesMap, latestSegmentName, newSegmentName,
+              updateInstanceStatesForNewConsumingSegment(idealState, latestSegmentName, newSegmentName,
                   segmentAssignment, instancePartitionsMap);
             } else { // partition group reached end of life
               LOGGER.info("PartitionGroup: {} has reached end of life. Updating ideal state for segment: {}. "
                       + "Skipping creation of new ZK metadata and new segment in ideal state", partitionId,
                   latestSegmentName);
-              updateInstanceStatesForNewConsumingSegment(instanceStatesMap, latestSegmentName, null, segmentAssignment,
+              updateInstanceStatesForNewConsumingSegment(idealState, latestSegmentName, null, segmentAssignment,
                   instancePartitionsMap);
             }
           } else if (latestSegmentZKMetadata.getStatus() == Status.IN_PROGRESS
@@ -2094,7 +2172,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
                     tableConfig.getTableName(), offsetFactory,
                     latestSegmentZKMetadata.getStartOffset()); // segments are OFFLINE; start from beginning
             createNewConsumingSegment(tableConfig, streamConfigs.get(streamConfigIdx), latestSegmentZKMetadata,
-                currentTimeMs, numPartitions, instancePartitions, instanceStatesMap, segmentAssignment,
+                currentTimeMs, numPartitions, instancePartitions, idealState, segmentAssignment,
                 instancePartitionsMap, startOffset, newSegmentsCreated);
           } else {
             LOGGER.info("Resuming consumption for partition: {} of table: {}", partitionId, realtimeTableName);
@@ -2102,7 +2180,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
                 selectStartOffset(offsetCriteria, partitionId, partitionIdToStartOffset, partitionIdToSmallestOffset,
                     tableConfig.getTableName(), offsetFactory, latestSegmentZKMetadata.getEndOffset());
             createNewConsumingSegment(tableConfig, streamConfigs.get(streamConfigIdx), latestSegmentZKMetadata,
-                currentTimeMs, numPartitions, instancePartitions, instanceStatesMap, segmentAssignment,
+                currentTimeMs, numPartitions, instancePartitions, idealState, segmentAssignment,
                 instancePartitionsMap, startOffset, newSegmentsCreated);
           }
         }
@@ -2143,7 +2221,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
                 partitionId, realtimeTableName);
             _controllerMetrics.addMeteredTableValue(realtimeTableName, ControllerMeter.LLC_STREAM_DATA_LOSS, 1L);
           }
-          updateInstanceStatesForNewConsumingSegment(instanceStatesMap, previousConsumingSegment, latestSegmentName,
+          updateInstanceStatesForNewConsumingSegment(idealState, previousConsumingSegment, latestSegmentName,
               segmentAssignment, instancePartitionsMap);
         } else {
           LOGGER.error("Got unexpected status: {} in segment ZK metadata for segment: {}",
@@ -2161,7 +2239,7 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
               setupNewPartitionGroup(tableConfig, streamMetadata.getStreamConfig(), partitionGroupMetadata,
                   currentTimeMs, instancePartitions, numPartitions, numReplicas);
           newSegmentsCreated.put(newSegmentName, false);
-          updateInstanceStatesForNewConsumingSegment(instanceStatesMap, null, newSegmentName, segmentAssignment,
+          updateInstanceStatesForNewConsumingSegment(idealState, null, newSegmentName, segmentAssignment,
               instancePartitionsMap);
         }
       }
@@ -2171,9 +2249,8 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   }
 
   private void createNewConsumingSegment(TableConfig tableConfig, StreamConfig streamConfig,
-      SegmentZKMetadata latestSegmentZKMetadata, long currentTimeMs,
-      int numPartitions, InstancePartitions instancePartitions,
-      Map<String, Map<String, String>> instanceStatesMap, SegmentAssignment segmentAssignment,
+      SegmentZKMetadata latestSegmentZKMetadata, long currentTimeMs, int numPartitions,
+      InstancePartitions instancePartitions, IdealState idealState, SegmentAssignment segmentAssignment,
       Map<InstancePartitionsType, InstancePartitions> instancePartitionsMap, StreamPartitionMsgOffset startOffset,
       Map<String, Boolean> newSegmentsCreated) {
     int numReplicas = getNumReplicas(tableConfig, instancePartitions);
@@ -2185,35 +2262,40 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         latestSegmentZKMetadata, instancePartitions, numPartitions, numReplicas);
     String newSegmentName = newLLCSegmentName.getSegmentName();
     newSegmentsCreated.put(newSegmentName, false);
-    updateInstanceStatesForNewConsumingSegment(instanceStatesMap, null, newSegmentName, segmentAssignment,
+    updateInstanceStatesForNewConsumingSegment(idealState, null, newSegmentName, segmentAssignment,
         instancePartitionsMap);
   }
 
-  private Map<Integer, StreamPartitionMsgOffset> fetchPartitionGroupIdToSmallestOffset(List<StreamConfig> streamConfigs,
+  @VisibleForTesting
+  Map<Integer, StreamPartitionMsgOffset> fetchPartitionGroupIdToSmallestOffset(List<StreamConfig> streamConfigs,
       IdealState idealState, Map<Integer, SegmentZKMetadata> latestSegmentZKMetadataMap) {
     // Build consumption status from pre-computed ZK metadata map instead of rescanning IdealState (O(1) vs O(N))
     List<PartitionGroupConsumptionStatus> currentPartitionGroupConsumptionStatusList =
         buildPartitionGroupConsumptionStatusFromZKMetadata(latestSegmentZKMetadataMap, streamConfigs);
 
-    Map<Integer, StreamPartitionMsgOffset> partitionGroupIdToSmallestOffset = new HashMap<>();
-    for (StreamConfig streamConfig : streamConfigs) {
-      OffsetCriteria originalOffsetCriteria = streamConfig.getOffsetCriteria();
-      streamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
-
+    List<OffsetCriteria> originalOffsetCriteria = streamConfigs.stream().map(StreamConfig::getOffsetCriteria).toList();
+    try {
+      for (StreamConfig streamConfig : streamConfigs) {
+        streamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
+      }
       // Kinesis shard-split flow requires us to pass currentPartitionGroupConsumptionStatusList so that
       // we can check if it is completely consumed. Kafka needs stream offsets for every partition in this path, so
       // forceGetOffsetFromStream lets its metadata provider fetch offsets from the stream instead of reusing
       // current status offsets.
       List<StreamMetadata> streamMetadataList = getNewStreamMetadataList(
           streamConfigs, currentPartitionGroupConsumptionStatusList, idealState, true);
-      streamConfig.setOffsetCriteria(originalOffsetCriteria);
+      Map<Integer, StreamPartitionMsgOffset> partitionGroupIdToSmallestOffset = new HashMap<>();
       for (StreamMetadata streamMetadata : streamMetadataList) {
         for (PartitionGroupMetadata metadata : streamMetadata.getPartitionGroupMetadataList()) {
           partitionGroupIdToSmallestOffset.put(metadata.getPartitionGroupId(), metadata.getStartOffset());
         }
       }
+      return partitionGroupIdToSmallestOffset;
+    } finally {
+      for (int streamIndex = 0; streamIndex < streamConfigs.size(); streamIndex++) {
+        streamConfigs.get(streamIndex).setOffsetCriteria(originalOffsetCriteria.get(streamIndex));
+      }
     }
-    return partitionGroupIdToSmallestOffset;
   }
 
   /// Builds [PartitionGroupConsumptionStatus] list from the pre-computed latest segment ZK metadata map,
@@ -2946,7 +3028,15 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return updatedIdealState;
   }
 
+  /// Pauses the given topics. Pausing the only topic of a table pauses the table, so that everything that honors a
+  /// paused table (e.g. segment validation and the ingestion metrics) honors this pause as well.
   public PauseState pauseTopicsConsumption(String tableNameWithType, List<Integer> indexOfPausedTopics) {
+    if (indexOfPausedTopics.contains(0)
+        && IngestionConfigUtils.getStreamConfigMaps(getTableConfig(tableNameWithType)).size() == 1) {
+      pauseConsumption(tableNameWithType, PauseState.ReasonCode.ADMINISTRATIVE, null);
+      return extractTablePauseState(getIdealState(tableNameWithType));
+    }
+
     // Validate force commit is allowed BEFORE modifying IdealState to avoid leaving table in paused state on failure
     validateForceCommitAllowed(tableNameWithType);
 
@@ -2979,7 +3069,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     return pauseState != null && pauseState.getIndexOfInactiveTopics().contains(topicIndex);
   }
 
+  /// Resumes the given topics. Resuming the only topic of a table also resumes the table.
   public PauseState resumeTopicsConsumption(String tableNameWithType, List<Integer> indexOfPausedTopics) {
+    boolean resumeTable = indexOfPausedTopics.contains(0)
+        && IngestionConfigUtils.getStreamConfigMaps(getTableConfig(tableNameWithType)).size() == 1;
     IdealState updatedIdealState = HelixHelper.updateIdealState(_helixManager, tableNameWithType, idealState -> {
       PauseState pauseState = extractTablePauseState(idealState);
       if (pauseState == null) {
@@ -2987,6 +3080,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       }
       pauseState.getIndexOfInactiveTopics().removeAll(indexOfPausedTopics);
       ZNRecord znRecord = idealState.getRecord();
+      if (resumeTable) {
+        pauseState.setPaused(false);
+        znRecord.setSimpleField(IS_TABLE_PAUSED, Boolean.FALSE.toString());
+      }
       znRecord.setSimpleField(PAUSE_STATE, pauseState.toJsonString());
       LOGGER.info("Set 'pauseState' to {} in the Ideal State for table {}. " + "to resume topics with indices {}.",
           pauseState, tableNameWithType, indexOfPausedTopics);
@@ -3087,6 +3184,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       throws IOException {
     URI segmentFileURI = URIUtils.getUri(segmentLocation);
     URI uriToMoveTo = createSegmentPath(rawTableName, segmentName);
+    // An earlier attempt for this segment (e.g. one that published its files and then failed the ZK metadata commit)
+    // may have left a sidecar describing a different build. Drop it before replacing the segment file, on both the
+    // commit and the deep store repair path, so a sidecar only ever describes the segment file next to it.
+    deleteMetadataTarFile(rawTableName, segmentName, pinotFS);
     Preconditions.checkState(pinotFS.move(segmentFileURI, uriToMoveTo, true),
         "Failed to move segment file for segment: %s from: %s to: %s", segmentName, segmentLocation, uriToMoveTo);
     return uriToMoveTo.toString();
@@ -3119,7 +3220,8 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   /// Segments counted as unrecoverable are those this pass cannot repair or cannot issue a repair for: skipped by the
   /// policy above, with no replica left consuming, with nothing but a possible local copy to load from, with no server
   /// to re-ingest on, or whose re-ingestion trigger or reset fails. A failed reset fails the call once every segment
-  /// is processed.
+  /// is processed. Each reset that could not be sent and each failed re-ingestion trigger is also counted, once per
+  /// segment per pass and for every table, in [ControllerMeter#LLC_ERROR_SEGMENT_REPAIR_FAILURES].
   ///
   /// @param tableConfig The table config
   public void repairSegmentsInErrorState(TableConfig tableConfig,
@@ -3250,6 +3352,8 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         } catch (Exception e) {
           unrecoverableSegments.add(segmentName);
           LOGGER.error("Failed to trigger re-ingestion for segment: {} on server: {}", segmentName, aliveServer, e);
+          _controllerMetrics.addMeteredTableValue(realtimeTableName, ControllerMeter.LLC_ERROR_SEGMENT_REPAIR_FAILURES,
+              1L);
         }
         continue;
       }
@@ -3305,6 +3409,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         segmentsToReset.isEmpty() ? Set.of() : _helixResourceManager.resetErrorReplicas(realtimeTableName,
             segmentsToReset);
     unrecoverableSegments.addAll(segmentsFailedToReset);
+    if (!segmentsFailedToReset.isEmpty()) {
+      _controllerMetrics.addMeteredTableValue(realtimeTableName, ControllerMeter.LLC_ERROR_SEGMENT_REPAIR_FAILURES,
+          segmentsFailedToReset.size());
+    }
     if (isPauselessTable) {
       _controllerMetrics.setOrUpdateTableGauge(realtimeTableName,
           ControllerGauge.PAUSELESS_SEGMENTS_IN_UNRECOVERABLE_ERROR_COUNT, unrecoverableSegments.size());

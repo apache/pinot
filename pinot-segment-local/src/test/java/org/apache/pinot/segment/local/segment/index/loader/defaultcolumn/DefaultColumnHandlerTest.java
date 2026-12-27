@@ -23,7 +23,7 @@ import java.net.URL;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.BaseDefaultColumnHandler.DefaultColumnAction;
 import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
@@ -74,8 +74,7 @@ public class DefaultColumnHandlerTest {
     config.setInputFilePath(avroFile.getAbsolutePath());
     config.setOutDir(TEMP_DIR.getAbsolutePath());
     config.setSegmentName(SEGMENT_NAME);
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(config);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
     driver.build();
   }
 

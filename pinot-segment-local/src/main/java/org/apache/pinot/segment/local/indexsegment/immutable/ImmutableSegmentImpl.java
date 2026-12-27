@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -56,7 +57,6 @@ import org.apache.pinot.segment.spi.index.IndexReader;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.column.ColumnIndexContainer;
-import org.apache.pinot.segment.spi.index.metadata.ColumnMetadataImpl;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
 import org.apache.pinot.segment.spi.index.reader.Dictionary;
@@ -115,19 +115,19 @@ public class ImmutableSegmentImpl implements ImmutableSegment {
     _segmentMetadata = segmentMetadata;
     _indexContainerMap = columnIndexContainerMap;
     _starTreeIndexContainer = starTreeIndexContainer;
-    _dataSources =
-        new Object2ObjectOpenHashMap<>(segmentMetadata.getColumnMetadataMap().size());
+    _dataSources = new Object2ObjectOpenHashMap<>(columnIndexContainerMap.size());
 
     Map<String, Map<String, DataSource>> openStructDenseChildren = new HashMap<>();
     Map<String, DataSource> openStructSparseChildren = new HashMap<>();
     Set<String> openStructParents = new HashSet<>();
 
-    for (Map.Entry<String, ColumnMetadata> entry : segmentMetadata.getColumnMetadataMap().entrySet()) {
+    for (Map.Entry<String, ColumnIndexContainer> entry : columnIndexContainerMap.entrySet()) {
       String colName = entry.getKey();
-      ColumnMetadata columnMetadata = entry.getValue();
+      ColumnMetadata columnMetadata = Objects.requireNonNull(segmentMetadata.getColumnMetadataFor(colName),
+          "Missing metadata for column: " + colName);
 
-      if (columnMetadata instanceof ColumnMetadataImpl && ((ColumnMetadataImpl) columnMetadata).isMaterializedChild()) {
-        String parent = ((ColumnMetadataImpl) columnMetadata).getParentColumn();
+      if (columnMetadata.isMaterializedChild()) {
+        String parent = columnMetadata.getParentColumn();
         openStructParents.add(parent);
         DataSource childDs = new ImmutableDataSource(columnMetadata, _indexContainerMap.get(colName));
         if (OpenStructNaming.isSparseColumn(colName)) {
@@ -161,14 +161,14 @@ public class ImmutableSegmentImpl implements ImmutableSegment {
               segmentMetadata.getName(), parent, fieldSpec != null ? fieldSpec.getClass().getSimpleName() : "null");
           continue;
         }
-        ColumnMetadata parentMetadata = segmentMetadata.getColumnMetadataMap().get(parent);
+        ColumnMetadata parentMetadata = segmentMetadata.getColumnMetadataFor(parent);
         List<String> sparseKeys = null;
         Map<String, Integer> sparseMultiValueKeys = null;
         Map<String, DataType> sparseKeyTypes = null;
-        if (parentMetadata instanceof ColumnMetadataImpl impl) {
-          sparseKeys = impl.getSparseKeys();
-          sparseMultiValueKeys = impl.getSparseMultiValueKeys();
-          sparseKeyTypes = impl.getSparseKeyTypes();
+        if (parentMetadata != null) {
+          sparseKeys = parentMetadata.getSparseKeys();
+          sparseMultiValueKeys = parentMetadata.getSparseMultiValueKeys();
+          sparseKeyTypes = parentMetadata.getSparseKeyTypes();
         }
         _dataSources.put(parent, new ImmutableOpenStructDataSource((ComplexFieldSpec) fieldSpec,
             openStructDenseChildren.getOrDefault(parent, Map.of()),
@@ -308,6 +308,44 @@ public class ImmutableSegmentImpl implements ImmutableSegment {
     return _segmentDirectory.getTier();
   }
 
+  /// Copies this segment's files into `dest` through its [SegmentDirectory], the same way a reload copies a segment
+  /// out of its current storage before reprocessing it. Unlike copying [SegmentMetadataImpl#getIndexDir()], this does
+  /// not assume the segment's files are in a local directory: it works with any [SegmentDirectory] that implements
+  /// [SegmentDirectory#copyTo(File)].
+  ///
+  /// The segment itself is not modified. [#destroy()] waits for the copy to finish. The caller must hold the segment's
+  /// lock from its table data manager (`TableDataManager.getSegmentLock(segmentName)`) for the whole copy, so that its
+  /// files are not changed or deleted while they are read: reloading, replacing or deleting the segment, and writing
+  /// its upsert doc ids snapshots, all change its files under this lock. Prefer `TableDataManager.copySegment()`, which
+  /// takes the lock and a reference to the segment.
+  ///
+  /// @param dest the destination directory, which must not exist yet. It is deleted if the copy fails.
+  /// @throws IllegalStateException if the segment is destroyed, or if the copy did not produce this segment in `dest`
+  ///   (e.g. the segment's files are gone, its [SegmentDirectory] does not support copying, or the copied files belong
+  ///   to another version of the segment)
+  public void copyTo(File dest)
+      throws Exception {
+    Preconditions.checkArgument(!dest.exists(), "Destination: %s already exists", dest);
+    // Hold the read lock so that destroy() cannot close the segment directory during the copy
+    Preconditions.checkState(tryAcquireReadLock(), "Cannot copy destroyed segment: %s", getSegmentName());
+    try {
+      _segmentDirectory.copyTo(dest);
+      // SegmentDirectory.copyTo() returns without copying anything when it cannot find the segment's files, or when
+      // the implementation does not support copying, so check that this segment was actually copied.
+      Preconditions.checkState(dest.isDirectory() && SegmentDirectoryPaths.findMetadataFile(dest) != null,
+          "Copying segment: %s did not produce a segment in: %s", getSegmentName(), dest);
+      long copiedCrc = new SegmentMetadataImpl(dest).getCrc();
+      Preconditions.checkState(copiedCrc == _segmentMetadata.getCrc(),
+          "Copied segment: %s in: %s has CRC: %s, expected: %s", getSegmentName(), dest, copiedCrc,
+          _segmentMetadata.getCrc());
+    } catch (Exception e) {
+      FileUtils.deleteQuietly(dest);
+      throw e;
+    } finally {
+      releaseReadLock();
+    }
+  }
+
   @Override
   public String getSegmentName() {
     return _segmentMetadata.getName();
@@ -333,12 +371,17 @@ public class ImmutableSegmentImpl implements ImmutableSegment {
 
   @Override
   public Set<String> getColumnNames() {
-    return _segmentMetadata.getSchema().getColumnNames();
+    return _segmentMetadata.getAllColumns();
   }
 
   @Override
   public Set<String> getPhysicalColumnNames() {
-    return _segmentMetadata.getSchema().getPhysicalColumnNames();
+    return _segmentMetadata.getPhysicalColumnNames();
+  }
+
+  @Override
+  public boolean requiresFetch() {
+    return _segmentDirectory.requiresFetch();
   }
 
   @Override

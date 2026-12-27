@@ -31,6 +31,7 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
 
@@ -105,28 +106,26 @@ public class PinotUserWithAccessLogicalTableResourceTest extends ControllerTest 
 
     List<String> physicalTableNames = List.of("test_table_1");
     List<String> physicalTablesWithType = createHybridTables(physicalTableNames);
-    LogicalTableConfig logicalTableConfig;
 
     // create logical table
-    try {
-      logicalTableConfig = getDummyLogicalTableConfig(LOGICAL_TABLE_NAME, physicalTablesWithType, "DefaultTenant");
-      String resp = createLogicalTable(logicalTableConfig, getHeaders());
-      if (permissions.contains("create")) {
-        assertEquals(resp,
-            "{\"unrecognizedProperties\":{},\"status\":\"" + LOGICAL_TABLE_NAME
-                + " logical table successfully added.\"}");
-        verifyLogicalTableExists(LOGICAL_TABLE_NAME, logicalTableConfig);
-      } else {
-        fail("Logical Table POST request should have failed");
-      }
-    } catch (Exception e) {
-      assertTrue(e.getMessage().contains("Permission is denied for CREATE"), e.getMessage());
+    LogicalTableConfig initialConfig =
+        getDummyLogicalTableConfig(LOGICAL_TABLE_NAME, physicalTablesWithType, "DefaultTenant");
+    if (permissions.contains("update")) {
+      String resp = createLogicalTable(initialConfig, getHeaders());
+      assertEquals(resp,
+          "{\"unrecognizedProperties\":{},\"status\":\"" + LOGICAL_TABLE_NAME
+              + " logical table successfully added.\"}");
+      verifyLogicalTableExists(LOGICAL_TABLE_NAME, initialConfig);
+    } else {
+      IOException exception = expectThrows(IOException.class, () -> createLogicalTable(initialConfig, getHeaders()));
+      assertTrue(exception.getMessage().contains("Permission is denied for UPDATE"), exception.getMessage());
     }
 
     // update logical table
     try {
       physicalTablesWithType.addAll(createHybridTables(List.of("test_table_2")));
-      logicalTableConfig = getDummyLogicalTableConfig(LOGICAL_TABLE_NAME, physicalTablesWithType, "DefaultTenant");
+      LogicalTableConfig logicalTableConfig =
+          getDummyLogicalTableConfig(LOGICAL_TABLE_NAME, physicalTablesWithType, "DefaultTenant");
       String respUpdate = updateLogicalTable(logicalTableConfig, getHeaders());
       if (permissions.contains("update")) {
         assertEquals(respUpdate,

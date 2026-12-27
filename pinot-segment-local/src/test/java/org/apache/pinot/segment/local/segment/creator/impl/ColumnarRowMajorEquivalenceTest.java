@@ -20,11 +20,22 @@ package org.apache.pinot.segment.local.segment.creator.impl;
 
 import java.io.File;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.segment.readers.PinotSegmentColumnReaderFactory;
 import org.apache.pinot.segment.spi.ImmutableSegment;
+import org.apache.pinot.spi.data.readers.ColumnReader;
+import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 import org.apache.pinot.spi.utils.ReadMode;
+import org.mockito.stubbing.Answer;
 import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 
 /// Tests for columnar vs row-major equivalence.
@@ -47,6 +58,47 @@ public class ColumnarRowMajorEquivalenceTest extends ColumnarSegmentBuildingTest
 
     // Validate that both segments have identical data
     validateSegmentsIdentical(rowMajorSegmentDir, columnarSegmentDir);
+  }
+
+  /// Builds through readers that share one forward-only cursor, as the readers of a sequential scan may. Each pass
+  /// reads one column at a time and rewinds its reader first, and the build leaves the readers open for their factory.
+  @Test
+  public void testSharedForwardCursor()
+      throws Exception {
+    File rowMajorSegmentDir = createRowMajorSegment();
+    File columnarSegmentDir;
+    ImmutableSegment sourceSegment = ImmutableSegmentLoader.load(rowMajorSegmentDir, ReadMode.mmap);
+    try (PinotSegmentColumnReaderFactory sourceFactory =
+        new PinotSegmentColumnReaderFactory(sourceSegment, _originalSchema.getPhysicalColumnNames(), false)) {
+      AtomicInteger cursor = new AtomicInteger();
+      ColumnReaderFactory factory = mock(ColumnReaderFactory.class);
+      when(factory.getTotalDocs()).thenReturn(sourceFactory.getTotalDocs());
+      when(factory.getColumnReader(anyString())).thenAnswer(
+          invocation -> withSharedCursor(sourceFactory.getColumnReader(invocation.getArgument(0)), cursor));
+      columnarSegmentDir = createColumnarSegment(factory, _originalSchema, "sharedCursorSegment");
+    } finally {
+      sourceSegment.destroy();
+    }
+    validateSegmentsIdentical(rowMajorSegmentDir, columnarSegmentDir);
+  }
+
+  /// Returns a reader over the given one that fails when it is closed, or when it reads a document behind the cursor.
+  /// Every read moves the cursor forward, and [ColumnReader#rewind()] moves it back to the first document.
+  private static ColumnReader withSharedCursor(ColumnReader columnReader, AtomicInteger cursor) {
+    Answer<Object> delegate = delegatesTo(columnReader);
+    return mock(ColumnReader.class, withSettings().stubOnly().defaultAnswer(invocation -> {
+      String method = invocation.getMethod().getName();
+      if (invocation.getArguments().length == 1) {
+        int docId = invocation.getArgument(0);
+        Assert.assertTrue(docId >= cursor.get(), method + " reads docId: " + docId + " behind the cursor: " + cursor);
+        cursor.set(docId);
+      } else if (method.equals("rewind")) {
+        cursor.set(0);
+      } else {
+        Assert.assertNotEquals(method, "close");
+      }
+      return delegate.answer(invocation);
+    }));
   }
 
   @Test

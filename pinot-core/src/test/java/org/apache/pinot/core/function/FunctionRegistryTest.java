@@ -42,11 +42,11 @@ public class FunctionRegistryTest {
       TransformFunctionType.SCALAR,
       // Special functions that requires index
       TransformFunctionType.JSON_EXTRACT_INDEX, TransformFunctionType.MAP_VALUE,
-      TransformFunctionType.LOOKUP, TransformFunctionType.TEXT_MATCH,
+      TransformFunctionType.LOOKUP, TransformFunctionType.TEXT_MATCH, TransformFunctionType.TEXT_SCORE,
       // TODO: Support these functions
       TransformFunctionType.IN, TransformFunctionType.NOT_IN, TransformFunctionType.IS_TRUE,
       TransformFunctionType.IS_NOT_TRUE, TransformFunctionType.IS_FALSE, TransformFunctionType.IS_NOT_FALSE,
-      TransformFunctionType.JSON_EXTRACT_SCALAR, TransformFunctionType.JSON_EXTRACT_SCALAR_FAST,
+      TransformFunctionType.JSON_EXTRACT_SCALAR_FAST,
       TransformFunctionType.JSON_EXTRACT_SCALAR_FIRST_MATCH, TransformFunctionType.JSON_EXTRACT_SCALAR_FORY,
       TransformFunctionType.JSON_EXTRACT_KEY, TransformFunctionType.TIME_CONVERT,
       TransformFunctionType.DATE_TIME_CONVERT_WINDOW_HOP, TransformFunctionType.ARRAY_LENGTH,

@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import javax.net.ssl.SSLContext;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -48,6 +49,7 @@ import org.apache.pinot.common.utils.ClientSSLContextGenerator;
 import org.apache.pinot.common.utils.PinotAppConfigs;
 import org.apache.pinot.common.utils.ServiceStartableUtils;
 import org.apache.pinot.common.utils.ServiceStatus;
+import org.apache.pinot.common.utils.config.IngestionGroovyConfigListener;
 import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
 import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.common.utils.tls.PinotInsecureMode;
@@ -100,11 +102,15 @@ public abstract class BaseMinionStarter implements ServiceStartable {
   protected List<ListenerConfig> _listenerConfigs;
   protected ExecutorService _executorService;
   protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
+  @Nullable
+  private ContinuousJfrStarter _continuousJfrStarter;
 
   @Override
   public void init(PinotConfiguration config)
       throws Exception {
     _config = new MinionConf(config.toMap());
+    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener(new IngestionGroovyConfigListener());
     String zkAddress = _config.getZkAddress();
     String helixClusterName = _config.getHelixClusterName();
     ServiceStartableUtils.applyClusterConfig(_config, zkAddress, helixClusterName, ServiceRole.MINION);
@@ -127,7 +133,6 @@ public abstract class BaseMinionStarter implements ServiceStartable {
     }
     _listenerConfigs = ListenerConfigUtil.buildMinionConfigs(_config);
     _tlsPort = ListenerConfigUtil.findLastTlsPort(_listenerConfigs, -1);
-    _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
     // Register cluster-level override for table configs
     _clusterConfigChangeHandler.registerClusterConfigChangeListener(
         new ClusterConfigForTable.ConfigChangeListener());
@@ -141,7 +146,8 @@ public abstract class BaseMinionStarter implements ServiceStartable {
         Executors.newCachedThreadPool(new ThreadFactoryBuilder().setNameFormat("async-task-thread-%d").build());
     MinionEventObservers.init(_config, _executorService);
 
-    _clusterConfigChangeHandler.registerClusterConfigChangeListener(ContinuousJfrStarter.INSTANCE);
+    _continuousJfrStarter = new ContinuousJfrStarter(_instanceId);
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener(_continuousJfrStarter);
   }
 
   /// Can be overridden to apply custom configs to the minion conf.
@@ -220,8 +226,7 @@ public abstract class BaseMinionStarter implements ServiceStartable {
 
     // Initialize data directory
     LOGGER.info("Initializing data directory");
-    File dataDir = new File(_config.getProperty(CommonConstants.Helix.Instance.DATA_DIR_KEY,
-        CommonConstants.Minion.DEFAULT_INSTANCE_DATA_DIR));
+    File dataDir = new File(_config.getDataDir());
     if (dataDir.exists()) {
       FileUtils.cleanDirectory(dataDir);
     } else {
@@ -306,11 +311,8 @@ public abstract class BaseMinionStarter implements ServiceStartable {
     minionContext.setHelixPropertyStore(_helixManager.getHelixPropertyStore());
     minionContext.setHelixManager(_helixManager);
     LOGGER.info("Initializing and registering the DefaultClusterConfigChangeHandler");
-    try {
-      _helixManager.addClusterfigChangeListener(_clusterConfigChangeHandler);
-    } catch (Exception e) {
-      LOGGER.error("Failed to register DefaultClusterConfigChangeHandler as the Helix ClusterConfigChangeListener", e);
-    }
+    IngestionGroovyConfigListener.subscribeToClusterConfig(_helixManager, _clusterConfigChangeHandler,
+        _executorService::shutdownNow);
     LOGGER.info("Starting minion admin application on: {}", ListenerConfigUtil.toString(_listenerConfigs));
     _minionAdminApplication = createMinionAdminApp();
     _minionAdminApplication.start(_listenerConfigs);
@@ -373,6 +375,9 @@ public abstract class BaseMinionStarter implements ServiceStartable {
   /// Stops the Pinot Minion instance.
   @Override
   public void stop() {
+    if (_continuousJfrStarter != null) {
+      _continuousJfrStarter.close();
+    }
     try {
       LOGGER.info("Closing PinotFS classes");
       PinotFSFactory.shutdown();

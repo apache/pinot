@@ -144,6 +144,17 @@ public class ArrayLiteralTransformFunction implements TransformFunction {
     }
     _dataType = literalContexts.get(0).getLiteral().getType();
     switch (_dataType) {
+      case BOOLEAN:
+        _intArrayLiteral = new int[literalContexts.size()];
+        for (int i = 0; i < _intArrayLiteral.length; i++) {
+          _intArrayLiteral[i] = literalContexts.get(i).getLiteral().getBooleanValue() ? 1 : 0;
+        }
+        _longArrayLiteral = null;
+        _floatArrayLiteral = null;
+        _doubleArrayLiteral = null;
+        _stringArrayLiteral = null;
+        _bytesArrayLiteral = null;
+        break;
       case INT:
         _intArrayLiteral = new int[literalContexts.size()];
         for (int i = 0; i < _intArrayLiteral.length; i++) {
@@ -352,6 +363,7 @@ public class ArrayLiteralTransformFunction implements TransformFunction {
       long[] longArrayLiteral = _longArrayLiteral;
       if (longArrayLiteral == null) {
         switch (_dataType) {
+          case BOOLEAN:
           case INT:
             longArrayLiteral = new long[_intArrayLiteral.length];
             for (int i = 0; i < _intArrayLiteral.length; i++) {
@@ -392,41 +404,47 @@ public class ArrayLiteralTransformFunction implements TransformFunction {
     float[][] floatArrayResult = _floatArrayResult;
     if (floatArrayResult == null || floatArrayResult.length < numDocs) {
       floatArrayResult = new float[numDocs][];
-      float[] floatArrayLiteral = _floatArrayLiteral;
-      if (floatArrayLiteral == null) {
-        switch (_dataType) {
-          case INT:
-            floatArrayLiteral = new float[_intArrayLiteral.length];
-            for (int i = 0; i < _intArrayLiteral.length; i++) {
-              floatArrayLiteral[i] = _intArrayLiteral[i];
-            }
-            break;
-          case LONG:
-            floatArrayLiteral = new float[_longArrayLiteral.length];
-            for (int i = 0; i < _longArrayLiteral.length; i++) {
-              floatArrayLiteral[i] = _longArrayLiteral[i];
-            }
-            break;
-          case DOUBLE:
-            floatArrayLiteral = new float[_doubleArrayLiteral.length];
-            for (int i = 0; i < _doubleArrayLiteral.length; i++) {
-              floatArrayLiteral[i] = (float) _doubleArrayLiteral[i];
-            }
-            break;
-          case STRING:
-            floatArrayLiteral = new float[_stringArrayLiteral.length];
-            for (int i = 0; i < _stringArrayLiteral.length; i++) {
-              floatArrayLiteral[i] = Float.parseFloat(_stringArrayLiteral[i]);
-            }
-            break;
-          default:
-            throw new IllegalStateException("Unable to convert data type: " + _dataType + " to float array");
-        }
-      }
-      Arrays.fill(floatArrayResult, floatArrayLiteral);
+      Arrays.fill(floatArrayResult, getFloatArrayValue());
       _floatArrayResult = floatArrayResult;
     }
     return floatArrayResult;
+  }
+
+  /// Returns the literal with the same float conversion used by the multi-value transform.
+  float[] getFloatArrayValue() {
+    float[] floatArrayLiteral = _floatArrayLiteral;
+    if (floatArrayLiteral == null) {
+      switch (_dataType) {
+        case BOOLEAN:
+        case INT:
+          floatArrayLiteral = new float[_intArrayLiteral.length];
+          for (int i = 0; i < _intArrayLiteral.length; i++) {
+            floatArrayLiteral[i] = _intArrayLiteral[i];
+          }
+          break;
+        case LONG:
+          floatArrayLiteral = new float[_longArrayLiteral.length];
+          for (int i = 0; i < _longArrayLiteral.length; i++) {
+            floatArrayLiteral[i] = _longArrayLiteral[i];
+          }
+          break;
+        case DOUBLE:
+          floatArrayLiteral = new float[_doubleArrayLiteral.length];
+          for (int i = 0; i < _doubleArrayLiteral.length; i++) {
+            floatArrayLiteral[i] = (float) _doubleArrayLiteral[i];
+          }
+          break;
+        case STRING:
+          floatArrayLiteral = new float[_stringArrayLiteral.length];
+          for (int i = 0; i < _stringArrayLiteral.length; i++) {
+            floatArrayLiteral[i] = Float.parseFloat(_stringArrayLiteral[i]);
+          }
+          break;
+        default:
+          throw new IllegalStateException("Unable to convert data type: " + _dataType + " to float array");
+      }
+    }
+    return floatArrayLiteral;
   }
 
   @Override
@@ -438,6 +456,7 @@ public class ArrayLiteralTransformFunction implements TransformFunction {
       double[] doubleArrayLiteral = _doubleArrayLiteral;
       if (doubleArrayLiteral == null) {
         switch (_dataType) {
+          case BOOLEAN:
           case INT:
             doubleArrayLiteral = new double[_intArrayLiteral.length];
             for (int i = 0; i < _intArrayLiteral.length; i++) {
@@ -486,6 +505,12 @@ public class ArrayLiteralTransformFunction implements TransformFunction {
       String[] stringArrayLiteral = _stringArrayLiteral;
       if (stringArrayLiteral == null) {
         switch (_dataType) {
+          case BOOLEAN:
+            stringArrayLiteral = new String[_intArrayLiteral.length];
+            for (int i = 0; i < _intArrayLiteral.length; i++) {
+              stringArrayLiteral[i] = Boolean.toString(_intArrayLiteral[i] != 0);
+            }
+            break;
           case INT:
             stringArrayLiteral = new String[_intArrayLiteral.length];
             for (int i = 0; i < _intArrayLiteral.length; i++) {

@@ -20,8 +20,14 @@ package org.apache.pinot.controller.api.resources;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.InputStream;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.ws.rs.core.HttpHeaders;
+import javax.ws.rs.core.Response;
+import org.apache.pinot.controller.api.access.AccessControl;
+import org.apache.pinot.controller.api.access.AccessControlFactory;
+import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.WatermarkInductionResult;
@@ -29,6 +35,7 @@ import org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentMa
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableConfigValidator;
 import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
+import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
@@ -36,17 +43,46 @@ import org.apache.pinot.spi.exception.ConfigValidationException;
 import org.apache.pinot.spi.stream.LongMsgOffset;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamMetadata;
+import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.glassfish.grizzly.http.server.Request;
 import org.mockito.Mockito;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
 public class PinotTableRestletResourceTest {
+
+  @Test
+  public void testCopyTablePayloadCredentialOverridesRoundTrip()
+      throws Exception {
+    String passwordPointer = "/ingestionConfig/streamIngestionConfig/streamConfigMaps/0/password~1value";
+    Map<String, String> overrides = new HashMap<>();
+    overrides.put(passwordPointer, "literal-password");
+    overrides.put("/ingestionConfig/streamIngestionConfig/streamConfigMaps/0/sasl.jaas.config",
+        "example.LoginModule required password=literal-jaas;");
+    CopyTablePayload payload = new CopyTablePayload("http://localhost:9000", Map.of("Authorization", "header"),
+        "brokerTenant", "serverTenant", Map.of("source_REALTIME", "target_REALTIME"), overrides);
+
+    CopyTablePayload roundTripped = JsonUtils.stringToObject(JsonUtils.objectToString(payload),
+        CopyTablePayload.class);
+
+    assertEquals(roundTripped.getSourceClusterUri(), payload.getSourceClusterUri());
+    assertEquals(roundTripped.getHeaders(), payload.getHeaders());
+    assertEquals(roundTripped.getBrokerTenant(), payload.getBrokerTenant());
+    assertEquals(roundTripped.getServerTenant(), payload.getServerTenant());
+    assertEquals(roundTripped.getTagPoolReplacementMap(), payload.getTagPoolReplacementMap());
+    assertEquals(roundTripped.getCredentialOverrides(), overrides);
+    assertEquals(roundTripped.getCredentialOverrides().get(passwordPointer), "literal-password");
+  }
 
   @Test
   public void testTweakRealtimeTableConfig() throws Exception {
@@ -111,6 +147,30 @@ public class PinotTableRestletResourceTest {
     assertEquals(((LongMsgOffset) streamMetadata1.getPartitionGroupMetadataList().get(0).getStartOffset()).getOffset(),
         200L);
     assertEquals(streamMetadata1.getPartitionGroupMetadataList().get(0).getSequenceNumber(), 5);
+  }
+
+  @Test
+  public void testValidateMaterializedViewRequiresSourceRead() {
+    PinotTableRestletResource resource = new PinotTableRestletResource();
+    resource._pinotHelixResourceManager = mock(PinotHelixResourceManager.class);
+    when(resource._pinotHelixResourceManager.getActualTableName("orders", null)).thenReturn("orders");
+    resource._accessControlFactory = mock(AccessControlFactory.class);
+    when(resource._accessControlFactory.create()).thenReturn(new AccessControl() {
+      @Override
+      public boolean hasAccess(String tableName, AccessType accessType, HttpHeaders headers, String endpointUrl) {
+        return !"orders".equals(tableName);
+      }
+    });
+    TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("daily")
+        .setTaskConfig(new TableTaskConfig(Map.of(MaterializedViewTask.TASK_TYPE,
+            Map.of(MaterializedViewTask.DEFINED_SQL_KEY, "SELECT count(*) FROM orders")))).build();
+    Request request = mock(Request.class);
+    when(request.getRequestURL()).thenReturn(new StringBuilder("http://localhost/tables/validate"));
+
+    ControllerApplicationException denied = expectThrows(ControllerApplicationException.class,
+        () -> resource.checkTableConfig(config.toJsonString(), null, mock(HttpHeaders.class), request));
+    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verify(resource._pinotHelixResourceManager, never()).getTableSchema(config.getTableName());
   }
 
   @Test

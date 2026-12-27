@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import javax.ws.rs.WebApplicationException;
@@ -31,9 +32,12 @@ import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
+import org.apache.pinot.broker.grpc.GrpcRequesterIdentity;
 import org.apache.pinot.broker.queryquota.QueryQuotaManager;
+import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMetrics;
+import org.apache.pinot.common.proto.Broker;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNativeV2;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
@@ -49,6 +53,7 @@ import org.apache.pinot.query.QueryEnvironmentTestBase;
 import org.apache.pinot.query.routing.WorkerManager;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
+import org.apache.pinot.spi.auth.TableRowColAccessResultImpl;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.env.PinotConfiguration;
@@ -57,15 +62,21 @@ import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.trace.DefaultRequestContext;
 import org.apache.pinot.spi.trace.RequestContext;
+import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.Grpc;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.NetUtils;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -114,16 +125,46 @@ public class MultiStageIdSetSubqueryTest {
   }
 
   @Test
+  public void testNamedRefreshRejectsInSubqueryBeforeExecution()
+      throws Exception {
+    String sql = "WITH filtered AS (SELECT col1 FROM a WHERE inSubquery(col1, '" + SUBQUERY + "') = 1) "
+        + "SELECT COUNT(*) FROM filtered";
+    GrpcRequesterIdentity refresh = GrpcRequesterIdentity.fromRequest(Broker.BrokerRequest.newBuilder()
+        .putMetadata(Grpc.MATERIALIZED_VIEW_REFRESH, "true").putMetadata(Grpc.MATERIALIZED_VIEW_NAME, "mv_OFFLINE")
+        .build());
+    MultiStageBrokerRequestHandler handler = newHandler(new AllowAllAccessControlFactory());
+    QueryException exception = expectThrows(QueryException.class, () -> handler.handleRequestThrowing(REQUEST_ID,
+        sql, RequestUtils.parseQuery(sql), refresh, new DefaultRequestContext(), _httpHeaders));
+    assertEquals(exception.getErrorCode(), QueryErrorCode.QUERY_VALIDATION);
+    assertTrue(exception.getMessage().contains("Materialized-view refresh does not support IN_SUBQUERY"));
+    assertTrue(exception.getMessage().contains("JOIN supported by the refresh handler"));
+    assertNoSubqueryRan();
+
+    _subqueryResponses.put(SUBQUERY, idSetResponse(ID_SET));
+    handleRequest(handler, sql, RequestUtils.parseQuery(sql));
+    assertEquals(getSubqueryRequest()._query, SUBQUERY);
+  }
+
+  @Test
   public void testSubqueryInheritsTheOptionsAndTheTimeLeft()
       throws Exception {
-    String subquery = "SET numGroupsLimit = 8; " + SUBQUERY;
-    _subqueryResponses.put(subquery, idSetResponse(ID_SET));
+    String subquery = "SET numGroupsLimit = 8; SET getCursor = false; " + SUBQUERY;
+    BrokerResponse subqueryResponse = idSetResponse(ID_SET);
+    subqueryResponse.setTablesQueried(Set.of("b"));
+    _subqueryResponses.put(subquery, subqueryResponse);
     String sql = "SET timeoutMs = 60000; SET clientQueryId = 'myQuery'; SET dropResults = true; "
-        + "SET numGroupsLimit = 7; SET maxRowsInJoin = 9; "
+        + "SET numGroupsLimit = 7; SET maxRowsInJoin = 9; SET getCursor = true; "
         + "SELECT COUNT(*) FROM a WHERE IN_SUBQUERY(col1, '" + subquery + "') = 1";
     SqlNodeAndOptions sqlNodeAndOptions = RequestUtils.parseQuery(sql);
     long startTimeMs = System.currentTimeMillis();
-    handleRequest(newHandler(new AllowAllAccessControlFactory()), sql, sqlNodeAndOptions);
+    handleRequest(newHandler(new AllowAllAccessControlFactory(), subqueryContext -> {
+      subqueryContext.addAuthorizedQueryTable("b");
+      subqueryContext.addAuthorizedQueryTable("nested");
+      subqueryContext.addAuthorizedLogicalTable("nested");
+      subqueryContext.addAuthorizedPhysicalTables(Set.of("archive_OFFLINE"));
+      subqueryContext.addCursorSubqueryTables(Set.of("nested"));
+      subqueryContext.addAuthorizedLookupTables(Set.of("dimension_OFFLINE"));
+    }), sql, sqlNodeAndOptions);
 
     Request request = getSubqueryRequest();
     assertNotEquals(request._requestId, REQUEST_ID);
@@ -137,6 +178,7 @@ public class MultiStageIdSetSubqueryTest {
     // The options set in the subquery override those of the query
     assertEquals(options.get(QueryOptionKey.NUM_GROUPS_LIMIT), "8");
     assertEquals(options.get(QueryOptionKey.MAX_ROWS_IN_JOIN), "9");
+    assertEquals(options.get(QueryOptionKey.GET_CURSOR), "true");
     // The client query id lets the client cancel the subquery, which fails the query
     assertEquals(options.get(QueryOptionKey.CLIENT_QUERY_ID), "myQuery");
     assertFalse(options.containsKey(QueryOptionKey.DROP_RESULTS));
@@ -153,6 +195,13 @@ public class MultiStageIdSetSubqueryTest {
     // The subquery is reported to the query event listener like any other query
     assertEquals(_completedRequests.size(), 1);
     assertSame(_completedRequests.get(0), request._requestContext);
+
+    RequestContext outerContext = _requests.get(0)._requestContext;
+    assertEquals(outerContext.getAuthorizedQueryTables(), Set.of("a", "b", "nested"));
+    assertEquals(outerContext.getAuthorizedLogicalTables(), Set.of("nested"));
+    assertEquals(outerContext.getAuthorizedPhysicalTables(), Set.of("archive_OFFLINE"));
+    assertEquals(outerContext.getCursorSubqueryTables(), Set.of("b", "nested"));
+    assertEquals(outerContext.getAuthorizedLookupTables(), Set.of("dimension_OFFLINE"));
   }
 
   @Test
@@ -299,6 +348,53 @@ public class MultiStageIdSetSubqueryTest {
   }
 
   @Test
+  public void testExplainCursorUsesCompiledTablesAndFilterDecision()
+      throws Exception {
+    AccessControl control = spy(new AllowAllAccessControlFactory().create());
+    AccessControlFactory factory = mock(AccessControlFactory.class);
+    when(factory.create()).thenReturn(control);
+    MultiStageBrokerRequestHandler handler = newHandler(factory, context -> { }, true);
+    String sql = "SET useMultistageEngine = true; SET getCursor = true; SET cursorNumRows = 1; "
+        + "EXPLAIN PLAN FOR SELECT COUNT(*) FROM a";
+    BrokerResponse plan = handleRequest(handler, sql, RequestUtils.parseQuery(sql));
+    assertTrue(plan.getTablesQueried().isEmpty());
+    assertEquals(_requests.getFirst()._requestContext.getAuthorizedQueryTables(), Set.of("a"));
+
+    // Even if a subsequent lookup returns no filters, the plan was built with one.
+    doReturn(new TableRowColAccessResultImpl(List.of("col1 > 0")), TableRowColAccessResultImpl.unrestricted())
+        .when(control).getRowColFilters(_requesterIdentity, "a");
+    AbstractResponseStore store = mock(AbstractResponseStore.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(null, handler, null, store);
+    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(CommonConstants.Broker.Request.SQL,
+        sql), null, _requesterIdentity, new DefaultRequestContext(), _httpHeaders);
+    assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    verifyNoInteractions(store);
+  }
+
+  @Test
+  public void testCursorRejectsFilteredNestedSubquery()
+      throws Exception {
+    // The child applied a filter, even though the current policy returns no filters.
+    BrokerResponse filtered = idSetResponse(ID_SET);
+    filtered.setRLSFiltersApplied(true);
+    _subqueryResponses.put(SUBQUERY, filtered);
+    MultiStageBrokerRequestHandler handler = newHandler(new AllowAllAccessControlFactory(), context -> { }, true);
+    AbstractResponseStore store = mock(AbstractResponseStore.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(null, handler, null, store);
+    String sql = "SET useMultistageEngine = true; SET getCursor = true; SET cursorNumRows = 1; "
+        + "SELECT COUNT(*) FROM a WHERE IN_SUBQUERY(col1, 'SET getCursor = false; "
+        + "SELECT IDSET(col1) FROM a WHERE IN_SUBQUERY(col1, ''" + SUBQUERY + "'') = 1') = 1";
+    DefaultRequestContext context = new DefaultRequestContext();
+    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(CommonConstants.Broker.Request.SQL,
+        sql), null, _requesterIdentity, context, _httpHeaders);
+    assertEquals(_requests.getLast()._query, SUBQUERY);
+    assertEquals(context.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertTrue(response.getExceptions().getFirst().getMessage().contains("regular query"));
+    verifyNoInteractions(store);
+  }
+
+  @Test
   public void testExplainRunsNoSubqueries()
       throws Exception {
     MultiStageBrokerRequestHandler handler = newHandler(new AllowAllAccessControlFactory());
@@ -409,6 +505,19 @@ public class MultiStageIdSetSubqueryTest {
 
   private MultiStageBrokerRequestHandler newHandler(AccessControlFactory accessControlFactory)
       throws IOException {
+    return newHandler(accessControlFactory, context -> {
+    });
+  }
+
+  private MultiStageBrokerRequestHandler newHandler(AccessControlFactory accessControlFactory,
+      Consumer<RequestContext> populateSubqueryContext)
+      throws IOException {
+    return newHandler(accessControlFactory, populateSubqueryContext, false);
+  }
+
+  private MultiStageBrokerRequestHandler newHandler(AccessControlFactory accessControlFactory,
+      Consumer<RequestContext> populateSubqueryContext, boolean enableRowFilters)
+      throws IOException {
     int port1 = NetUtils.findOpenPort();
     int port2 = NetUtils.findOpenPort();
     MockRoutingManagerFactory factory = new MockRoutingManagerFactory(port1, port2);
@@ -422,6 +531,7 @@ public class MultiStageIdSetSubqueryTest {
         new WorkerManager("Broker_localhost", "localhost", NetUtils.findOpenPort(), routingManager);
 
     PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(CommonConstants.Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH, enableRowFilters);
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, "localhost");
     config.setProperty(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, Integer.toString(NetUtils.findOpenPort()));
     BrokerQueryEventListenerFactory.init(config);
@@ -452,10 +562,12 @@ public class MultiStageIdSetSubqueryTest {
           throw error;
         }
         BrokerResponse response = _subqueryResponses.get(query);
-        return response != null
-            ? response
-            : super.handleRequestThrowing(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext,
-                httpHeaders);
+        if (response != null) {
+          populateSubqueryContext.accept(requestContext);
+          return response;
+        }
+        return super.handleRequestThrowing(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext,
+            httpHeaders);
       }
 
       @Override

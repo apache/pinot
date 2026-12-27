@@ -22,9 +22,9 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -44,9 +44,11 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.operator.blocks.InstanceResponseBlock;
+import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.BaseResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.BaseResultsBlock.EarlyTerminationReason;
 import org.apache.pinot.core.operator.blocks.results.ExplainV2ResultBlock;
+import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.MetadataResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.SelectionResultsBlock;
 import org.apache.pinot.core.plan.ExplainInfo;
@@ -55,7 +57,9 @@ import org.apache.pinot.core.query.executor.ResultsBlockStreamer;
 import org.apache.pinot.core.query.logger.ServerQueryLogger;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.apache.pinot.query.planner.plannode.ExplainedNode;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
@@ -64,6 +68,7 @@ import org.apache.pinot.query.runtime.blocks.SuccessMseBlock;
 import org.apache.pinot.query.runtime.operator.utils.TypeUtils;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.OpChainExecutionContext;
+import org.apache.pinot.query.runtime.plan.server.ServerPlanRequestContext;
 import org.apache.pinot.spi.exception.EarlyTerminationException;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.TerminationException;
@@ -97,6 +102,9 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
   private final StatMap<StatKey> _statMap = new StatMap<>(StatKey.class);
   private final AtomicReference<ErrorMseBlock> _errorBlock = new AtomicReference<>();
   private final ResultsBlockStreamer _resultsBlockStreamer = this::addResultsBlock;
+  /// Whether to fail when the single-stage group-by of this leaf reaches `numGroupsLimit`. See
+  /// [#isErrorOnNumGroupsLimit(OpChainExecutionContext)].
+  private final boolean _errorOnNumGroupsLimit;
   @Nullable
   private final MultiStageQueryStats _pipelineBreakerStats;
 
@@ -134,6 +142,29 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     _blockingQueue = new ArrayBlockingQueue<>(maxStreamingPendingBlocks != null ? maxStreamingPendingBlocks
         : QueryOptionValue.DEFAULT_MAX_STREAMING_PENDING_BLOCKS);
     _pipelineBreakerStats = pipelineBreakerStats;
+    _errorOnNumGroupsLimit = isErrorOnNumGroupsLimit(context);
+  }
+
+  /// Whether this leaf fails when its single-stage group-by reaches `numGroupsLimit`, as `errorOnNumGroupsLimit` asks.
+  ///
+  /// The intermediate [AggregateOperator] cannot detect a leaf that dropped groups: it checks only its own groups, and
+  /// when the hash exchange spreads them over workers that each stay under the limit, none of them fails. So the leaf
+  /// checks too. It resolves the option like [AggregateOperator], from the aggregate at the leaf-stage boundary. A
+  /// leaf without an aggregate has no group limit.
+  private static boolean isErrorOnNumGroupsLimit(OpChainExecutionContext context) {
+    PlanNode leafAggregate = getLeafAggregateBoundary(context);
+    return leafAggregate != null
+        && AggregateOperator.getErrorOnNumGroupsLimit(leafAggregate.getNodeHint(), context.getOpChainMetadata());
+  }
+
+  @Nullable
+  private static PlanNode getLeafAggregateBoundary(OpChainExecutionContext context) {
+    ServerPlanRequestContext leafStageContext = context.getLeafStageContext();
+    PlanNode boundaryNode = leafStageContext != null ? leafStageContext.getLeafStageBoundaryNode() : null;
+    if (boundaryNode instanceof AggregateNode || boundaryNode instanceof MvAggregateNode) {
+      return boundaryNode;
+    }
+    return null;
   }
 
   public List<ServerQueryRequest> getRequests() {
@@ -512,10 +543,10 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     return _executorService.submit(() -> {
       try {
         execute();
-      } catch (Exception e) {
-        LOGGER.error("Caught exception while executing leaf stage", e);
-        setErrorBlock(
-            ErrorMseBlock.fromError(QueryErrorCode.INTERNAL, "Caught exception while executing leaf stage: " + e));
+      } catch (Throwable t) {
+        // Catch errors too (e.g. StackOverflowError): without an error block the consumer reads the last results
+        // block below as a clean end of stream and returns a partial result.
+        setErrorBlock(toExecutionErrorBlock(t, "executing leaf stage"));
       } finally {
         // Always add the last results block to mark the end of the execution and notify the main thread waiting for the
         // results block.
@@ -549,8 +580,9 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
             // Drain the latch when receiving exception block and not wait for the other thread to finish
             executeOneRequest(request, latch::countDown);
           } catch (Throwable t) {
-            // TODO: We need to propagate this error back
-            LOGGER.error("Caught exception while executing leaf stage on hybrid table", t);
+            setErrorBlock(toExecutionErrorBlock(t, "executing leaf stage on " + request.getTableNameWithType()));
+            // Drain the latch, as on an exception block, so the other table does not delay the error
+            latch.countDown();
           } finally {
             latch.countDown();
           }
@@ -570,6 +602,24 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     }
   }
 
+  /// Converts a failure of the leaf execution, or of one per-table execution of a hybrid table, into an error block.
+  /// Without it the stream ends cleanly: the query returns no rows, or the rows of the other table of a hybrid table.
+  ///
+  /// A [TerminationException] (cancellation, OOM kill, ...) keeps its own error code, so a terminated query is not
+  /// reported as an internal error. Any other failure is an internal error.
+  ///
+  /// When an execution fails because the operator cancelled it (timeout, cancellation, or an error in the other
+  /// table), the operator has already set its error block, and [#setErrorBlock] keeps the first one.
+  private static ErrorMseBlock toExecutionErrorBlock(Throwable t, String context) {
+    if (t instanceof TerminationException) {
+      QueryErrorCode errorCode = ((TerminationException) t).getErrorCode();
+      return ErrorMseBlock.fromError(errorCode, Objects.requireNonNullElse(t.getMessage(),
+          errorCode.getDefaultMessage()));
+    }
+    LOGGER.error("Caught exception while {}", context, t);
+    return ErrorMseBlock.fromError(QueryErrorCode.INTERNAL, "Caught exception while " + context + ": " + t);
+  }
+
   private void executeOneRequest(ServerQueryRequest request, @Nullable Runnable onException) {
     InstanceResponseBlock instanceResponseBlock =
         _queryExecutor.execute(request, _executorService, _resultsBlockStreamer);
@@ -584,6 +634,12 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     Map<Integer, String> exceptions = instanceResponseBlock.getExceptions();
     if (!exceptions.isEmpty()) {
       setErrorBlock(ErrorMseBlock.fromMap(QueryErrorCode.fromKeyMap(exceptions)));
+      if (onException != null) {
+        onException.run();
+      }
+    } else if (_errorOnNumGroupsLimit && _statMap.getBoolean(StatKey.NUM_GROUPS_LIMIT_REACHED)) {
+      // Checked after the exceptions, so that the limit error does not hide a more specific one
+      setErrorBlock(numGroupsLimitErrorBlock());
       if (onException != null) {
         onException.run();
       }
@@ -613,10 +669,30 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     if (_terminated) {
       throw new EarlyTerminationException("Query has been terminated");
     }
+    // A streaming group-by flushes partial blocks that already carry the flag: fail without waiting for the SSE to
+    // finish. The block is still queued, so that the opchain thread wakes up and returns the error block. That
+    // thread then terminates the operator, and the next block the SSE sends throws EarlyTerminationException.
+    if (_errorOnNumGroupsLimit && resultsBlock instanceof GroupByResultsBlock
+        && ((GroupByResultsBlock) resultsBlock).isNumGroupsLimitReached()) {
+      setErrorBlock(numGroupsLimitErrorBlock());
+    }
     if (!_blockingQueue.offer(resultsBlock, _context.getPassiveDeadlineMs() - System.currentTimeMillis(),
         TimeUnit.MILLISECONDS)) {
       throw new TimeoutException("Timed out waiting to add results block");
     }
+  }
+
+  /// The message names the limit of the leaf and how to raise it. The leaf takes its limit from the `num_groups_limit`
+  /// hint of its boundary aggregate, else the `numGroupsLimit` query option or the server config.
+  private ErrorMseBlock numGroupsLimitErrorBlock() {
+    PlanNode leafAggregate = getLeafAggregateBoundary(_context);
+    Integer numGroupsLimit = leafAggregate != null
+        ? AggregateOperator.getNumGroupsLimit(leafAggregate.getNodeHint(), _context.getOpChainMetadata())
+        : QueryOptionsUtils.getNumGroupsLimit(_context.getOpChainMetadata());
+    String limit = numGroupsLimit != null ? numGroupsLimit + " groups" : "the server default number of groups";
+    return ErrorMseBlock.fromError(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED,
+        AggregateOperator.numGroupsLimitReachedMessage(_operatorId) + ". The leaf stage stops at " + limit
+            + " per segment. Raise it with the numGroupsLimit query option or the num_groups_limit hint");
   }
 
   private void terminateAndClearResultsBlocks() {
@@ -732,22 +808,44 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     assert resultRows != null && inputDataSchema != null;
     ColumnDataType[] inputStoredTypes = inputDataSchema.getStoredColumnDataTypes();
     ColumnDataType[] outputStoredTypes = _dataSchema.getStoredColumnDataTypes();
-    if (!Arrays.equals(inputStoredTypes, outputStoredTypes)) {
-      for (Object[] row : resultRows) {
-        convertRow(row, inputStoredTypes, outputStoredTypes);
+    QueryContext queryContext = _requests.get(0).getQueryContext();
+    // Convert the columns whose stored types differ, and the STRING final aggregation results, which can be objects
+    // stored as their strings, e.g. raw sketches
+    int numColumns = outputStoredTypes.length;
+    int firstFinalResultColId = getFirstFinalResultColId(block, queryContext, numColumns);
+    int[] colIdsToConvert = new int[numColumns];
+    int numColumnsToConvert = 0;
+    for (int colId = 0; colId < numColumns; colId++) {
+      if (inputStoredTypes[colId] != outputStoredTypes[colId]
+          || (colId >= firstFinalResultColId && outputStoredTypes[colId] == ColumnDataType.STRING)) {
+        colIdsToConvert[numColumnsToConvert++] = colId;
       }
     }
-    return new RowHeapDataBlock(resultRows, _dataSchema, _requests.get(0).getQueryContext().getAggregationFunctions());
+    if (numColumnsToConvert > 0) {
+      for (Object[] row : resultRows) {
+        for (int i = 0; i < numColumnsToConvert; i++) {
+          int colId = colIdsToConvert[i];
+          Object value = row[colId];
+          if (value != null) {
+            row[colId] = TypeUtils.convert(value, outputStoredTypes[colId]);
+          }
+        }
+      }
+    }
+    return new RowHeapDataBlock(resultRows, _dataSchema, queryContext.getAggregationFunctions());
   }
 
-  public static void convertRow(Object[] row, ColumnDataType[] inputStoredTypes, ColumnDataType[] outputStoredTypes) {
-    int numColumns = row.length;
-    for (int colId = 0; colId < numColumns; colId++) {
-      Object value = row[colId];
-      if (value != null && inputStoredTypes[colId] != outputStoredTypes[colId]) {
-        row[colId] = TypeUtils.convert(value, outputStoredTypes[colId]);
-      }
+  /// Returns the index of the first final aggregation result column of the block, or `numColumns` when the block does
+  /// not hold final aggregation results, which the server returns when the query asks for them.
+  private static int getFirstFinalResultColId(BaseResultsBlock block, QueryContext queryContext, int numColumns) {
+    if (block instanceof AggregationResultsBlock && queryContext.isServerReturnFinalResult()) {
+      return 0;
     }
+    if (block instanceof GroupByResultsBlock && (queryContext.isServerReturnFinalResult()
+        || queryContext.isServerReturnFinalResultKeyUnpartitioned())) {
+      return queryContext.getNumGroupByKeyColumns();
+    }
+    return numColumns;
   }
 
   public enum StatKey implements StatMap.Key {

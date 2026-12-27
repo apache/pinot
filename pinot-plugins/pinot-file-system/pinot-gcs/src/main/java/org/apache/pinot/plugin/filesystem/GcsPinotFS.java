@@ -81,7 +81,7 @@ public class GcsPinotFS extends BasePinotFS {
     String userAgent = "apache-pinot/" + version + " (GPN:apache-pinot)";
     Credentials credentials = null;
     try {
-      StorageOptions.Builder storageBuilder = StorageOptions.newBuilder()
+      StorageOptions.Builder storageBuilder = StorageOptions.http()
           .setHeaderProvider(FixedHeaderProvider.create(Map.of("User-Agent", userAgent)));
       if (!Strings.isNullOrEmpty(config.getProperty(PROJECT_ID))) {
         LOGGER.info("Configs are: {}, {}", PROJECT_ID, config.getProperty(PROJECT_ID));
@@ -323,7 +323,9 @@ public class GcsPinotFS extends BasePinotFS {
     checkState(!dstFile.isDirectory(), "File '%s' must not be a directory", dstFile);
     FileUtils.forceMkdir(dstFile.getParentFile());
     Blob blob = getBlob(new GcsUri(srcUri));
-    checkState(existsBlob(blob), "File '%s' does not exists", srcUri);
+    if (!existsBlob(blob)) {
+      throw new FileNotFoundException("File '" + srcUri + "' does not exist");
+    }
     blob.downloadTo(dstFile.toPath());
   }
 

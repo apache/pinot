@@ -19,6 +19,8 @@
 package org.apache.pinot.plugin.minion.tasks.materializedview;
 
 import com.google.common.base.Preconditions;
+import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.auth.NullAuthProvider;
 import org.apache.pinot.common.config.GrpcConfig;
 import org.apache.pinot.materializedview.executor.GrpcMaterializedViewQueryExecutor;
 import org.apache.pinot.materializedview.executor.MaterializedViewQueryExecutor;
@@ -28,9 +30,12 @@ import org.apache.pinot.minion.executor.MinionTaskZkMetadataManager;
 import org.apache.pinot.minion.executor.PinotTaskExecutor;
 import org.apache.pinot.minion.executor.PinotTaskExecutorFactory;
 import org.apache.pinot.spi.annotations.minion.TaskExecutorFactory;
+import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 /// Factory for creating [MaterializedViewTaskExecutor] instances.
@@ -43,14 +48,26 @@ import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 /// reuse and load balancing.
 @TaskExecutorFactory
 public class MaterializedViewTaskExecutorFactory implements PinotTaskExecutorFactory {
+  private static final Logger LOGGER = LoggerFactory.getLogger(MaterializedViewTaskExecutorFactory.class);
+
   private MinionTaskZkMetadataManager _zkMetadataManager;
   private MinionConf _minionConf;
+  private AuthProvider _publicationAuthProvider;
   private volatile MaterializedViewQueryExecutor _queryExecutor;
 
   @Override
   public void init(MinionTaskZkMetadataManager zkMetadataManager, MinionConf minionConf) {
     _zkMetadataManager = zkMetadataManager;
     _minionConf = minionConf;
+    _publicationAuthProvider = AuthProviderUtils.extractAuthProvider(minionConf,
+        MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE);
+    if (_publicationAuthProvider instanceof NullAuthProvider) {
+      LOGGER.warn("No materialized-view publisher credentials configured. For authenticated controllers, configure"
+              + " {}.token or {}.provider.class on Minions and authorize the publisher on controllers."
+              + " AllowAllAccessFactory permits publication without credentials.",
+          MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE,
+          MaterializedViewTaskExecutor.PUBLICATION_AUTH_NAMESPACE);
+    }
   }
 
   @Override
@@ -81,6 +98,7 @@ public class MaterializedViewTaskExecutorFactory implements PinotTaskExecutorFac
         }
       }
     }
-    return new MaterializedViewTaskExecutor(_zkMetadataManager, _minionConf, _queryExecutor);
+    return new MaterializedViewTaskExecutor(_zkMetadataManager, _minionConf, _queryExecutor,
+        _publicationAuthProvider);
   }
 }

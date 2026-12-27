@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.segment.local.realtime.converter.stats;
 
-import java.io.File;
 import javax.annotation.Nullable;
 import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.creator.SegmentCreationDataSource;
@@ -28,19 +27,18 @@ import org.apache.pinot.spi.data.readers.RecordReader;
 import org.roaringbitmap.RoaringBitmap;
 
 
-/// Segment creation data source that is based on an in-memory realtime segment.
+/// Segment creation data source that is based on an in-memory realtime segment. The segment is built column by column
+/// from the values of the mutable segment, so there is no record reader.
 public class MutableSegmentCreationDataSource implements SegmentCreationDataSource {
   private final MutableSegment _mutableSegment;
-  private final RecordReader _recordReader;
   private final int[] _sortedDocIds;
   @Nullable
   private final String _sortedColumn;
   private final RoaringBitmap _validDocIds;
 
-  public MutableSegmentCreationDataSource(MutableSegment mutableSegment, RecordReader recordReader,
-      @Nullable int[] sortedDocIds, @Nullable String sortedColumn, @Nullable RoaringBitmap validDocIds) {
+  public MutableSegmentCreationDataSource(MutableSegment mutableSegment, @Nullable int[] sortedDocIds,
+      @Nullable String sortedColumn, @Nullable RoaringBitmap validDocIds) {
     _mutableSegment = mutableSegment;
-    _recordReader = recordReader;
     _sortedDocIds = sortedDocIds;
     _sortedColumn = sortedColumn;
     _validDocIds = validDocIds;
@@ -54,11 +52,23 @@ public class MutableSegmentCreationDataSource implements SegmentCreationDataSour
 
   @Override
   public RecordReader getRecordReader() {
-    return _recordReader;
+    throw new UnsupportedOperationException("RecordReader not supported for a mutable segment");
   }
 
-  /// Returns the consumer directory of the realtime segment
-  public File getConsumerDir() {
-    return _mutableSegment.getConsumerDir();
+  /// Returns the mutable segment to build the segment from.
+  public MutableSegment getMutableSegment() {
+    return _mutableSegment;
+  }
+
+  /// Returns the order to write the documents in, `null` to keep the order of the mutable segment.
+  @Nullable
+  public int[] getSortedDocIds() {
+    return _sortedDocIds;
+  }
+
+  /// Returns the documents to keep, `null` to keep all of them.
+  @Nullable
+  public RoaringBitmap getValidDocIds() {
+    return _validDocIds;
   }
 }

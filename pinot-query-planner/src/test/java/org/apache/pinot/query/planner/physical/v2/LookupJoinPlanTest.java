@@ -18,15 +18,21 @@
  */
 package org.apache.pinot.query.planner.physical.v2;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.core.routing.MockRoutingManagerFactory;
 import org.apache.pinot.core.routing.RoutingManager;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
+import org.apache.pinot.query.planner.physical.DispatchablePlanContext;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
+import org.apache.pinot.query.planner.physical.DispatchablePlanMetadata;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.planner.plannode.JoinNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
@@ -43,6 +49,8 @@ import static org.testng.Assert.*;
 
 public class LookupJoinPlanTest {
 
+  private RoutingManager _routingManager;
+  private TableCache _tableCache;
   private QueryEnvironment _queryEnvironment;
 
   @BeforeClass
@@ -62,15 +70,17 @@ public class LookupJoinPlanTest {
         factory.registerSegment(2, entry.getKey(), segment);
       }
     }
-    RoutingManager routingManager = factory.buildRoutingManager(null);
-    TableCache tableCache = factory.buildTableCache();
-    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", 3, routingManager);
+    _routingManager = factory.buildRoutingManager(null);
+    _tableCache = factory.buildTableCache();
+    _queryEnvironment = newQueryEnvironment(new WorkerManager("Broker_localhost", "localhost", 3, _routingManager));
+  }
 
-    _queryEnvironment = new QueryEnvironment(
+  private QueryEnvironment newQueryEnvironment(WorkerManager workerManager) {
+    return new QueryEnvironment(
         QueryEnvironment.configBuilder()
             .requestId(-1L)
             .database(CommonConstants.DEFAULT_DATABASE)
-            .tableCache(tableCache)
+            .tableCache(_tableCache)
             .workerManager(workerManager)
             .defaultUsePhysicalOptimizer(true)
             .defaultInferPartitionHint(true)
@@ -346,6 +356,62 @@ public class LookupJoinPlanTest {
       assertNull(findLookupJoinNode(root),
           "Non-lookup query should not contain any lookup JoinNode");
     }
+  }
+
+  /// The leaf-stage segment filter of the worker manager narrows the fact table of a lookup join.
+  @Test
+  public void testLeafStageSegmentFilterAppliesToFactTableOfLookupJoin() {
+    String query = "SELECT /*+ joinOptions(join_strategy='lookup') */ c.col1, b.col2 "
+        + "FROM c JOIN b_REALTIME b ON c.col1 = b.col1";
+
+    try (QueryEnvironment.CompiledQuery compiledQuery =
+        newQueryEnvironment(newWorkerManagerFilteringTableC()).compile(query)) {
+      DispatchableSubPlan plan = compiledQuery.planQuery(0).getQueryPlan();
+      List<String> factTableSegments = new ArrayList<>();
+      boolean hasLookupJoin = false;
+      for (DispatchablePlanFragment fragment : plan.getQueryStageMap().values()) {
+        if ("c".equals(fragment.getTableName())) {
+          fragment.getWorkerIdToSegmentsMap().values()
+              .forEach(segmentsMap -> factTableSegments.addAll(segmentsMap.get("OFFLINE").getSegments()));
+        }
+        hasLookupJoin |= findLookupJoinNode(fragment.getPlanFragment().getFragmentRoot()) != null;
+      }
+      assertEquals(factTableSegments, List.of("c2"));
+      assertTrue(hasLookupJoin);
+    }
+  }
+
+  /// A leaf-stage segment filter that narrows the dimension table of a lookup join fails planning: the join reads the
+  /// whole dimension table from the server, whatever the filter leaves of it.
+  @Test
+  public void testLeafStageSegmentFilterCannotNarrowDimensionTableOfLookupJoin() {
+    String query = "SELECT /*+ joinOptions(join_strategy='lookup') */ b.col1, c.col2 "
+        + "FROM b_REALTIME b JOIN c ON b.col1 = c.col1";
+
+    try (QueryEnvironment.CompiledQuery compiledQuery =
+        newQueryEnvironment(newWorkerManagerFilteringTableC()).compile(query)) {
+      RuntimeException e = expectThrows(RuntimeException.class, () -> compiledQuery.planQuery(0));
+      assertTrue(e.getMessage().contains("Cannot filter segments of lookup join dimension table c"), e.getMessage());
+    }
+  }
+
+  /// Returns a worker manager whose leaf-stage segment filter keeps only the segment `c2` of the table `c`.
+  private WorkerManager newWorkerManagerFilteringTableC() {
+    return new WorkerManager("Broker_localhost", "localhost", 3, _routingManager) {
+      @Override
+      protected void filterLeafStageSegments(DispatchablePlanContext context, DispatchablePlanMetadata metadata) {
+        if (!metadata.getScannedTables().get(0).equals("c")) {
+          return;
+        }
+        Map<Integer, Map<String, SegmentsToQuery>> filteredSegmentsMap = new HashMap<>();
+        metadata.getWorkerIdToSegmentsMap().forEach((workerId, segmentsMap) -> {
+          List<String> keptSegments = new ArrayList<>(segmentsMap.get("OFFLINE").getSegments());
+          keptSegments.retainAll(Set.of("c2"));
+          filteredSegmentsMap.put(workerId, Map.of("OFFLINE", new SegmentsToQuery(keptSegments)));
+        });
+        metadata.setWorkerIdToSegmentsMap(filteredSegmentsMap);
+      }
+    };
   }
 
   private boolean hasTableScanChild(PlanNode node) {

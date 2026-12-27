@@ -43,7 +43,7 @@ import org.apache.pinot.core.query.executor.ResultsBlockStreamer;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
@@ -84,9 +84,9 @@ public class StreamingDistinctCombineOperatorTest {
   // The MSE leaf stage pushes no LIMIT down, so the leaf query runs with Integer.MAX_VALUE. That is what makes
   // DistinctTable.hasLimit() false and sends every executor down the unbounded add path, so model it here.
   private static final String NO_LIMIT = " LIMIT " + Integer.MAX_VALUE;
-  // A filter (any filter) keeps DistinctPlanNode off the DictionaryBasedDistinctOperator fast path, which reads the
-  // whole dictionary instead of scanning.
-  private static final String MATCH_ALL = " WHERE intColumn >= 0";
+  // Matches every document, but on a raw column, so the planner cannot tell. That keeps DistinctPlanNode off the
+  // DictionaryBasedDistinctOperator fast path, which reads the whole dictionary instead of scanning.
+  private static final String MATCH_ALL = " WHERE rawStringColumn <> 'none'";
 
   private static final TableConfig TABLE_CONFIG =
       new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
@@ -134,8 +134,8 @@ public class StreamingDistinctCombineOperatorTest {
     segmentGeneratorConfig.setSegmentName(segmentName);
     segmentGeneratorConfig.setOutDir(TEMP_DIR.getPath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(records));
     driver.build();
 
     return ImmutableSegmentLoader.load(new File(TEMP_DIR, segmentName), ReadMode.mmap);
@@ -165,8 +165,8 @@ public class StreamingDistinctCombineOperatorTest {
         String segmentName = "disjointSegment_" + index;
         segmentGeneratorConfig.setSegmentName(segmentName);
         segmentGeneratorConfig.setOutDir(disjointDir.getPath());
-        SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-        driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+            new GenericRowRecordReader(records));
         driver.build();
         segments.add(ImmutableSegmentLoader.load(new File(disjointDir, segmentName), ReadMode.mmap));
       }
@@ -490,14 +490,13 @@ public class StreamingDistinctCombineOperatorTest {
         String segmentName = "nullSegment_" + index;
         segmentGeneratorConfig.setSegmentName(segmentName);
         segmentGeneratorConfig.setOutDir(nullDir.getPath());
-        SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-        driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+        SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+            new GenericRowRecordReader(records));
         driver.build();
         segments.add(ImmutableSegmentLoader.load(new File(nullDir, segmentName), ReadMode.mmap));
       }
 
-      QueryContext queryContext =
-          newQueryContext("SELECT DISTINCT nullableColumn FROM testTable" + MATCH_ALL + NO_LIMIT);
+      QueryContext queryContext = newQueryContext("SELECT DISTINCT nullableColumn FROM testTable" + NO_LIMIT);
       queryContext.setNullHandlingEnabled(true);
       List<Operator> operators = new ArrayList<>(segments.size());
       for (IndexSegment segment : segments) {

@@ -29,11 +29,10 @@ import org.apache.avro.generic.GenericRecord;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.PinotBuffersAfterClassCheckRule;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.Dictionary;
 import org.apache.pinot.segment.spi.index.reader.InvertedIndexReader;
@@ -78,8 +77,7 @@ public class BitmapInvertedIndexTest implements PinotBuffersAfterClassCheckRule 
 
     SegmentGeneratorConfig segmentGeneratorConfig =
         SegmentTestUtils.getSegmentGeneratorConfigWithoutTimeColumn(_avroFile, INDEX_DIR, RAW_TABLE_NAME);
-    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig);
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig);
     driver.build();
 
     _segmentDirectory = new File(INDEX_DIR, driver.getSegmentName());
@@ -105,6 +103,7 @@ public class BitmapInvertedIndexTest implements PinotBuffersAfterClassCheckRule 
     IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, schema);
     indexLoadingConfig.setReadMode(readMode);
     IndexSegment indexSegment = ImmutableSegmentLoader.load(_segmentDirectory, indexLoadingConfig);
+    int numDocs = indexSegment.getSegmentMetadata().getTotalDocs();
 
     // Compare the loaded inverted index with the record in avro file
     try (DataFileStream<GenericRecord> reader = new DataFileStream<>(new FileInputStream(_avroFile),
@@ -121,7 +120,7 @@ public class BitmapInvertedIndexTest implements PinotBuffersAfterClassCheckRule 
           int size = dictionary.length();
           if (dataSource.getDataSourceMetadata().isSorted()) {
             for (int i = 0; i < size; i++) {
-              Pairs.IntPair minMaxRange = (Pairs.IntPair) invertedIndex.getDocIds(i);
+              Pairs.IntPair minMaxRange = (Pairs.IntPair) invertedIndex.getDocIds(i, numDocs);
               int min = minMaxRange.getLeft();
               int max = minMaxRange.getRight();
               if (i == dictId) {
@@ -132,7 +131,8 @@ public class BitmapInvertedIndexTest implements PinotBuffersAfterClassCheckRule 
             }
           } else {
             for (int i = 0; i < size; i++) {
-              ImmutableRoaringBitmap immutableRoaringBitmap = (ImmutableRoaringBitmap) invertedIndex.getDocIds(i);
+              ImmutableRoaringBitmap immutableRoaringBitmap =
+                  (ImmutableRoaringBitmap) invertedIndex.getDocIds(i, numDocs);
               if (i == dictId) {
                 Assert.assertTrue(immutableRoaringBitmap.contains(docId));
               } else {

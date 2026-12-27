@@ -19,6 +19,7 @@
 package org.apache.pinot.controller.helix.core;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.builder.CustomModeISBuilder;
@@ -96,15 +97,20 @@ public class PinotTableIdealStateBuilder {
       DEFAULT_IDEALSTATE_UPDATE_RETRY_POLICY.attempt(partitionGroupMetadataFetcher);
       return partitionGroupMetadataFetcher.getStreamMetadataList();
     } catch (Exception e) {
-      Exception fetcherException = partitionGroupMetadataFetcher.getException();
+      Throwable cause = partitionGroupMetadataFetcher.getException();
+      if (cause == null) {
+        // The retry policy wraps exceptions thrown before the fetcher records them.
+        cause = Objects.requireNonNullElse(e.getCause(), e);
+      }
       String tableNameWithType = streamConfigs.get(0).getTableNameWithType();
-      LOGGER.error("Could not get StreamMetadata for topic: {} of table: {}",
-          streamConfigs.stream().map(StreamConfig::getTopicName).collect(Collectors.joining(",")),
-          tableNameWithType, fetcherException);
+      String topicNames = streamConfigs.stream().map(StreamConfig::getTopicName).collect(Collectors.joining(","));
+      LOGGER.error("Could not get StreamMetadata for topic: {} of table: {}", topicNames, tableNameWithType, cause);
       ControllerMetrics controllerMetrics = ControllerMetrics.get();
       controllerMetrics.addMeteredTableValue(tableNameWithType, ControllerMeter.PARTITION_GROUP_METADATA_FETCH_ERROR,
           1L);
-      throw new RuntimeException(fetcherException);
+      throw new RuntimeException(
+          "Could not get stream metadata for table " + tableNameWithType + " (topics: " + topicNames + "): " + cause,
+          cause);
     }
   }
 }

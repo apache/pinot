@@ -32,6 +32,15 @@ public class AccessControlUtilsTest {
   private final String _endpoint = "/testEndpoint";
 
   @Test
+  public void testDefaultMaterializedViewWritePolicy() {
+    AccessControl accessControl = new AccessControl() {
+    };
+    HttpHeaders headers = Mockito.mock(HttpHeaders.class);
+    Assert.assertTrue(accessControl.hasAccess(_table, AccessType.CREATE, headers, _endpoint));
+    Assert.assertFalse(accessControl.canWriteMaterializedView(headers, _table + "_OFFLINE"));
+  }
+
+  @Test
   public void testValidatePermissionAllowed() {
     AccessControl ac = Mockito.mock(AccessControl.class);
     HttpHeaders mockHttpHeaders = Mockito.mock(HttpHeaders.class);

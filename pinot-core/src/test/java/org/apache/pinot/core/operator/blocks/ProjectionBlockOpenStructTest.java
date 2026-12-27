@@ -18,20 +18,45 @@
  */
 package org.apache.pinot.core.operator.blocks;
 
+import java.io.File;
+import java.nio.file.Files;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.apache.commons.io.FileUtils;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.common.DataBlockCache;
 import org.apache.pinot.core.common.DataFetcher;
+import org.apache.pinot.core.operator.ColumnContext;
+import org.apache.pinot.core.operator.transform.function.IdentifierTransformFunction;
+import org.apache.pinot.core.operator.transform.function.ItemTransformFunction;
+import org.apache.pinot.core.operator.transform.function.LiteralTransformFunction;
+import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
+import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.local.segment.readers.PinotSegmentUtil;
+import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.segment.spi.datasource.OpenStructDataSource;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
-import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.ComplexFieldSpec;
+import org.apache.pinot.spi.data.DimensionFieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
+import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.ReadMode;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -54,7 +79,10 @@ public class ProjectionBlockOpenStructTest {
 
   /// OPEN_STRUCT parent: an empty index container, so {@code getForwardIndex()} is null.
   private static OpenStructDataSource mockOpenStructDataSource() {
-    return mock(OpenStructDataSource.class);
+    OpenStructDataSource dataSource = mock(OpenStructDataSource.class);
+    when(dataSource.getFieldSpec()).thenReturn(new ComplexFieldSpec(OPEN_STRUCT_COLUMN, DataType.OPEN_STRUCT, true,
+        Map.of()));
+    return dataSource;
   }
 
   private static DataSource mockPlainDataSource() {
@@ -64,7 +92,7 @@ public class ProjectionBlockOpenStructTest {
     doReturn(forwardIndex).when(dataSource).getForwardIndex();
     DataSourceMetadata metadata = mock(DataSourceMetadata.class);
     when(metadata.isSingleValue()).thenReturn(true);
-    when(metadata.getDataType()).thenReturn(FieldSpec.DataType.LONG);
+    when(metadata.getDataType()).thenReturn(DataType.LONG);
     when(dataSource.getDataSourceMetadata()).thenReturn(metadata);
     return dataSource;
   }
@@ -108,6 +136,54 @@ public class ProjectionBlockOpenStructTest {
     assertNotNull(projectionBlock.getBlockValueSet(new String[]{OPEN_STRUCT_COLUMN, KEY}));
   }
 
+  /// Two expressions over the same STRING key in one projection, read as INT: `CAST(m['k'] AS INT)` and
+  /// `CAST(m['k'] AS INT) > 0`. The first bulk read throws on the padded `" 100 "` and falls back to the conversion,
+  /// which trims. The cache had marked the column loaded before the fetch, so the partly filled array it kept was
+  /// handed to the second expression, which read `[0, 0]` and got the comparison wrong.
+  @Test
+  public void testAFailedNumericReadIsNotCachedForTheNextExpression() {
+    String[] values = {" 100 ", "1"};
+    ForwardIndexReader<?> forwardIndex = mock(ForwardIndexReader.class);
+    when(forwardIndex.isDictionaryEncoded()).thenReturn(false);
+    when(forwardIndex.isSingleValue()).thenReturn(true);
+    when(forwardIndex.getStoredType()).thenReturn(DataType.STRING);
+    when(forwardIndex.getString(anyInt(), any())).thenAnswer(invocation -> values[invocation.<Integer>getArgument(0)]);
+    doCallRealMethod().when(forwardIndex).readValuesSV(any(int[].class), anyInt(), any(int[].class), any());
+    doCallRealMethod().when(forwardIndex).readValuesSV(any(int[].class), anyInt(), any(String[].class), any());
+    DataSource keyDataSource = mock(DataSource.class);
+    doReturn(forwardIndex).when(keyDataSource).getForwardIndex();
+    DataSourceMetadata metadata = mock(DataSourceMetadata.class);
+    when(metadata.isSingleValue()).thenReturn(true);
+    when(metadata.getDataType()).thenReturn(DataType.STRING);
+    when(keyDataSource.getDataSourceMetadata()).thenReturn(metadata);
+    OpenStructDataSource openStructDataSource = mockOpenStructDataSource();
+    when(openStructDataSource.getDataSource(KEY)).thenReturn(keyDataSource);
+    Map<String, DataSource> dataSourceMap = new HashMap<>();
+    dataSourceMap.put(OPEN_STRUCT_COLUMN, openStructDataSource);
+    DataBlockCache dataBlockCache = new DataBlockCache(new DataFetcher(dataSourceMap, Map.of()));
+    dataBlockCache.initNewBlock(new int[]{0, 1}, 2);
+    ProjectionBlock projectionBlock = new ProjectionBlock(dataSourceMap, dataBlockCache);
+
+    // Planned as STRING, as the multi-stage engine plans a key the segment stores as STRING.
+    assertEquals(stringKeyReadAsInt(openStructDataSource).transformToIntValuesSV(projectionBlock), new int[]{100, 1});
+    assertEquals(stringKeyReadAsInt(openStructDataSource).transformToIntValuesSV(projectionBlock), new int[]{100, 1},
+        "the second expression over the key in this block");
+  }
+
+  private static ItemTransformFunction stringKeyReadAsInt(OpenStructDataSource openStructDataSource) {
+    IdentifierTransformFunction column = mock(IdentifierTransformFunction.class);
+    when(column.getColumnName()).thenReturn(OPEN_STRUCT_COLUMN);
+    LiteralTransformFunction key = mock(LiteralTransformFunction.class);
+    when(key.getStringLiteral()).thenReturn(KEY);
+    LiteralTransformFunction plannedType = mock(LiteralTransformFunction.class);
+    when(plannedType.getStringLiteral()).thenReturn("STRING");
+    ColumnContext columnContext = mock(ColumnContext.class);
+    when(columnContext.getDataSource()).thenReturn(openStructDataSource);
+    ItemTransformFunction function = new ItemTransformFunction();
+    function.init(List.of(column, key, plannedType), Map.of(OPEN_STRUCT_COLUMN, columnContext));
+    return function;
+  }
+
   /// ProjectionBlock re-resolves the per-key source on every block. Registration must be idempotent, otherwise each
   /// block orphans the displaced ColumnValueReader along with its off-heap reader context.
   @Test
@@ -128,7 +204,7 @@ public class ProjectionBlockOpenStructTest {
   @Test
   public void testSelectingOpenStructParentReadsTheWholeDocument() {
     BlockValSet values = project(Map.of("errors", 3L));
-    assertEquals(values.getValueType(), FieldSpec.DataType.STRING);
+    assertEquals(values.getValueType(), DataType.STRING);
     assertTrue(values.isSingleValue());
     assertEquals(values.getStringValuesSV()[0], "{\"errors\":3}");
   }
@@ -257,6 +333,46 @@ public class ProjectionBlockOpenStructTest {
   @Test
   public void testListValuesAreRendered() {
     assertEquals(project(Map.of("tags", List.of("a", "b"))).getStringValuesSV()[0], "{\"tags\":[\"a\",\"b\"]}");
+  }
+
+  @Test
+  public void testBooleanKeysInWholeDocument()
+      throws Exception {
+    ComplexFieldSpec parent = new ComplexFieldSpec(OPEN_STRUCT_COLUMN, DataType.OPEN_STRUCT, true, Map.of(
+        "flag", new DimensionFieldSpec("flag", DataType.BOOLEAN, true),
+        "off", new DimensionFieldSpec("off", DataType.BOOLEAN, true),
+        "noncanonical", new DimensionFieldSpec("noncanonical", DataType.BOOLEAN, true),
+        "denseFlags", new DimensionFieldSpec("denseFlags", DataType.BOOLEAN, false),
+        "sparseFlags", new DimensionFieldSpec("sparseFlags", DataType.BOOLEAN, false)));
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("bools").addField(parent).build();
+    FieldConfig field = new FieldConfig.Builder(OPEN_STRUCT_COLUMN).withIndexes(JsonUtils.objectToJsonNode(
+        Map.of("open_struct", Map.of("maxDenseKeys", 3, "denseKeys", List.of("flag", "noncanonical", "denseFlags")))))
+        .build();
+    TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName("bools")
+        .setFieldConfigList(List.of(field)).build();
+    GenericRow row = new GenericRow();
+    row.putValue(OPEN_STRUCT_COLUMN, Map.of("flag", true, "off", false, "noncanonical", 2,
+        "denseFlags", List.of(true, false), "sparseFlags", List.of(false, true), "count", 1,
+        "nested", Map.of("flag", 0)));
+
+    File tempDir = Files.createTempDirectory("openStructBoolean").toFile();
+    try {
+      File indexDir = PinotSegmentUtil.createSegment(table, schema, "bools", tempDir.getAbsolutePath(),
+          new GenericRowRecordReader(List.of(row)));
+      ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, ReadMode.mmap);
+      try {
+        OpenStructDataSource source = (OpenStructDataSource) segment.getDataSource(OPEN_STRUCT_COLUMN);
+        assertEquals(source.getDataSources().keySet(), Set.of("flag", "noncanonical", "denseFlags"));
+        String document = projectWith(source).getStringValuesSV()[0];
+        assertEquals(JsonUtils.stringToMap(document), Map.of("flag", true, "off", false, "noncanonical", false,
+            "denseFlags", List.of(true, false), "sparseFlags", List.of(false, true), "count", 1,
+            "nested", Map.of("flag", 0)));
+      } finally {
+        segment.destroy();
+      }
+    } finally {
+      FileUtils.deleteDirectory(tempDir);
+    }
   }
 
   /// Projects a single-row block whose OPEN_STRUCT column reconstructs to `document`.

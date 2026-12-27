@@ -46,6 +46,7 @@ import javax.net.ssl.SSLSocket;
 import org.apache.helix.HelixManagerFactory;
 import org.apache.helix.InstanceType;
 import org.apache.pinot.common.utils.helix.HelixHelper;
+import org.apache.zookeeper.common.ClientNettyX509Util;
 import org.apache.zookeeper.common.ClientX509Util;
 import org.apache.zookeeper.common.ZKConfig;
 import org.mockito.MockedStatic;
@@ -114,7 +115,7 @@ public class ZooKeeperSslContextSupplierTest {
   @Test(dataProvider = "hostnamePolicies")
   public void testConfiguredHostnamePolicy(boolean verifyHostname, boolean fips, String provider)
       throws Exception {
-    try (ClientX509Util util = new ClientX509Util();
+    try (ClientNettyX509Util util = new ClientNettyX509Util();
         MockedStatic<HelixManagerFactory> factory = mockStatic(HelixManagerFactory.class)) {
       System.setProperty(util.getSslHostnameVerificationEnabledProperty(), Boolean.toString(verifyHostname));
       System.setProperty(util.getFipsModeProperty(), Boolean.toString(fips));

@@ -33,6 +33,7 @@ import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndexSearcherPool;
 import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
@@ -43,11 +44,16 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertThrows;
+
 
 public class MutableVectorIndexTest {
   private static final String COLUMN_NAME = "embedding";
   private static final String OTHER_COLUMN_NAME = "otherEmbedding";
   private static final int SEARCHER_POOL_SIZE = 8;
+  /// Passed as `numDocs` by the searches that do not exercise the bound on the number of documents.
+  private static final int ALL_DOCS = Integer.MAX_VALUE;
 
   @BeforeClass
   public void setUpSearcherPool() {
@@ -58,11 +64,13 @@ public class MutableVectorIndexTest {
   public void testEfSearchChangesRuntimeSearchBehavior() {
     MutableVectorIndex index = createIndex();
     try {
-      int[] defaultMatches = index.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3).toArray();
+      int[] defaultMatches =
+          index.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3, ALL_DOCS).toArray();
       Assert.assertEquals(defaultMatches.length, 3);
 
       index.setEfSearch(1);
-      int[] limitedMatches = index.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3).toArray();
+      int[] limitedMatches =
+          index.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3, ALL_DOCS).toArray();
       Assert.assertEquals(limitedMatches.length, 1,
           "efSearch=1 should cap mutable HNSW traversal the same way as immutable HNSW");
     } finally {
@@ -76,7 +84,7 @@ public class MutableVectorIndexTest {
     try {
       index.setUseBoundedQueue(false);
       IllegalArgumentException error = Assert.expectThrows(IllegalArgumentException.class,
-          () -> index.getDocIds(new float[]{1.0F, 2.0F, 3.0F, 4.0F, 5.0F}, 2));
+          () -> index.getDocIds(new float[]{1.0F, 2.0F, 3.0F, 4.0F, 5.0F}, 2, ALL_DOCS));
       Assert.assertTrue(error.getMessage().contains("vectorEfSearch"));
     } finally {
       index.close();
@@ -115,6 +123,7 @@ public class MutableVectorIndexTest {
   private static MutableVectorIndex create2DIndex(long commitDocs, int docIdOffset) {
     Map<String, String> properties = new HashMap<>();
     properties.put("commitDocs", String.valueOf(commitDocs));
+    properties.put("commitIntervalMs", String.valueOf(TimeUnit.DAYS.toMillis(1)));
     properties.put("vectorIndexType", "HNSW");
     properties.put("vectorDimension", "2");
     VectorIndexConfig config = new VectorIndexConfig(false, "HNSW", 2, 1,
@@ -134,7 +143,7 @@ public class MutableVectorIndexTest {
     MutableVectorIndex index = create2DIndex(4, 0);
     try {
       // Sanity: unfiltered top-2 returns the physically nearest ("obsolete") docs 0 and 1
-      ImmutableRoaringBitmap unfiltered = index.getDocIds(new float[]{1.0F, 0.0F}, 2);
+      ImmutableRoaringBitmap unfiltered = index.getDocIds(new float[]{1.0F, 0.0F}, 2, ALL_DOCS);
       Assert.assertEquals(unfiltered, ImmutableRoaringBitmap.bitmapOf(0, 1));
 
       // Filtered top-2 restricted to docs 2 and 3 must return exactly those docs. A post-intersection
@@ -238,9 +247,83 @@ public class MutableVectorIndexTest {
   }
 
   @Test
+  public void testUnfilteredSearchSeesEachCommitButNotUncommittedDocs() {
+    // commitDocs=4 commits on the 4th and 8th adds
+    MutableVectorIndex index = create2DIndex(4, 0);
+    try {
+      float[] query = {1.0F, 0.0F};
+      Assert.assertEquals(index.getDocIds(query, 10, ALL_DOCS).toArray(), new int[]{0, 1, 2, 3});
+
+      // The 5th and 6th adds are not committed, so the unfiltered committed view must not see them yet
+      addVector(index, new float[]{0.5F, 0.5F}, 4);
+      addVector(index, new float[]{-1.0F, 0.0F}, 5);
+      Assert.assertEquals(index.getDocIds(query, 10, ALL_DOCS).toArray(), new int[]{0, 1, 2, 3});
+
+      // The 8th add commits, and the reused searcher must be refreshed to that commit
+      addVector(index, new float[]{0.5F, -0.5F}, 6);
+      addVector(index, new float[]{-0.5F, 0.5F}, 7);
+      Assert.assertEquals(index.getDocIds(query, 10, ALL_DOCS).toArray(), new int[]{0, 1, 2, 3, 4, 5, 6, 7});
+    } finally {
+      index.close();
+    }
+  }
+
+  @Test
+  public void testUnfilteredSearchRetriesFailedCommittedReopen() {
+    AtomicInteger reopenAttempts = new AtomicInteger();
+    VectorIndexConfig config = new VectorIndexConfig(false, "HNSW", 2, 1,
+        VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN, Map.of("commitDocs", "1"));
+    try (MutableVectorIndex index =
+        new MutableVectorIndex("mutableVectorIndexCommitRetryTest_" + System.nanoTime(), COLUMN_NAME, config) {
+          @Override
+          void doCommittedReopen()
+              throws IOException {
+            if (reopenAttempts.incrementAndGet() <= 2) {
+              throw new IOException("injected committed reopen failure");
+            }
+            super.doCommittedReopen();
+          }
+        }) {
+      float[] vector = {1.0F, 0.0F};
+      addVector(index, vector, 10);
+      assertEquals(reopenAttempts.get(), 1);
+      assertThrows(RuntimeException.class, () -> index.getDocIds(vector, 1, ALL_DOCS));
+      assertEquals(index.getDocIds(vector, 1, ALL_DOCS), bitmapOf(10));
+      assertEquals(index.getDocIds(vector, 1, ALL_DOCS), bitmapOf(10));
+      assertEquals(reopenAttempts.get(), 3, "Queries should reuse the recovered searcher until the next commit");
+    }
+  }
+
+  /// The search again among the first `numDocs` documents reads the last commit, like the search it repeats, so it
+  /// never waits for a near-real-time reopen.
+  @Test
+  public void testUnfilteredSearchSearchesAgainAmongFirstNumDocs() {
+    // commitDocs=4 commits on the 4th add, so the unfiltered search sees all rows
+    VectorIndexConfig config = new VectorIndexConfig(false, "HNSW", 2, 1,
+        VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN, Map.of("commitDocs", "4"));
+    try (MutableVectorIndex index =
+        new MutableVectorIndex("mutableVectorIndexFirstNumDocsTest_" + System.nanoTime(), COLUMN_NAME, config) {
+          @Override
+          void doReopen()
+              throws IOException {
+            throw new IOException("injected reopen failure");
+          }
+        }) {
+      addVector(index, new float[]{1.0F, 0.0F}, 0);
+      addVector(index, new float[]{0.99F, 0.01F}, 1);
+      addVector(index, new float[]{0.0F, 1.0F}, 2);
+      addVector(index, new float[]{0.0F, -1.0F}, 3);
+      float[] query = new float[]{0.0F, 1.0F};
+      assertEquals(index.getDocIds(query, 1, 4), bitmapOf(2));
+      // The nearest doc is past numDocs, so the nearest of the first 2 docs is returned
+      assertEquals(index.getDocIds(query, 1, 2), bitmapOf(1));
+      assertEquals(index.getSearcherRefreshWaitCount(), 0L);
+    }
+  }
+
+  @Test
   public void testFilteredSearchSeesUncommittedDocs() {
-    // commitDocs is far larger than the number of added docs and commitIntervalMs defaults to 10s, so no
-    // commit has happened: NRT visibility is what makes the filtered search see the rows at all
+    // No commit has occurred, so only the NRT reader can see the rows.
     MutableVectorIndex index = create2DIndex(1_000_000, 0);
     try {
       ImmutableRoaringBitmap filtered =
@@ -628,7 +711,7 @@ public class MutableVectorIndexTest {
     // offset by 100 the results must be the supplied ids
     MutableVectorIndex index = create2DIndex(4, 100);
     try {
-      int[] matches = index.getDocIds(new float[]{1.0F, 0.0F}, 2).toArray();
+      int[] matches = index.getDocIds(new float[]{1.0F, 0.0F}, 2, ALL_DOCS).toArray();
       Assert.assertEquals(matches.length, 2);
       Assert.assertEquals(matches[0], 100);
       Assert.assertEquals(matches[1], 101);
@@ -644,7 +727,7 @@ public class MutableVectorIndexTest {
     MutableVectorIndex otherIndex = createIndex(segmentName, OTHER_COLUMN_NAME);
     try {
       index.close();
-      int[] matches = otherIndex.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3).toArray();
+      int[] matches = otherIndex.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3, ALL_DOCS).toArray();
       Assert.assertEquals(matches.length, 3);
     } finally {
       otherIndex.close();
@@ -660,7 +743,7 @@ public class MutableVectorIndexTest {
   public void testSearchOnIndexWithNothingCommitted() {
     try (MutableVectorIndex index = createIndexWithoutCommits()) {
       float[] query = {1.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-      Assert.assertEquals(index.getDocIds(query, 2).toArray(), new int[0],
+      Assert.assertEquals(index.getDocIds(query, 2, ALL_DOCS).toArray(), new int[0],
           "The committed view has no leaves yet, so an unfiltered search finds nothing");
       Assert.assertEquals(index.getDocIds(query, 2, bitmapOf(0, 1)).toArray(), new int[]{0, 1},
           "The near-real-time view must see rows that have not been committed yet");
@@ -672,7 +755,7 @@ public class MutableVectorIndexTest {
     try (MutableVectorIndex index =
         new MutableVectorIndex("mutableVectorIndexTest_" + System.nanoTime(), COLUMN_NAME, createConfig())) {
       float[] query = {1.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-      Assert.assertEquals(index.getDocIds(query, 2).toArray(), new int[0]);
+      Assert.assertEquals(index.getDocIds(query, 2, ALL_DOCS).toArray(), new int[0]);
       Assert.assertEquals(index.getDocIds(query, 2, bitmapOf(0, 1)).toArray(), new int[0]);
     }
   }

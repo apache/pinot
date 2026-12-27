@@ -189,12 +189,13 @@ public class OpChainSchedulerService {
         if (result.isError()) {
           ErrorMseBlock errorBlock = (ErrorMseBlock) result;
           String serverId = errorBlock.getServerId() != null ? errorBlock.getServerId() : "unknown";
+          // The stats stay out of the message: in stream-stats mode the message goes to the broker, which can show it
+          // to the client. The failure log in the FutureCallback below adds the stats.
           throw errorBlock.getMainErrorCode().asException("Error block "
               + "from stage " + errorBlock.getStageId()
               + " worker " + errorBlock.getWorkerId()
               + " on " + serverId
-              + ". Msg: " + errorBlock.getErrorMessages()
-              + ". Stats: " + stats);
+              + ". Msg: " + errorBlock.getErrorMessages());
         } else {
           LOGGER.debug("({}): Completed {}", operatorChain, stats);
         }
@@ -211,7 +212,10 @@ public class OpChainSchedulerService {
 
       @Override
       public void onFailure(Throwable t) {
-        String logMsg = "Failed to execute operator chain: " + t.getMessage();
+        // Only an op chain that ended with an error block has stats here.
+        MultiStageQueryStats stats = statsRef.get();
+        String logMsg =
+            "Failed to execute operator chain: " + t.getMessage() + (stats != null ? ". Stats: " + stats : "");
         _metrics.onOpChainFinished(rootOperator);
         switch (QueryErrorCode.fromThrowable(t, QueryErrorCode.UNKNOWN)) {
           case UNKNOWN:
@@ -229,7 +233,7 @@ public class OpChainSchedulerService {
       }
     }, MoreExecutors.directExecutor());
 
-    OpChainTask opChainTask = new OpChainTask(listenableFutureTask);
+    OpChainTask opChainTask = new OpChainTask(listenableFutureTask, executionContext);
     try {
       // Use execute() and not submit(): submit() registers its Future with the execution context, and terminating the
       // query would cancel that Future, which drops the op chain if it has not started yet. See OpChainTask.
@@ -353,15 +357,19 @@ public class OpChainSchedulerService {
   ///
   /// `_lock` makes sure that an interrupt reaches the thread only while it runs the op chain, and never the next task
   /// of that thread.
+  ///
+  /// Once done, the task removes itself from the [QueryExecutionContext].
   private static final class OpChainTask extends AbstractFuture<Void> implements Runnable {
     private final Runnable _opChainRunner;
+    private final QueryExecutionContext _executionContext;
     private final Object _lock = new Object();
     @GuardedBy("_lock")
     @Nullable
     private Thread _thread;
 
-    OpChainTask(Runnable opChainRunner) {
+    OpChainTask(Runnable opChainRunner, QueryExecutionContext executionContext) {
       _opChainRunner = opChainRunner;
+      _executionContext = executionContext;
     }
 
     @Override
@@ -389,6 +397,11 @@ public class OpChainSchedulerService {
           _thread.interrupt();
         }
       }
+    }
+
+    @Override
+    protected void afterDone() {
+      _executionContext.removeTask(this);
     }
   }
 

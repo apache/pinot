@@ -19,12 +19,10 @@
 package org.apache.pinot.segment.local.realtime.impl.json;
 
 import com.google.common.base.Preconditions;
-import com.google.common.base.Utf8;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -49,6 +47,7 @@ import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.request.context.predicate.RangePredicate;
 import org.apache.pinot.common.request.context.predicate.RegexpLikePredicate;
 import org.apache.pinot.common.utils.RoaringBitmapUnion;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.common.utils.SegmentUtils;
 import org.apache.pinot.common.utils.regex.Matcher;
 import org.apache.pinot.common.utils.regex.Pattern;
@@ -59,6 +58,7 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.Utf8Utils;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.roaringbitmap.IntConsumer;
 import org.roaringbitmap.RoaringBitmap;
@@ -150,12 +150,12 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
         // Put both key and key-value into the posting list. Key is useful for checking if a key exists in the json.
         String key = entry.getKey();
         _postingListMap.computeIfAbsent(key, k -> {
-          _bytesSize += estimateLength(key);
+          _bytesSize += Utf8Utils.encodedLength(key);
           return new RoaringBitmap();
         }).add(_nextFlattenedDocId);
         String keyValue = key + JsonIndexCreator.KEY_VALUE_SEPARATOR + entry.getValue();
         _postingListMap.computeIfAbsent(keyValue, k -> {
-          _bytesSize += estimateLength(keyValue);
+          _bytesSize += Utf8Utils.encodedLength(keyValue);
           return new RoaringBitmap();
         }).add(_nextFlattenedDocId);
       }
@@ -163,18 +163,8 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
     }
   }
 
-  private static int estimateLength(String value) {
-    // Utf8.encodedLength counts bytes without allocating but throws on malformed strings (e.g. unpaired surrogates).
-    // _bytesSize is only a heuristic, so fall back to getBytes (which never throws) instead of failing.
-    try {
-      return Utf8.encodedLength(value);
-    } catch (IllegalArgumentException e) {
-      return value.getBytes(StandardCharsets.UTF_8).length;
-    }
-  }
-
   @Override
-  public MutableRoaringBitmap getMatchingDocIds(String filterString) {
+  public MutableRoaringBitmap getMatchingDocIds(String filterString, int numDocs) {
     FilterContext filter;
     try {
       filter = RequestContextUtils.getFilter(CalciteSqlParser.compileToExpression(filterString));
@@ -182,18 +172,18 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
     } catch (Exception e) {
       throw new BadQueryRequestException("Invalid json match filter: " + filterString);
     }
-    return getMatchingDocIds(filter);
+    return getMatchingDocIds(filter, numDocs);
   }
 
   @Override
-  public MutableRoaringBitmap getMatchingDocIds(Object filterObj) {
+  public MutableRoaringBitmap getMatchingDocIds(Object filterObj, int numDocs) {
     if (!(filterObj instanceof FilterContext)) {
       throw new BadQueryRequestException("Invalid json match filter: " + filterObj);
     }
-    return getMatchingDocIds((FilterContext) filterObj);
+    return getMatchingDocIds((FilterContext) filterObj, numDocs);
   }
 
-  private MutableRoaringBitmap getMatchingDocIds(FilterContext filter) {
+  private MutableRoaringBitmap getMatchingDocIds(FilterContext filter, int numDocs) {
     _readLock.lock();
     try {
       Predicate predicate = filter.getPredicate();
@@ -203,12 +193,14 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
         LazyBitmap flattenedDocIds = getMatchingFlattenedDocIds(predicate);
         MutableRoaringBitmap matchingDocIds = new MutableRoaringBitmap();
         flattenedDocIds.forEach(flattenedDocId -> matchingDocIds.add(_docIdMapping.getInt(flattenedDocId)));
-        matchingDocIds.flip(0, (long) _nextDocId);
+        RoaringBitmapUtils.truncate(matchingDocIds, numDocs);
+        matchingDocIds.flip(0, (long) numDocs);
         return matchingDocIds;
       } else {
         LazyBitmap flattenedDocIds = getMatchingFlattenedDocIds(filter);
         MutableRoaringBitmap matchingDocIds = new MutableRoaringBitmap();
         flattenedDocIds.forEach(flattenedDocId -> matchingDocIds.add(_docIdMapping.getInt(flattenedDocId)));
+        RoaringBitmapUtils.truncate(matchingDocIds, numDocs);
         return matchingDocIds;
       }
     } finally {
@@ -598,7 +590,8 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
   }
 
   @Override
-  public Map<String, RoaringBitmap> getMatchingFlattenedDocsMap(String jsonPathKey, @Nullable String filterString) {
+  public Map<String, RoaringBitmap> getMatchingFlattenedDocsMap(String jsonPathKey, @Nullable String filterString,
+      int numDocs) {
     Map<String, RoaringBitmap> resultMap = new HashMap<>();
     _readLock.lock();
     try {
@@ -634,6 +627,9 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
 
       RoaringBitmap filteredBitmap = filteredDocIds != null ? filteredDocIds.getValue() : null;
       RoaringBitmap arrayIndexBitmap = arrayIndexDocIds != null ? arrayIndexDocIds.getValue() : null;
+      // The flattened docs of the docs added since the caller counted are left out
+      long numFlattenedDocs = getNumFlattenedDocs(numDocs);
+      boolean truncate = numFlattenedDocs < _nextFlattenedDocId;
 
       Map<String, RoaringBitmap> subMap = getMatchingKeysMap(jsonPathKey);
       for (Map.Entry<String, RoaringBitmap> entry : subMap.entrySet()) {
@@ -644,6 +640,9 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
           continue;
         }
         docIds = docIds.clone();
+        if (truncate) {
+          docIds.remove(numFlattenedDocs, _nextFlattenedDocId);
+        }
         if (filteredDocIds != null) {
           docIds.and(filteredBitmap);
         }
@@ -663,6 +662,26 @@ public class MutableJsonIndexImpl implements MutableJsonIndex {
     } finally {
       _readLock.unlock();
     }
+  }
+
+  /// Returns the number of flattened docs of the first `numDocs` docs.
+  private int getNumFlattenedDocs(int numDocs) {
+    int numFlattenedDocs = _nextFlattenedDocId;
+    if (numFlattenedDocs == 0 || _docIdMapping.getInt(numFlattenedDocs - 1) < numDocs) {
+      return numFlattenedDocs;
+    }
+    // Find the first flattened doc of the docs at or above numDocs
+    int low = 0;
+    int high = numFlattenedDocs - 1;
+    while (low < high) {
+      int mid = (low + high) >>> 1;
+      if (_docIdMapping.getInt(mid) < numDocs) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    return low;
   }
 
   /// If key doesn't contain the array index, return <original key, null bitmap>

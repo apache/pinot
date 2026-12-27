@@ -54,7 +54,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/// The `GrpcBrokerRequestHandler` class communicates query request via GRPC.
+/// Sends single-stage queries to servers over gRPC, where Groovy transforms are disabled.
 @ThreadSafe
 public class GrpcBrokerRequestHandler extends BaseSingleStageBrokerRequestHandler {
   private static final Logger LOGGER = LoggerFactory.getLogger(GrpcBrokerRequestHandler.class);
@@ -92,6 +92,11 @@ public class GrpcBrokerRequestHandler extends BaseSingleStageBrokerRequestHandle
   @Override
   public void start() {
     super.start();
+  }
+
+  @Override
+  protected boolean isGroovySupportedByTransport() {
+    return false;
   }
 
   @Override
@@ -208,9 +213,11 @@ public class GrpcBrokerRequestHandler extends BaseSingleStageBrokerRequestHandle
   private FailureDetector.ServerState retryUnhealthyServer(String instanceId) {
     LOGGER.info("Checking gRPC connection to unhealthy server: {}", instanceId);
     ServerInstance serverInstance = _routingManager.getEnabledServerInstanceMap().get(instanceId);
+    // Not an enabled server of the routing manager, for example a disabled server or a server of a remote cluster.
+    // Leave it to the other retriers.
     if (serverInstance == null) {
       LOGGER.info("Failed to find enabled server: {} in routing manager, skipping the retry", instanceId);
-      return FailureDetector.ServerState.UNHEALTHY;
+      return FailureDetector.ServerState.UNKNOWN;
     }
 
     String hostnamePort = String.format("%s_%d", serverInstance.getHostname(), serverInstance.getGrpcPort());

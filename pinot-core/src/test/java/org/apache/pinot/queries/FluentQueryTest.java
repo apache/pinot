@@ -44,11 +44,10 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReaderConfig;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
@@ -269,8 +268,7 @@ public class FluentQueryTest {
           csvRecordReaderConfig.setNullStringValue("null");
           config.setReaderConfig(csvRecordReaderConfig);
           config.setSegmentNamePostfix(Integer.toString(i));
-          SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
-          driver.init(config);
+          SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config);
           driver.build();
 
           indexSegments.add(ImmutableSegmentLoader.load(new File(_indexDir, driver.getSegmentName()), ReadMode.mmap));

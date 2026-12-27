@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.segment.local.realtime.converter.stats;
 
-import com.google.common.base.Utf8;
 import java.math.BigDecimal;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
@@ -28,6 +27,7 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.utils.BigDecimalUtils;
 import org.apache.pinot.spi.utils.ByteArray;
+import org.apache.pinot.spi.utils.Utf8Utils;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
@@ -43,6 +43,8 @@ import static org.testng.Assert.assertTrue;
 /// element lengths, and isAscii.
 @SuppressWarnings("rawtypes")
 public class MutableNoDictColumnStatisticsTest {
+  // Values across the two docs of each MV case (e.g. one doc with 1 value, one with 2), distinct from the doc count
+  private static final int NUM_MV_VALUES = 3;
 
   // ======== Fixed-width SV sorted ========
 
@@ -304,12 +306,12 @@ public class MutableNoDictColumnStatisticsTest {
     when(metadata.getMinValue()).thenReturn("hello");
     when(metadata.getMaxValue()).thenReturn("héllo");
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(0);
-    when(metadata.getMaxRowLengthInBytes()).thenReturn(Utf8.encodedLength("héllo"));
+    when(metadata.getMaxRowLengthInBytes()).thenReturn(Utf8Utils.encodedLength("héllo"));
 
     MutableForwardIndex forwardIndex = mock(MutableForwardIndex.class);
     when(forwardIndex.isSingleValue()).thenReturn(true);
     when(forwardIndex.getLengthOfShortestElement()).thenReturn(5);
-    when(forwardIndex.getLengthOfLongestElement()).thenReturn(Utf8.encodedLength("héllo"));
+    when(forwardIndex.getLengthOfLongestElement()).thenReturn(Utf8Utils.encodedLength("héllo"));
     when(forwardIndex.isAscii()).thenReturn(false);
     when(forwardIndex.getString(0)).thenReturn("hello");
     when(forwardIndex.getString(1)).thenReturn("héllo");
@@ -446,7 +448,7 @@ public class MutableNoDictColumnStatisticsTest {
     int numDocs = 2;
     FieldSpec fieldSpec = new DimensionFieldSpec("col", DataType.INT, false);
 
-    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs);
+    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs, NUM_MV_VALUES);
     when(metadata.getMinValue()).thenReturn(10);
     when(metadata.getMaxValue()).thenReturn(30);
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(2);
@@ -471,7 +473,7 @@ public class MutableNoDictColumnStatisticsTest {
     assertTrue(stats.isFixedLength());
     assertFalse(stats.isAscii());
     assertFalse(stats.isSorted());
-    assertEquals(stats.getTotalNumberOfEntries(), numDocs);
+    assertEquals(stats.getTotalNumberOfEntries(), NUM_MV_VALUES);
     assertEquals(stats.getMaxNumberOfMultiValues(), 2);
     assertEquals(stats.getMaxRowLengthInBytes(), Integer.BYTES * 2);
   }
@@ -481,7 +483,7 @@ public class MutableNoDictColumnStatisticsTest {
     int numDocs = 2;
     FieldSpec fieldSpec = new DimensionFieldSpec("col", DataType.LONG, false);
 
-    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs);
+    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs, NUM_MV_VALUES);
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(2);
     when(metadata.getMaxRowLengthInBytes()).thenReturn(Long.BYTES * 2);
 
@@ -502,7 +504,7 @@ public class MutableNoDictColumnStatisticsTest {
     assertTrue(stats.isFixedLength());
     assertFalse(stats.isAscii());
     assertFalse(stats.isSorted());
-    assertEquals(stats.getTotalNumberOfEntries(), numDocs);
+    assertEquals(stats.getTotalNumberOfEntries(), NUM_MV_VALUES);
     assertEquals(stats.getMaxNumberOfMultiValues(), 2);
     assertEquals(stats.getMaxRowLengthInBytes(), Long.BYTES * 2);
   }
@@ -512,7 +514,7 @@ public class MutableNoDictColumnStatisticsTest {
     int numDocs = 2;
     FieldSpec fieldSpec = new DimensionFieldSpec("col", DataType.FLOAT, false);
 
-    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs);
+    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs, NUM_MV_VALUES);
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(2);
     when(metadata.getMaxRowLengthInBytes()).thenReturn(Float.BYTES * 2);
 
@@ -533,7 +535,7 @@ public class MutableNoDictColumnStatisticsTest {
     assertTrue(stats.isFixedLength());
     assertFalse(stats.isAscii());
     assertFalse(stats.isSorted());
-    assertEquals(stats.getTotalNumberOfEntries(), numDocs);
+    assertEquals(stats.getTotalNumberOfEntries(), NUM_MV_VALUES);
     assertEquals(stats.getMaxNumberOfMultiValues(), 2);
     assertEquals(stats.getMaxRowLengthInBytes(), Float.BYTES * 2);
   }
@@ -543,7 +545,7 @@ public class MutableNoDictColumnStatisticsTest {
     int numDocs = 2;
     FieldSpec fieldSpec = new DimensionFieldSpec("col", DataType.DOUBLE, false);
 
-    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs);
+    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs, NUM_MV_VALUES);
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(2);
     when(metadata.getMaxRowLengthInBytes()).thenReturn(Double.BYTES * 2);
 
@@ -564,7 +566,7 @@ public class MutableNoDictColumnStatisticsTest {
     assertTrue(stats.isFixedLength());
     assertFalse(stats.isAscii());
     assertFalse(stats.isSorted());
-    assertEquals(stats.getTotalNumberOfEntries(), numDocs);
+    assertEquals(stats.getTotalNumberOfEntries(), NUM_MV_VALUES);
     assertEquals(stats.getMaxNumberOfMultiValues(), 2);
     assertEquals(stats.getMaxRowLengthInBytes(), Double.BYTES * 2);
   }
@@ -574,7 +576,7 @@ public class MutableNoDictColumnStatisticsTest {
     int numDocs = 2;
     FieldSpec fieldSpec = new DimensionFieldSpec("col", DataType.BOOLEAN, false);
 
-    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs);
+    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs, NUM_MV_VALUES);
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(2);
     when(metadata.getMaxRowLengthInBytes()).thenReturn(Integer.BYTES * 2);
 
@@ -595,7 +597,7 @@ public class MutableNoDictColumnStatisticsTest {
     assertTrue(stats.isFixedLength());
     assertFalse(stats.isAscii());
     assertFalse(stats.isSorted());
-    assertEquals(stats.getTotalNumberOfEntries(), numDocs);
+    assertEquals(stats.getTotalNumberOfEntries(), NUM_MV_VALUES);
     assertEquals(stats.getMaxNumberOfMultiValues(), 2);
     assertEquals(stats.getMaxRowLengthInBytes(), Integer.BYTES * 2);
   }
@@ -605,7 +607,7 @@ public class MutableNoDictColumnStatisticsTest {
     int numDocs = 2;
     FieldSpec fieldSpec = new DimensionFieldSpec("col", DataType.TIMESTAMP, false);
 
-    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs);
+    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs, NUM_MV_VALUES);
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(2);
     when(metadata.getMaxRowLengthInBytes()).thenReturn(Long.BYTES * 2);
 
@@ -626,7 +628,7 @@ public class MutableNoDictColumnStatisticsTest {
     assertTrue(stats.isFixedLength());
     assertFalse(stats.isAscii());
     assertFalse(stats.isSorted());
-    assertEquals(stats.getTotalNumberOfEntries(), numDocs);
+    assertEquals(stats.getTotalNumberOfEntries(), NUM_MV_VALUES);
     assertEquals(stats.getMaxNumberOfMultiValues(), 2);
     assertEquals(stats.getMaxRowLengthInBytes(), Long.BYTES * 2);
   }
@@ -636,7 +638,7 @@ public class MutableNoDictColumnStatisticsTest {
     int numDocs = 2;
     FieldSpec fieldSpec = new DimensionFieldSpec("col", DataType.STRING, false);
 
-    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs);
+    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs, NUM_MV_VALUES);
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(3);
     when(metadata.getMaxRowLengthInBytes()).thenReturn(20);
 
@@ -655,7 +657,7 @@ public class MutableNoDictColumnStatisticsTest {
     assertFalse(stats.isFixedLength());
     assertTrue(stats.isAscii());
     assertFalse(stats.isSorted());
-    assertEquals(stats.getTotalNumberOfEntries(), numDocs);
+    assertEquals(stats.getTotalNumberOfEntries(), NUM_MV_VALUES);
     assertEquals(stats.getMaxNumberOfMultiValues(), 3);
     assertEquals(stats.getMaxRowLengthInBytes(), 20);
   }
@@ -665,7 +667,7 @@ public class MutableNoDictColumnStatisticsTest {
     int numDocs = 2;
     FieldSpec fieldSpec = new DimensionFieldSpec("col", DataType.JSON, false);
 
-    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs);
+    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs, NUM_MV_VALUES);
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(2);
     when(metadata.getMaxRowLengthInBytes()).thenReturn(15);
 
@@ -686,7 +688,7 @@ public class MutableNoDictColumnStatisticsTest {
     assertFalse(stats.isFixedLength());
     assertTrue(stats.isAscii());
     assertFalse(stats.isSorted());
-    assertEquals(stats.getTotalNumberOfEntries(), numDocs);
+    assertEquals(stats.getTotalNumberOfEntries(), NUM_MV_VALUES);
     assertEquals(stats.getMaxNumberOfMultiValues(), 2);
     assertEquals(stats.getMaxRowLengthInBytes(), 15);
   }
@@ -696,7 +698,7 @@ public class MutableNoDictColumnStatisticsTest {
     int numDocs = 2;
     FieldSpec fieldSpec = new DimensionFieldSpec("col", DataType.BYTES, false);
 
-    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs);
+    DataSourceMetadata metadata = mockMetadata(fieldSpec, numDocs, NUM_MV_VALUES);
     when(metadata.getMaxNumValuesPerMVEntry()).thenReturn(2);
     when(metadata.getMaxRowLengthInBytes()).thenReturn(5);
 
@@ -717,7 +719,7 @@ public class MutableNoDictColumnStatisticsTest {
     assertFalse(stats.isFixedLength());
     assertFalse(stats.isAscii());
     assertFalse(stats.isSorted());
-    assertEquals(stats.getTotalNumberOfEntries(), numDocs);
+    assertEquals(stats.getTotalNumberOfEntries(), NUM_MV_VALUES);
     assertEquals(stats.getMaxNumberOfMultiValues(), 2);
     assertEquals(stats.getMaxRowLengthInBytes(), 5);
   }
@@ -872,9 +874,14 @@ public class MutableNoDictColumnStatisticsTest {
   // ======== Helpers ========
 
   private static DataSourceMetadata mockMetadata(FieldSpec fieldSpec, int numDocs) {
+    return mockMetadata(fieldSpec, numDocs, numDocs);
+  }
+
+  private static DataSourceMetadata mockMetadata(FieldSpec fieldSpec, int numDocs, int numValues) {
     DataSourceMetadata metadata = mock(DataSourceMetadata.class);
     when(metadata.getFieldSpec()).thenReturn(fieldSpec);
     when(metadata.getNumDocs()).thenReturn(numDocs);
+    when(metadata.getNumValues()).thenReturn(numValues);
     return metadata;
   }
 

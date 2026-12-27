@@ -19,7 +19,7 @@
 package org.apache.pinot.core.segment.processing.genericrow;
 
 import com.google.common.base.Preconditions;
-import it.unimi.dsi.fastutil.Arrays;
+import it.unimi.dsi.fastutil.ints.IntArrays;
 import java.io.File;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -28,7 +28,8 @@ import org.apache.pinot.spi.data.readers.RecordReader;
 import org.apache.pinot.spi.data.readers.RecordReaderConfig;
 
 
-/// Record reader for the GenericRow file.
+/// Record reader for the GenericRow file. When the file has sort fields, the records are read in sorted order, and the
+/// ones with equal sort fields in the order of the file.
 public class GenericRowFileRecordReader implements RecordReader {
   private final GenericRowFileReader _fileReader;
   private final int _startRowId;
@@ -47,12 +48,8 @@ public class GenericRowFileRecordReader implements RecordReader {
       for (int i = 0; i < numRows; i++) {
         _sortedRowIds[i] = i;
       }
-      Arrays
-          .quickSort(0, _endRowId, (i1, i2) -> _fileReader.compare(_sortedRowIds[i1], _sortedRowIds[i2]), (i1, i2) -> {
-            int temp = _sortedRowIds[i1];
-            _sortedRowIds[i1] = _sortedRowIds[i2];
-            _sortedRowIds[i2] = temp;
-          });
+      // Merge sort is stable, so records with equal sort fields keep the order of the file
+      IntArrays.mergeSort(_sortedRowIds, (rowId1, rowId2) -> _fileReader.compare(rowId1, rowId2));
     } else {
       _sortedRowIds = null;
     }

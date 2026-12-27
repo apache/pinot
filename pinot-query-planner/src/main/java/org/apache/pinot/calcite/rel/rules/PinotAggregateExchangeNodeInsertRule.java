@@ -40,6 +40,7 @@ import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.logical.LogicalSort;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
@@ -62,12 +63,18 @@ import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.calcite.rel.hint.PinotHintStrategyTable;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalAggregate;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalExchange;
+import org.apache.pinot.calcite.rel.logical.PinotLogicalMvAggregate;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalSortExchange;
+import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.function.sql.PinotSqlAggFunction;
 import org.apache.pinot.query.QueryEnvironment;
+import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.query.planner.plannode.AggregateNode.AggType;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 
 /// Special rule for Pinot, this rule is fixed to generate a 2-stage aggregation split between the
@@ -103,11 +110,19 @@ import org.apache.pinot.spi.utils.CommonConstants;
 /// 3. [WithoutSort]:
 ///   Matches Aggregate node if there is no match of [SortProjectAggregate] or [SortAggregate].
 ///
+/// `GROUP BY ARRAY_TO_MV(col)`: the group keys whose expression is exactly `ARRAY_TO_MV(expr)` are MV keys (see
+/// [ArrayToMvGroupKeys]). The aggregate is then split into a LEAF [PinotLogicalMvAggregate] over the array
+/// expressions, an EXCHANGE and a plain FINAL aggregate over the scalar elements.
+/// An aggregate that reads a table scan keeps the plain plan: the leaf stage runs it in the single-stage engine,
+/// which groups by each element, and a server that predates the MV aggregate can run that plan.
+/// An aggregate with grouping sets is never an MV aggregate.
+///
 /// TODO:
 ///   1. Always enable group trim when the result is guaranteed to be accurate
 ///   2. Add intermediate stage group trim
 ///   3. Allow tuning group trim parameters with query hint
 public class PinotAggregateExchangeNodeInsertRule {
+  private static final Logger LOGGER = LoggerFactory.getLogger(PinotAggregateExchangeNodeInsertRule.class);
 
   public static class SortProjectAggregate extends RelOptRule {
     public static final SortProjectAggregate INSTANCE = new SortProjectAggregate(PinotRuleUtils.PINOT_REL_FACTORY);
@@ -227,6 +242,13 @@ public class PinotAggregateExchangeNodeInsertRule {
       Map<String, String> hintOptions, @Nullable List<RelFieldCollation> collations, int limit) {
     // WITHIN GROUP collation is not supported in leaf stage aggregation.
     RelCollation withinGroupCollation = extractWithinGroupCollation(aggRel);
+    // Grouping sets over MV keys are not supported by the MV aggregate yet. Such an aggregate keeps the plain plan:
+    // it runs when the aggregate is pushed whole to the leaf stage, and the ARRAY_TO_MV validation rejects it in an
+    // intermediate stage.
+    List<Integer> mvKeys = List.of();
+    if (hasGroupBy && aggRel.getGroupType() == Aggregate.Group.SIMPLE) {
+      mvKeys = ArrayToMvGroupKeys.detect(aggRel);
+    }
     if (aggRel.getGroupType() != Aggregate.Group.SIMPLE) {
       /// GROUP BY GROUPING SETS / ROLLUP / CUBE only supports the LEAF+EXCHANGE+FINAL split: the DIRECT paths
       /// (WITHIN GROUP ordered aggregates and the skip-leaf-stage / partitioned-by hints) would carry the grouping
@@ -257,11 +279,26 @@ public class PinotAggregateExchangeNodeInsertRule {
                 + "engine. Run the query on the single-stage query engine instead.");
       }
     }
+    if (!mvKeys.isEmpty()) {
+      // When the plain plan runs the aggregate in the leaf stage, the single-stage engine groups by each element of
+      // the multi-value column. That plan stays, so a server that predates the MV aggregate can run it.
+      boolean plainPlanRunsInLeafStage = withinGroupCollation == null
+          && !Boolean.parseBoolean(hintOptions.get(PinotHintOptions.AggregateOptions.IS_SKIP_LEAF_STAGE_GROUP_BY))
+          && PinotJoinToDynamicBroadcastRule.runsInLeafStage(aggRel.getInput());
+      if (!plainPlanRunsInLeafStage) {
+        RelNode mvAggregatePlan =
+            createMvAggregatePlan(aggRel, mvKeys, hintOptions, withinGroupCollation, collations, limit);
+        if (mvAggregatePlan != null) {
+          return mvAggregatePlan;
+        }
+      }
+    }
     if (withinGroupCollation != null || (hasGroupBy && Boolean.parseBoolean(
         hintOptions.get(PinotHintOptions.AggregateOptions.IS_SKIP_LEAF_STAGE_GROUP_BY)))) {
       return createPlanWithExchangeDirectAggregation(call, aggRel, withinGroupCollation, collations, limit);
-    } else if (hasGroupBy && Boolean.parseBoolean(
-        hintOptions.get(PinotHintOptions.AggregateOptions.IS_PARTITIONED_BY_GROUP_BY_KEYS))) {
+    } else if (hasGroupBy
+        && (Boolean.parseBoolean(hintOptions.get(PinotHintOptions.AggregateOptions.IS_PARTITIONED_BY_GROUP_BY_KEYS))
+        || computesAllGroupsOnEachWorker(call, aggRel))) {
       return new PinotLogicalAggregate(aggRel, aggRel.getInput(), buildAggCalls(aggRel, AggType.DIRECT, false),
           AggType.DIRECT, false, collations, limit);
     } else {
@@ -269,6 +306,99 @@ public class PinotAggregateExchangeNodeInsertRule {
           Boolean.parseBoolean(hintOptions.get(PinotHintOptions.AggregateOptions.IS_LEAF_RETURN_FINAL_RESULT));
       return createPlanWithLeafExchangeFinalAggregate(aggRel, leafReturnFinalResult, collations, limit);
     }
+  }
+
+  /// Returns whether each worker that scans the table under `aggRel` can compute all the groups alone, because it reads
+  /// the whole of a replicated table. A hybrid table does not qualify: a worker queries its OFFLINE and REALTIME parts
+  /// separately, so it would return a group once for each part.
+  ///
+  /// @throws UnsupportedOperationException if the workers can, and a group key is an array: the leaf stage would group
+  ///         by each value of a multi-value column, while the type of the key stays an array
+  private static boolean computesAllGroupsOnEachWorker(RelOptRuleCall call, Aggregate aggRel) {
+    Context context = call.getPlanner().getContext();
+    QueryEnvironment.Config config = context != null ? context.unwrap(QueryEnvironment.Config.class) : null;
+    ReplicatedScan replicatedScan = ReplicatedScan.find(aggRel.getInput());
+    if (config == null || replicatedScan == null || replicatedScan.rows() != ReplicatedScan.Rows.SAME) {
+      return false;
+    }
+    TableCache tableCache = config.getTableCache();
+    // The case of the name in the scan can differ from the actual table name. A logical table has no actual table name.
+    String tableName =
+        tableCache.getActualTableName(RelToPlanNodeConverter.getTableNameFromTableScan(replicatedScan.scan()));
+    if (tableName == null) {
+      return false;
+    }
+    boolean hasOfflineTable = tableCache.getTableConfig(TableNameBuilder.OFFLINE.tableNameWithType(tableName)) != null;
+    boolean hasRealtimeTable =
+        tableCache.getTableConfig(TableNameBuilder.REALTIME.tableNameWithType(tableName)) != null;
+    if (hasOfflineTable == hasRealtimeTable) {
+      return false;
+    }
+    List<RelDataTypeField> inputFields = aggRel.getInput().getRowType().getFieldList();
+    for (int groupKey : aggRel.getGroupSet()) {
+      if (inputFields.get(groupKey).getType().getComponentType() != null) {
+        throw new UnsupportedOperationException(
+            "Multi-valued column found as a grouping key in AGGREGATE over a table hinted is_replicated='true'. Use "
+                + "ARRAY_TO_MV() to group by multi-value column");
+      }
+    }
+    return true;
+  }
+
+  /// Splits a `GROUP BY ARRAY_TO_MV(expr)` aggregate into LEAF [PinotLogicalMvAggregate] + EXCHANGE + FINAL:
+  ///   - The Project under the aggregate gets `expr` (an array) instead of `ARRAY_TO_MV(expr)` for each MV key.
+  ///   - The LEAF MV aggregate groups by every element of the MV keys. Its row type gives each MV key the component
+  ///     type, so it equals the row type of the original aggregate.
+  ///   - EXCHANGE: hash by all the group keys, which are scalars now.
+  ///   - FINAL: a plain aggregate over the scalar keys.
+  ///
+  /// The hints `is_skip_leaf_stage_group_by` and `is_partitioned_by_group_by_keys` are ignored: a skip-leaf plan would
+  /// hash whole arrays and a partitioned plan would assume a partitioning by element that no partition function gives.
+  ///
+  /// Returns null, so that the caller plans a plain aggregate as before, when an MV key column is also an argument or
+  /// the filter of an aggregate call: rewriting the column would change the argument from the element type to the
+  /// array type.
+  @Nullable
+  private static RelNode createMvAggregatePlan(Aggregate aggRel, List<Integer> mvKeys, Map<String, String> hintOptions,
+      @Nullable RelCollation withinGroupCollation, @Nullable List<RelFieldCollation> collations, int limit) {
+    if (withinGroupCollation != null) {
+      throw new UnsupportedOperationException(
+          "GROUP BY ARRAY_TO_MV() is not supported with WITHIN GROUP ordered aggregates in the multi-stage query "
+              + "engine");
+    }
+    List<Integer> mvColumns = ArrayToMvGroupKeys.toInputColumns(aggRel, mvKeys);
+    for (AggregateCall aggCall : aggRel.getAggCallList()) {
+      if (aggCall.filterArg >= 0 && mvColumns.contains(aggCall.filterArg)) {
+        LOGGER.debug("Not planning an MV aggregate: MV key column {} is the filter of {}", aggCall.filterArg, aggCall);
+        return null;
+      }
+      for (int arg : aggCall.getArgList()) {
+        if (mvColumns.contains(arg)) {
+          LOGGER.debug("Not planning an MV aggregate: MV key column {} is an argument of {}", arg, aggCall);
+          return null;
+        }
+      }
+    }
+    if (LOGGER.isDebugEnabled() && (Boolean.parseBoolean(
+        hintOptions.get(PinotHintOptions.AggregateOptions.IS_SKIP_LEAF_STAGE_GROUP_BY)) || Boolean.parseBoolean(
+        hintOptions.get(PinotHintOptions.AggregateOptions.IS_PARTITIONED_BY_GROUP_BY_KEYS)))) {
+      LOGGER.debug("Ignoring the hints {} and {} for the MV aggregate: {}",
+          PinotHintOptions.AggregateOptions.IS_SKIP_LEAF_STAGE_GROUP_BY,
+          PinotHintOptions.AggregateOptions.IS_PARTITIONED_BY_GROUP_BY_KEYS, aggRel);
+    }
+    boolean leafReturnFinalResult =
+        Boolean.parseBoolean(hintOptions.get(PinotHintOptions.AggregateOptions.IS_LEAF_RETURN_FINAL_RESULT));
+    // ArrayToMvGroupKeys.detect returns keys only when the unboxed input is a Project.
+    Project project = (Project) PinotRuleUtils.unboxRel(aggRel.getInput());
+    Project newProject = ArrayToMvGroupKeys.rewriteProject(project, mvColumns);
+    PinotLogicalMvAggregate leafAggRel =
+        new PinotLogicalMvAggregate(aggRel.getCluster(), aggRel.getTraitSet(), aggRel.getHints(), newProject,
+            aggRel.getGroupSet(), null,
+            buildAggCalls(aggRel, newProject, aggRel.getAggCallList(), AggType.LEAF, leafReturnFinalResult),
+            AggType.LEAF, leafReturnFinalResult, collations, limit, mvKeys);
+    PinotLogicalExchange exchange = PinotLogicalExchange.create(leafAggRel,
+        RelDistributions.hash(ImmutableIntList.range(0, aggRel.getGroupCount())));
+    return convertAggFromIntermediateInput(aggRel, exchange, AggType.FINAL, leafReturnFinalResult, collations, limit);
   }
 
   // TODO: Currently it only handles one WITHIN GROUP collation across all AggregateCalls.
@@ -533,7 +663,13 @@ public class PinotAggregateExchangeNodeInsertRule {
   /// grouping-set split passes only the real (non-GROUPING) aggregates to push down to the leaf.
   private static List<AggregateCall> buildAggCalls(Aggregate aggRel, List<AggregateCall> orgAggCalls, AggType aggType,
       boolean leafReturnFinalResult) {
-    RelNode input = aggRel.getInput();
+    return buildAggCalls(aggRel, aggRel.getInput(), orgAggCalls, aggType, leafReturnFinalResult);
+  }
+
+  /// As above, but over an explicit input (rather than `aggRel.getInput()`). The MV aggregate split passes the
+  /// rewritten Project.
+  private static List<AggregateCall> buildAggCalls(Aggregate aggRel, RelNode input, List<AggregateCall> orgAggCalls,
+      AggType aggType, boolean leafReturnFinalResult) {
     List<RexNode> projects = findImmediateProjects(input);
     List<AggregateCall> aggCalls = new ArrayList<>(orgAggCalls.size());
     for (AggregateCall orgAggCall : orgAggCalls) {
@@ -576,8 +712,26 @@ public class PinotAggregateExchangeNodeInsertRule {
         functionName = "DISTINCTCOUNT";
         kind = SqlKind.OTHER_FUNCTION;
         functionCategory = SqlFunctionCategory.USER_DEFINED_FUNCTION;
+      } else if (kind == SqlKind.SUM || kind == SqlKind.SUM0) {
+        // SUM(DISTINCT x) arrives here as $SUM0(DISTINCT x) after PinotAggregateReduceFunctionsRule
+        functionName = "DISTINCTSUM";
+        kind = SqlKind.OTHER_FUNCTION;
+        functionCategory = SqlFunctionCategory.USER_DEFINED_FUNCTION;
+      } else if (kind == SqlKind.AVG) {
+        functionName = "DISTINCTAVG";
+        kind = SqlKind.OTHER_FUNCTION;
+        functionCategory = SqlFunctionCategory.USER_DEFINED_FUNCTION;
       } else if (kind == SqlKind.LISTAGG) {
         rexList.add(input.getCluster().getRexBuilder().makeLiteral(true));
+      } else if (AggregationFunctionType.getNormalizedAggregationFunctionName(functionName)
+          .equals(AggregationFunctionType.ARRAYAGG.name())) {
+        // ARRAY_AGG(expression, 'dataType'[, isDistinct]) takes DISTINCT as its isDistinct argument
+        RexNode isDistinct = input.getCluster().getRexBuilder().makeLiteral(true);
+        if (rexList.size() == 3) {
+          rexList.set(2, isDistinct);
+        } else {
+          rexList.add(isDistinct);
+        }
       }
     }
     SqlReturnTypeInference returnTypeInference = null;

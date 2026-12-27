@@ -36,7 +36,8 @@ import org.apache.pinot.spi.data.Schema;
 
 public interface TableExecutionInfo {
 
-  /// Returns the latest [Schema] for the table.
+  /// Returns the latest [Schema] for the table, or `null` when the table is not set up on the server.
+  @Nullable
   Schema getSchema();
 
   /// Check if consuming segments are being queried.
@@ -81,7 +82,7 @@ public interface TableExecutionInfo {
   /// @return A list of segments that are missing
   List<String> getMissingSegments();
 
-  /// Get the number of segments acquired.
+  /// Get the number of segments acquired. A data manager counts as [SegmentDataManager#getNumReportableSegments()].
   /// @return The number of segments acquired
   int getNumSegmentsAcquired();
 

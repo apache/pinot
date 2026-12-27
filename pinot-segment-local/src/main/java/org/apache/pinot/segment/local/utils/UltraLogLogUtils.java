@@ -61,4 +61,26 @@ public class UltraLogLogUtils {
     return Optional.ofNullable(obj)
         .map(o -> defaultHasher().hashToLong(o, OBJECT_FUNNEL));
   }
+
+  /// Returns the hash [#hashObject(Object)] gives for a boxed `Integer` of the given value, without allocating.
+  public static long hashInt(int value) {
+    return defaultHasher().hashIntToLong(value);
+  }
+
+  /// Returns the hash [#hashObject(Object)] gives for a boxed `Long` of the given value, without allocating.
+  public static long hashLong(long value) {
+    return defaultHasher().hashLongToLong(value);
+  }
+
+  /// Returns the hash [#hashObject(Object)] gives for a boxed `Float` of the given value, without allocating.
+  public static long hashFloat(float value) {
+    // HashSink.putFloat() puts the raw int bits
+    return hashInt(Float.floatToRawIntBits(value));
+  }
+
+  /// Returns the hash [#hashObject(Object)] gives for a boxed `Double` of the given value, without allocating.
+  public static long hashDouble(double value) {
+    // HashSink.putDouble() puts the raw long bits
+    return hashLong(Double.doubleToRawLongBits(value));
+  }
 }

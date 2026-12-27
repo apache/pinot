@@ -22,13 +22,16 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.primitives.Longs;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.Future;
 import org.apache.avro.file.DataFileStream;
 import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.generic.GenericRecord;
@@ -39,6 +42,7 @@ import org.apache.helix.model.IdealState;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.pinot.common.restlet.resources.PauseStatusDetails;
 import org.apache.pinot.integration.tests.BaseClusterIntegrationTest;
 import org.apache.pinot.integration.tests.ClusterTest;
@@ -93,6 +97,7 @@ public class KafkaPartitionSubsetChaosIntegrationTest extends BaseClusterIntegra
   // Kafka topic: 6 partitions to allow non-contiguous splits
   private static final String KAFKA_TOPIC = "partitionSubsetChaosTopic";
   private static final int NUM_KAFKA_PARTITIONS = 6;
+  private static final int MAX_PENDING_SENDS = 1024;
 
   // Control table: ground truth – reads all 6 partitions
   private static final String CONTROL_TABLE = "controlAllPartitions";
@@ -377,12 +382,11 @@ public class KafkaPartitionSubsetChaosIntegrationTest extends BaseClusterIntegra
   // Data push helpers
   // ---------------------------------------------------------------------------
 
-  /// Pushes all records from the given avro files to the Kafka topic in strict round-robin order
+  /// Sends all records from the given Avro files to the Kafka topic in round-robin order
   /// across all {@value NUM_KAFKA_PARTITIONS} partitions, starting the message key sequence at
   /// `keyOffset`.
   ///
-  /// Each call atomically updates [#_partitionRecordCounts] so that
-  /// [#totalExpectedCount()] always reflects the total number of records in Kafka.
+  /// Waits for all sends to be acknowledged before returning and counts only acknowledged records.
   private void pushAvroRoundRobin(List<File> avroFiles, long keyOffset)
       throws Exception {
     Properties producerProps = new Properties();
@@ -393,6 +397,8 @@ public class KafkaPartitionSubsetChaosIntegrationTest extends BaseClusterIntegra
         "org.apache.kafka.common.serialization.ByteArraySerializer");
 
     long keySeq = keyOffset;
+    long acknowledgedKeySeq = keyOffset;
+    Queue<Future<RecordMetadata>> pendingSends = new ArrayDeque<>(MAX_PENDING_SENDS);
     try (KafkaProducer<byte[], byte[]> producer = new KafkaProducer<>(producerProps);
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream(65536)) {
 
@@ -407,13 +413,19 @@ public class KafkaPartitionSubsetChaosIntegrationTest extends BaseClusterIntegra
             writer.write(record, encoder);
             encoder.flush();
 
-            producer.send(new ProducerRecord<>(
-                KAFKA_TOPIC, partition, Longs.toByteArray(keySeq), outputStream.toByteArray())).get();
-
-            _partitionRecordCounts[partition]++;
-            keySeq++;
+            // Keep enough sends in flight for Kafka to batch records by partition.
+            pendingSends.add(producer.send(new ProducerRecord<>(
+                KAFKA_TOPIC, partition, Longs.toByteArray(keySeq++), outputStream.toByteArray())));
+            if (pendingSends.size() == MAX_PENDING_SENDS) {
+              pendingSends.remove().get();
+              _partitionRecordCounts[(int) (acknowledgedKeySeq++ % NUM_KAFKA_PARTITIONS)]++;
+            }
           }
         }
+      }
+      while (!pendingSends.isEmpty()) {
+        pendingSends.remove().get();
+        _partitionRecordCounts[(int) (acknowledgedKeySeq++ % NUM_KAFKA_PARTITIONS)]++;
       }
     }
   }

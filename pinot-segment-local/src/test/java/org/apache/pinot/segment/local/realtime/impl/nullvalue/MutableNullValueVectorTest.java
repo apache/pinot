@@ -32,6 +32,7 @@ public class MutableNullValueVectorTest {
 
   @Test
   public void testMutableNullValueVector() {
+    Assert.assertTrue(_nullValueVector.isNonNull());
     int[] docIds = new int[NUM_DOCS];
     for (int i = 0; i < NUM_DOCS; i++) {
       int docId = RANDOM.nextInt(MAX_DOC_ID);
@@ -41,5 +42,17 @@ public class MutableNullValueVectorTest {
     for (int i = 0; i < NUM_DOCS; i++) {
       Assert.assertTrue(_nullValueVector.isNull(docIds[i]));
     }
+    Assert.assertFalse(_nullValueVector.isNonNull());
+  }
+
+  @Test
+  public void testGetNullBitmap() {
+    MutableNullValueVector nullValueVector = new MutableNullValueVector();
+    nullValueVector.setNull(1);
+    nullValueVector.setNull(5);
+    nullValueVector.setNull(7);
+    Assert.assertEquals(nullValueVector.getNullBitmap(8).toArray(), new int[]{1, 5, 7});
+    Assert.assertEquals(nullValueVector.getNullBitmap(7).toArray(), new int[]{1, 5});
+    Assert.assertTrue(nullValueVector.getNullBitmap(1).isEmpty());
   }
 }

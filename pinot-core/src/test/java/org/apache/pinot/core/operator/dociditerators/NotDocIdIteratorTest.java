@@ -23,6 +23,10 @@ import org.apache.pinot.segment.spi.Constants;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 
 
@@ -44,10 +48,9 @@ public class NotDocIdIteratorTest {
     MutableRoaringBitmap bitmap4 = new MutableRoaringBitmap();
     bitmap4.add(docIds4);
     OrDocIdIterator orDocIdIterator = new OrDocIdIterator(new BlockDocIdIterator[]{
-        new RangelessBitmapDocIdIterator(bitmap1), new RangelessBitmapDocIdIterator(
-            bitmap2), new RangelessBitmapDocIdIterator(bitmap3)
+        new BitmapDocIdIterator(bitmap1), new BitmapDocIdIterator(bitmap2), new BitmapDocIdIterator(bitmap3)
     });
-    NotDocIdIterator notDocIdIterator = new NotDocIdIterator(new RangelessBitmapDocIdIterator(bitmap1), 25);
+    NotDocIdIterator notDocIdIterator = new NotDocIdIterator(new BitmapDocIdIterator(bitmap1), 25);
 
     assertEquals(notDocIdIterator.advance(1), 2);
     assertEquals(notDocIdIterator.next(), 3);
@@ -59,7 +62,7 @@ public class NotDocIdIteratorTest {
     assertEquals(notDocIdIterator.advance(21), 21);
     assertEquals(notDocIdIterator.advance(26), Constants.EOF);
 
-    notDocIdIterator = new NotDocIdIterator(new RangelessBitmapDocIdIterator(bitmap1), 25);
+    notDocIdIterator = new NotDocIdIterator(new BitmapDocIdIterator(bitmap1), 25);
     assertEquals(notDocIdIterator.next(), 0);
     assertEquals(notDocIdIterator.next(), 2);
     assertEquals(notDocIdIterator.next(), 3);
@@ -92,12 +95,49 @@ public class NotDocIdIteratorTest {
     assertEquals(notDocIdIterator.next(), 24);
     assertEquals(notDocIdIterator.next(), Constants.EOF);
 
-    notDocIdIterator = new NotDocIdIterator(new RangelessBitmapDocIdIterator(bitmap4), 6);
+    notDocIdIterator = new NotDocIdIterator(new BitmapDocIdIterator(bitmap4), 6);
     assertEquals(notDocIdIterator.next(), Constants.EOF);
 
-    notDocIdIterator = new NotDocIdIterator(new RangelessBitmapDocIdIterator(bitmap4), 9);
+    notDocIdIterator = new NotDocIdIterator(new BitmapDocIdIterator(bitmap4), 9);
     assertEquals(notDocIdIterator.next(), 6);
     assertEquals(notDocIdIterator.next(), 7);
     assertEquals(notDocIdIterator.next(), 8);
+  }
+
+  @Test
+  public void testCloseForwardsToChildWhenConsumerStopsEarly() {
+    BlockDocIdIterator child = mock(BlockDocIdIterator.class);
+    when(child.next()).thenReturn(4);
+    NotDocIdIterator iterator = new NotDocIdIterator(child, 10);
+    assertEquals(iterator.next(), 0);
+
+    iterator.close();
+    iterator.close();
+    verify(child).close();
+  }
+
+  @Test
+  public void testCloseBeforeFirstPullDoesNotReadChild() {
+    BlockDocIdIterator child = mock(BlockDocIdIterator.class);
+    NotDocIdIterator iterator = new NotDocIdIterator(child, 10);
+
+    iterator.close();
+    assertEquals(iterator.next(), Constants.EOF);
+    assertEquals(iterator.advance(4), Constants.EOF);
+    verify(child, never()).next();
+    verify(child, never()).advance(4);
+    verify(child).close();
+  }
+
+  @Test
+  public void testCloseSkipsExhaustedChild() {
+    BlockDocIdIterator child = mock(BlockDocIdIterator.class);
+    when(child.next()).thenReturn(0, Constants.EOF);
+    NotDocIdIterator iterator = new NotDocIdIterator(child, 2);
+
+    assertEquals(iterator.next(), 1);
+    assertEquals(iterator.next(), Constants.EOF);
+    iterator.close();
+    verify(child, never()).close();
   }
 }

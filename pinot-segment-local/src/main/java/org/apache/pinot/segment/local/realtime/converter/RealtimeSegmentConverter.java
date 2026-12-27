@@ -27,10 +27,7 @@ import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
 import org.apache.pinot.segment.local.realtime.converter.stats.MutableSegmentCreationDataSource;
-import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
-import org.apache.pinot.segment.local.segment.readers.CompactedPinotSegmentRecordReader;
-import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.creator.SegmentVersion;
@@ -41,7 +38,6 @@ import org.apache.pinot.spi.config.table.SegmentPartitionConfig;
 import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
-import org.apache.pinot.spi.data.readers.RecordReader;
 import org.roaringbitmap.RoaringBitmap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,7 +54,6 @@ public class RealtimeSegmentConverter {
   private final TableConfig _tableConfig;
   private final String _segmentName;
   private final boolean _nullHandlingEnabled;
-  private final boolean _enableColumnMajor;
   private final ServerMetrics _serverMetrics;
 
   public RealtimeSegmentConverter(MutableSegmentImpl realtimeSegment, SegmentZKPropsConfig segmentZKPropsConfig,
@@ -72,13 +67,6 @@ public class RealtimeSegmentConverter {
     _tableConfig = tableConfig;
     _segmentName = segmentName;
     _nullHandlingEnabled = nullHandlingEnabled;
-    if (_tableConfig.getIngestionConfig() != null
-        && _tableConfig.getIngestionConfig().getStreamIngestionConfig() != null) {
-      _enableColumnMajor =
-          _tableConfig.getIngestionConfig().getStreamIngestionConfig().getColumnMajorSegmentBuilderEnabled();
-    } else {
-      _enableColumnMajor = _tableConfig.getIndexingConfig().isColumnMajorSegmentBuilderEnabled();
-    }
     _serverMetrics = ServerMetrics.get();
   }
 
@@ -110,11 +98,6 @@ public class RealtimeSegmentConverter {
     // flush any artifacts to disk to improve mutable to immutable segment conversion
     _realtimeSegmentImpl.commit();
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-
-    // Check if commit-time compaction is enabled for upsert tables
-    boolean useCompactedReader = TableConfigUtils.isCommitTimeCompactionEnabled(_tableConfig);
-
     String sortedColumn = null;
     List<String> columnSortOrder = genConfig.getColumnSortOrder();
     if (columnSortOrder != null && !columnSortOrder.isEmpty()) {
@@ -126,36 +109,34 @@ public class RealtimeSegmentConverter {
     long compactionStartTime = System.currentTimeMillis();
     int preCommitRowCount = _realtimeSegmentImpl.getNumDocsIndexed();
 
-    if (useCompactedReader) {
+    // Commit-time compaction for upsert tables keeps only the valid documents
+    boolean commitTimeCompactionEnabled = TableConfigUtils.isCommitTimeCompactionEnabled(_tableConfig);
+    RoaringBitmap validDocIds = null;
+    if (commitTimeCompactionEnabled) {
       // Take a snapshot of validDocIds at the beginning of conversion to ensure consistency
-      RoaringBitmap validDocIds = getValidDocIds();
+      validDocIds = getValidDocIds();
       if (validDocIds == null) {
-        throw new IllegalStateException("Cannot use CompactedPinotSegmentRecordReader without valid document IDs. "
-            + "Segment may be corrupted.");
+        throw new IllegalStateException(
+            "Cannot compact the segment at commit time without valid document IDs. Segment may be corrupted.");
       }
       genConfig.setMutableSegmentCompacted(true);
-      // Use CompactedPinotSegmentRecordReader to remove obsolete/invalidated records
-      try (CompactedPinotSegmentRecordReader recordReader = new CompactedPinotSegmentRecordReader(validDocIds)) {
-        recordReader.init(_realtimeSegmentImpl, sortedDocIds);
-        buildSegmentWithReader(driver, genConfig, recordReader, sortedDocIds, sortedColumn, validDocIds);
-        publishCompactionMetrics(preCommitRowCount, driver, compactionStartTime);
+    } else if (sortedDocIds != null && _realtimeSegmentImpl.hasColumnWithReuseMutableTextIndex()) {
+      // Calculate a mapping from mutable docId to immutable docId when both sorting and reusing mutable text index
+      // are enabled
+      int numDocs = sortedDocIds.length;
+      int[] mutableToImmutableDocIdMap = new int[numDocs];
+      for (int i = 0; i < numDocs; i++) {
+        mutableToImmutableDocIdMap[sortedDocIds[i]] = i;
       }
-    } else {
-      // Use regular PinotSegmentRecordReader (existing behavior)
-      try (PinotSegmentRecordReader recordReader = new PinotSegmentRecordReader()) {
-        recordReader.init(_realtimeSegmentImpl, sortedDocIds);
-        // Calculate a mapping from mutable docId to immutable docId when both sorting and reusing mutable text index
-        // are enabled
-        if (sortedDocIds != null && _realtimeSegmentImpl.hasColumnWithReuseMutableTextIndex()) {
-          int numDocs = sortedDocIds.length;
-          int[] mutableToImmutableDocIdMap = new int[numDocs];
-          for (int i = 0; i < numDocs; i++) {
-            mutableToImmutableDocIdMap[sortedDocIds[i]] = i;
-          }
-          genConfig.setMutableToImmutableDocIdMap(mutableToImmutableDocIdMap);
-        }
-        buildSegmentWithReader(driver, genConfig, recordReader, sortedDocIds, sortedColumn, null);
-      }
+      genConfig.setMutableToImmutableDocIdMap(mutableToImmutableDocIdMap);
+    }
+
+    // Build the segment column by column from the values of the mutable segment
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(genConfig,
+        new MutableSegmentCreationDataSource(_realtimeSegmentImpl, sortedDocIds, sortedColumn, validDocIds), null);
+    driver.build();
+    if (commitTimeCompactionEnabled) {
+      publishCompactionMetrics(preCommitRowCount, driver, compactionStartTime);
     }
 
     if (segmentPartitionConfig != null) {
@@ -175,8 +156,7 @@ public class RealtimeSegmentConverter {
 
   /// Publishes segment build metrics including common metrics (always published) and compaction-specific metrics
   /// (published only when compaction is enabled)
-  private void publishCompactionMetrics(int preCommitRowCount, SegmentIndexCreationDriverImpl driver,
-      long buildStartTime) {
+  private void publishCompactionMetrics(int preCommitRowCount, SegmentIndexCreationDriver driver, long buildStartTime) {
     try {
       int postCommitRowCount = driver.getSegmentStats().getTotalDocCount();
       long buildProcessingTime = System.currentTimeMillis() - buildStartTime;
@@ -204,29 +184,9 @@ public class RealtimeSegmentConverter {
     }
   }
 
-  /// Common method to build segment with the provided record reader
-  private void buildSegmentWithReader(SegmentIndexCreationDriverImpl driver, SegmentGeneratorConfig genConfig,
-      RecordReader recordReader, int[] sortedDocIds, @Nullable String sortedColumn, @Nullable RoaringBitmap validDocIds)
-      throws Exception {
-    MutableSegmentCreationDataSource dataSource =
-        new MutableSegmentCreationDataSource(_realtimeSegmentImpl, recordReader, sortedDocIds, sortedColumn,
-            validDocIds);
-    driver.init(genConfig, dataSource, TransformPipeline.getPassThroughPipeline(_tableName));
-
-    if (!_enableColumnMajor) {
-      driver.build();
-    } else {
-      driver.buildByColumn(_realtimeSegmentImpl, validDocIds);
-    }
-  }
-
   /// Returns a new schema containing only physical columns
   @VisibleForTesting
   public static Schema getUpdatedSchema(Schema original) {
     return original.withoutVirtualColumns();
-  }
-
-  public boolean isColumnMajorEnabled() {
-    return _enableColumnMajor;
   }
 }

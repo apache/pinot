@@ -113,6 +113,7 @@ public abstract class AbstractDatabaseBaseAdminCommand extends AbstractBaseAdmin
   protected SSLContext makeTrustAllSSLContext() {
     if (_skipControllerCertValidation) {
       PinotConfiguration trustAllSslConfig = new PinotConfiguration();
+      trustAllSslConfig.setProperty(ClientSSLContextGenerator.CONFIG_OF_ENABLE_SERVER_VERIFICATION, false);
       return new ClientSSLContextGenerator(trustAllSslConfig).generate();
     } else {
       return null;

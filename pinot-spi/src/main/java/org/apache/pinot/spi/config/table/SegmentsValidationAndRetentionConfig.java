@@ -18,8 +18,12 @@
  */
 package org.apache.pinot.spi.config.table;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import org.apache.pinot.spi.config.BaseJsonConfig;
+import org.apache.pinot.spi.utils.Enablement;
 import org.apache.pinot.spi.utils.TimeUtils;
 
 
@@ -31,6 +35,10 @@ public class SegmentsValidationAndRetentionConfig extends BaseJsonConfig {
   private String _deletedSegmentsRetentionPeriod;
   private String _replacedSegmentsRetentionPeriod;
   private String _lineageEntryCleanupRetentionPeriod;
+  // Stored as null when DEFAULT so that it is only serialized when explicitly set to ENABLE or DISABLE.
+  @JsonProperty("hybridTableRetentionStrategy")
+  @Nullable
+  private Enablement _hybridTableRetentionStrategy;
   @Deprecated
   private String _segmentPushFrequency; // DO NOT REMOVE, this is used in internal segment generation management
   @Deprecated
@@ -40,7 +48,8 @@ public class SegmentsValidationAndRetentionConfig extends BaseJsonConfig {
   private String _replicasPerPartition;
   private String _timeColumnName;
   private TimeUnit _timeType;
-  @Deprecated  // Use SegmentAssignmentConfig instead
+  // Superseded by the instance assignment config and the segment assignment config, still accepted and honored
+  @Deprecated(since = "1.3.0", forRemoval = true)
   private ReplicaGroupStrategyConfig _replicaGroupStrategyConfig;
   private CompletionConfig _completionConfig;
   private String _crypterClassName;
@@ -183,6 +192,27 @@ public class SegmentsValidationAndRetentionConfig extends BaseJsonConfig {
     _lineageEntryCleanupRetentionPeriod = lineageEntryCleanupRetentionPeriod;
   }
 
+  /// Whether to use the hybrid table retention strategy as the time-based retention policy for this table. Only
+  /// applicable to realtime tables. DEFAULT falls back to the controller-level config
+  /// `controller.enable.hybrid.table.retention.strategy`.
+  ///
+  /// When enabled and an OFFLINE counterpart exists, realtime segments are purged once the OFFLINE time boundary moves
+  /// past them instead of by `retentionTimeValue`. Valid `retentionTimeUnit` and `retentionTimeValue` are still
+  /// required for time-based retention to run. When disabled, or when there is no OFFLINE counterpart, ordinary
+  /// realtime time-based retention applies. Size-based retention ([#getRetentionSize()]) runs independently and may
+  /// still delete realtime data newer than the OFFLINE time boundary.
+  // Ignored for serialization so that DEFAULT is omitted, see the field
+  @JsonIgnore
+  public Enablement getHybridTableRetentionStrategy() {
+    return _hybridTableRetentionStrategy == null ? Enablement.DEFAULT : _hybridTableRetentionStrategy;
+  }
+
+  @JsonProperty("hybridTableRetentionStrategy")
+  public void setHybridTableRetentionStrategy(@Nullable Enablement hybridTableRetentionStrategy) {
+    _hybridTableRetentionStrategy =
+        hybridTableRetentionStrategy == Enablement.DEFAULT ? null : hybridTableRetentionStrategy;
+  }
+
   /// @deprecated Use `segmentIngestionFrequency` from
   ///     [org.apache.pinot.spi.config.table.ingestion.IngestionConfig#getBatchIngestionConfig()]
   @Deprecated(since = "0.8.0", forRemoval = true)
@@ -233,13 +263,15 @@ public class SegmentsValidationAndRetentionConfig extends BaseJsonConfig {
     _replicasPerPartition = replicasPerPartition;
   }
 
-  /// @deprecated Use [org.apache.pinot.spi.config.table.assignment.InstanceAssignmentConfig] instead.
+  /// @deprecated Configure the instance assignment in `instanceAssignmentConfigMap` with
+  /// [org.apache.pinot.spi.config.table.assignment.InstanceAssignmentConfig] and the partition column in
+  /// `segmentAssignmentConfigMap` instead. This config is still accepted and honored.
   @Deprecated(since = "1.3.0", forRemoval = true)
   public ReplicaGroupStrategyConfig getReplicaGroupStrategyConfig() {
     return _replicaGroupStrategyConfig;
   }
 
-  @Deprecated
+  @Deprecated(since = "1.3.0", forRemoval = true)
   public void setReplicaGroupStrategyConfig(ReplicaGroupStrategyConfig replicaGroupStrategyConfig) {
     _replicaGroupStrategyConfig = replicaGroupStrategyConfig;
   }

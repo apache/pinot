@@ -20,19 +20,23 @@ package org.apache.pinot.core.operator.dociditerators;
 
 import java.util.Map;
 import java.util.OptionalInt;
+import javax.annotation.Nullable;
 import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.segment.spi.Constants;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
+import org.apache.pinot.spi.query.QueryThreadContext;
 import org.roaringbitmap.BatchIterator;
 import org.roaringbitmap.RoaringBitmapWriter;
+import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
 /// The `SVScanDocIdIterator` is the scan-based iterator for SVScanDocIdSet to scan a single-value column for the
-/// matching document ids.
+/// matching document ids. With a null bitmap, it skips the null documents before it reads their values, so that it
+/// returns only the non-null documents that match.
 @SuppressWarnings({"rawtypes", "unchecked"})
 public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
   private final PredicateEvaluator _predicateEvaluator;
@@ -41,6 +45,8 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
   private final int _numDocs;
   private final ValueMatcher _valueMatcher;
   private final int[] _batch;
+  // Allocated on the first matchDocIds call with a chunk that is larger than the batch size
+  private int[] _matchBatch;
   private int _firstMismatch;
   private int _cursor;
   private final int _cardinality;
@@ -50,12 +56,21 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
 
   public SVScanDocIdIterator(PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, int batchSize,
       Map<String, String> queryOptions) {
+    this(predicateEvaluator, dataSource, numDocs, batchSize, queryOptions, null);
+  }
+
+  /// @param nullBitmap the null documents to skip, or `null` to match every document on its stored value
+  public SVScanDocIdIterator(PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, int batchSize,
+      Map<String, String> queryOptions, @Nullable ImmutableRoaringBitmap nullBitmap) {
     _batch = new int[batchSize];
     _predicateEvaluator = predicateEvaluator;
     _reader = dataSource.getForwardIndex();
     _readerContext = _reader.createContext(queryOptions);
+    // Released by close() at the end of the scan, or by the QueryThreadContext when the query task ends before that
+    QueryThreadContext.registerResource(_readerContext);
     _numDocs = numDocs;
-    _valueMatcher = getValueMatcher();
+    ValueMatcher valueMatcher = getValueMatcher();
+    _valueMatcher = nullBitmap != null ? new NullSkippingMatcher(valueMatcher, nullBitmap) : valueMatcher;
     _cardinality = dataSource.getDataSourceMetadata().getCardinality();
   }
 
@@ -65,6 +80,7 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
     _predicateEvaluator = predicateEvaluator;
     _reader = reader;
     _readerContext = reader.createContext();
+    QueryThreadContext.registerResource(_readerContext);
     _numDocs = numDocs;
     _valueMatcher = getValueMatcher();
     _cardinality = -1;
@@ -142,6 +158,33 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
     return result.get();
   }
 
+  /// The value matchers read the values into buffers of the batch size of this iterator, so a chunk that is larger is
+  /// matched one batch at a time.
+  @Override
+  public int matchDocIds(int[] docIds, int limit) {
+    _numEntriesScanned += limit;
+    int batchSize = _batch.length;
+    if (limit <= batchSize) {
+      // matchValues already compacts the matching document ids to the front of the array
+      return _valueMatcher.matchValues(limit, docIds);
+    }
+    int[] batch = _matchBatch;
+    if (batch == null) {
+      batch = new int[batchSize];
+      _matchBatch = batch;
+    }
+    int numMatchingDocIds = 0;
+    for (int start = 0; start < limit; start += batchSize) {
+      int length = Math.min(batchSize, limit - start);
+      System.arraycopy(docIds, start, batch, 0, length);
+      int numMatchingInBatch = _valueMatcher.matchValues(length, batch);
+      // The matching document ids never move past the batch that is read next, because numMatchingDocIds <= start
+      System.arraycopy(batch, 0, docIds, numMatchingDocIds, numMatchingInBatch);
+      numMatchingDocIds += numMatchingInBatch;
+    }
+    return numMatchingDocIds;
+  }
+
   @Override
   public long getNumEntriesScanned() {
     return _numEntriesScanned;
@@ -202,6 +245,34 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
         }
       }
       return matchCount;
+    }
+  }
+
+  /// Removes the null documents from the input before the delegate reads the values of the others.
+  private static final class NullSkippingMatcher implements ValueMatcher {
+    private final ValueMatcher _delegate;
+    private final ImmutableRoaringBitmap _nullBitmap;
+
+    NullSkippingMatcher(ValueMatcher delegate, ImmutableRoaringBitmap nullBitmap) {
+      _delegate = delegate;
+      _nullBitmap = nullBitmap;
+    }
+
+    @Override
+    public boolean doesValueMatch(int docId) {
+      return !_nullBitmap.contains(docId) && _delegate.doesValueMatch(docId);
+    }
+
+    @Override
+    public int matchValues(int limit, int[] docIds) {
+      int numNonNullDocIds = 0;
+      for (int i = 0; i < limit; i++) {
+        int docId = docIds[i];
+        if (!_nullBitmap.contains(docId)) {
+          docIds[numNonNullDocIds++] = docId;
+        }
+      }
+      return numNonNullDocIds > 0 ? _delegate.matchValues(numNonNullDocIds, docIds) : 0;
     }
   }
 
@@ -312,6 +383,7 @@ public final class SVScanDocIdIterator implements ScanBasedDocIdIterator {
   @Override
   public void close() {
     if (_readerContext != null) {
+      QueryThreadContext.unregisterResource(_readerContext);
       _readerContext.close();
     }
   }

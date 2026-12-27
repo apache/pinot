@@ -46,11 +46,10 @@ import org.apache.pinot.segment.local.io.readerwriter.RealtimeIndexOffHeapMemory
 import org.apache.pinot.segment.local.io.writer.impl.DirectMemoryManager;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentConfig;
 import org.apache.pinot.segment.local.realtime.impl.RealtimeSegmentStatsHistory;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
-import org.apache.pinot.segment.spi.creator.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.spi.config.table.IndexConfig;
@@ -550,9 +549,9 @@ public class MemoryEstimator {
       LOGGER.info("Started creating segment from file: {}", csvDataFile);
       String outDir = new File(_workingDir, "segment").getAbsolutePath();
       SegmentGeneratorConfig segmentGeneratorConfig = getSegmentGeneratorConfig(csvDataFile, outDir);
-      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriverImpl();
+      SegmentIndexCreationDriver driver;
       try {
-        driver.init(segmentGeneratorConfig);
+        driver = new SegmentIndexCreationDriver(segmentGeneratorConfig);
         driver.build();
       } catch (Exception e) {
         FileUtils.deleteQuietly(new File(outDir));

@@ -21,6 +21,7 @@ package org.apache.pinot.segment.local.dedup;
 import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.spi.config.table.DedupConfig;
@@ -37,9 +38,56 @@ import org.testng.annotations.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
+import static org.testng.Assert.fail;
 
 
 public class TableDedupMetadataManagerFactoryTest {
+  private static boolean _customManagerInitialized;
+
+  /// Test implementation that records class initialization.
+  public static class CustomDedupMetadataManager extends ConcurrentMapTableDedupMetadataManager {
+    static {
+      _customManagerInitialized = true;
+    }
+  }
+
+  private static class UnrelatedType {
+    static {
+      fail("An unrelated type must not be initialized");
+    }
+  }
+
+  @Test
+  public void testRejectsUnrelatedTypeBeforeInitialization() {
+    DedupConfig config = new DedupConfig();
+    config.setMetadataManagerClass(UnrelatedType.class.getName());
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("dedup")
+        .setDedupConfig(config).build();
+    RuntimeException error = expectThrows(RuntimeException.class, () -> TableDedupMetadataManagerFactory.create(
+        new PinotConfiguration(), tableConfig, mock(Schema.class), mock(TableDataManager.class), null));
+    assertEquals(error.getCause().getClass(), ClassCastException.class);
+  }
+
+  @Test
+  public void testCreateForCustomManagerClass()
+      throws IOException {
+    DedupConfig config = new DedupConfig();
+    config.setMetadataManagerClass(CustomDedupMetadataManager.class.getName());
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName("dedup")
+        .setDedupConfig(config).build();
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("dedup")
+        .addSingleValueDimension("pk", FieldSpec.DataType.STRING).setPrimaryKeyColumns(List.of("pk")).build();
+
+    assertFalse(_customManagerInitialized);
+    try (TableDedupMetadataManager manager = TableDedupMetadataManagerFactory.create(new PinotConfiguration(),
+        tableConfig, schema, mock(TableDataManager.class), null)) {
+      assertEquals(manager.getClass(), CustomDedupMetadataManager.class);
+      assertTrue(_customManagerInitialized);
+    }
+  }
 
   @Test
   public void testEnablePreload()

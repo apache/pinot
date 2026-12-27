@@ -26,6 +26,7 @@ import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.blocks.FilterBlock;
 import org.apache.pinot.core.operator.docidsets.AndDocIdSet;
+import org.apache.pinot.core.operator.docidsets.AndRestrictionPushdown;
 import org.apache.pinot.core.operator.docidsets.EmptyDocIdSet;
 import org.apache.pinot.core.operator.docidsets.MatchAllDocIdSet;
 import org.apache.pinot.core.operator.docidsets.NotDocIdSet;
@@ -79,9 +80,10 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
   }
 
   /// Returns whether some documents may be UNKNOWN to this filter, that is whether [#getNulls] may be non-empty. The
-  /// answer comes from metadata rather than from evaluating the filter, so it may be pessimistic, and it is `false`
-  /// whenever null handling is disabled, since every document then reads as a value. A parent that derives its result
-  /// from the two-valued shortcuts alone, such as a negation counting the complement, consults this before doing so.
+  /// answer comes from metadata rather than from evaluating the filter, so it may be pessimistic. With null handling
+  /// disabled every document reads as a value, so a filter only has UNKNOWN documents when its index cannot evaluate
+  /// some of them yet. A parent that derives its result from the two-valued shortcuts alone, such as a negation
+  /// counting the complement, consults this before doing so.
   public boolean mayHaveNulls() {
     return _nullHandlingEnabled;
   }
@@ -109,6 +111,9 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
 
   /// Returns the exact filtered docIds for the operator. Implementations that cannot produce a bitmap directly are
   /// materialized once through the filter operator itself so callers can reuse the same primitive.
+  ///
+  /// The docIds are always below the number of documents the operator was created with, and match-all stands for all
+  /// the documents below it, which [#getNumMatchingDocs] counts.
   public FilteredDocIds getFilteredDocIds() {
     if (_filteredDocIds != null) {
       return _filteredDocIds;
@@ -162,7 +167,7 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
     if (nulls instanceof EmptyDocIdSet) {
       return trues;
     }
-    return trues instanceof EmptyDocIdSet ? nulls : new OrDocIdSet(List.of(trues, nulls), _numDocs);
+    return trues instanceof EmptyDocIdSet ? nulls : new OrDocIdSet(List.of(trues, nulls));
   }
 
   /// Returns the document IDs in which the predicate evaluates to NULL, derived as the ones that are neither false
@@ -170,7 +175,12 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
   ///
   /// Only for operators that override [#getNotFalses]. The default [#getNotFalses] reads [#getNulls], so an operator
   /// that keeps it would recurse; a leaf returns its UNKNOWN documents directly instead.
-  protected BlockDocIdSet deriveNulls(@Nullable Map<String, String> queryOptions) {
+  ///
+  /// `restrictionPushdown` is the AND restriction push-down for the AND of the not-false and the not-true
+  /// documents. Without the push-down, a composite child of that AND (for example the NOT of an OR over a scan)
+  /// evaluates its scans on the whole segment.
+  protected BlockDocIdSet deriveNulls(@Nullable Map<String, String> queryOptions,
+      AndRestrictionPushdown restrictionPushdown) {
     BlockDocIdSet notFalses = getNotFalses();
     if (notFalses instanceof EmptyDocIdSet) {
       return EmptyDocIdSet.unscanned();
@@ -184,7 +194,7 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
     }
     BlockDocIdSet notTrues = new NotDocIdSet(trues, _numDocs);
     return notFalses instanceof MatchAllDocIdSet ? notTrues
-        : new AndDocIdSet(List.of(notFalses, notTrues), queryOptions);
+        : new AndDocIdSet(List.of(notFalses, notTrues), queryOptions, restrictionPushdown);
   }
 
   /// @return document IDs in which the predicate evaluates to false.

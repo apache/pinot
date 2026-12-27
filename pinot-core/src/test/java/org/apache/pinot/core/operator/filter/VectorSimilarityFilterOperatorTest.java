@@ -18,11 +18,14 @@
  */
 package org.apache.pinot.core.operator.filter;
 
+import it.unimi.dsi.fastutil.ints.Int2FloatMap;
+import it.unimi.dsi.fastutil.ints.Int2FloatOpenHashMap;
 import java.util.Map;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.predicate.VectorSimilarityPredicate;
 import org.apache.pinot.segment.spi.index.creator.VectorIndexConfig;
 import org.apache.pinot.segment.spi.index.reader.EfSearchAware;
+import org.apache.pinot.segment.spi.index.reader.FilterAwareVectorIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
 import org.apache.pinot.segment.spi.index.reader.NprobeAware;
@@ -34,6 +37,8 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -53,7 +58,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 2.0f, 3.0f};
-    when(mockReader.getDocIds(queryVector, 3)).thenReturn(expectedResult);
+    when(mockReader.getDocIds(queryVector, 3, 100)).thenReturn(expectedResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 3);
@@ -75,7 +80,7 @@ public class VectorSimilarityFilterOperatorTest {
     MutableRoaringBitmap expectedResult = new MutableRoaringBitmap();
     expectedResult.add(0);
     expectedResult.add(2);
-    when(mockReader.getDocIds(queryVector, 2)).thenReturn(expectedResult);
+    when(mockReader.getDocIds(queryVector, 2, 100)).thenReturn(expectedResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 2);
@@ -98,7 +103,7 @@ public class VectorSimilarityFilterOperatorTest {
     float[] queryVector = {1.0f, 2.0f};
     MutableRoaringBitmap expectedResult = new MutableRoaringBitmap();
     expectedResult.add(0);
-    when(mockReader.getDocIds(queryVector, 1)).thenReturn(expectedResult);
+    when(mockReader.getDocIds(queryVector, 1, 100)).thenReturn(expectedResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 1);
@@ -124,7 +129,7 @@ public class VectorSimilarityFilterOperatorTest {
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
     // When rerank is enabled, searchCount = maxCandidates(20) since topK*10 > topK
-    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt())).thenReturn(annResult);
 
     // Forward index provides actual vectors for reranking
     float[][] vectors = {
@@ -161,7 +166,7 @@ public class VectorSimilarityFilterOperatorTest {
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
     // maxCandidates=50, topK=5, numDocs=40 -> should clamp to 40
-    when(mockReader.getDocIds(queryVector, 40)).thenReturn(annResult);
+    when(mockReader.getDocIds(queryVector, 40, 40)).thenReturn(annResult);
 
     ForwardIndexReader<?> mockForward = createMockForwardIndexReader(new float[][]{{1.0f, 0.0f}});
 
@@ -173,7 +178,7 @@ public class VectorSimilarityFilterOperatorTest {
         40, params, mockForward);
 
     operator.getBitmaps();
-    verify(mockReader).getDocIds(queryVector, 40);
+    verify(mockReader).getDocIds(queryVector, 40, 40);
   }
 
   @Test
@@ -185,7 +190,7 @@ public class VectorSimilarityFilterOperatorTest {
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
     // Without rerank, should search for exactly topK
-    when(mockReader.getDocIds(queryVector, 2)).thenReturn(annResult);
+    when(mockReader.getDocIds(queryVector, 2, 100)).thenReturn(annResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 2);
@@ -195,7 +200,7 @@ public class VectorSimilarityFilterOperatorTest {
         100, params, null);
 
     operator.getBitmaps();
-    verify(mockReader).getDocIds(queryVector, 2);
+    verify(mockReader).getDocIds(queryVector, 2, 100);
   }
 
   @Test
@@ -206,7 +211,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(queryVector, 2)).thenReturn(annResult);
+    when(mockReader.getDocIds(queryVector, 2, 100)).thenReturn(annResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 2);
@@ -219,7 +224,7 @@ public class VectorSimilarityFilterOperatorTest {
     Assert.assertEquals(result.getCardinality(), 2);
     Assert.assertTrue(result.contains(0));
     Assert.assertTrue(result.contains(3));
-    verify(mockReader).getDocIds(queryVector, 2);
+    verify(mockReader).getDocIds(queryVector, 2, 100);
   }
 
   @Test
@@ -272,7 +277,7 @@ public class VectorSimilarityFilterOperatorTest {
     MutableRoaringBitmap annResult = new MutableRoaringBitmap();
     annResult.add(0);
     annResult.add(1);
-    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt())).thenReturn(annResult);
 
     float[][] vectors = {
         {1.0f, 0.0f},  // doc 0 - distance = 0.0
@@ -300,7 +305,7 @@ public class VectorSimilarityFilterOperatorTest {
   public void testNprobeClearedWhenSearchThrows() {
     NprobeAwareVectorReader mockReader = mock(NprobeAwareVectorReader.class);
     float[] queryVector = {1.0f, 2.0f};
-    when(mockReader.getDocIds(queryVector, 2)).thenThrow(new RuntimeException("boom"));
+    when(mockReader.getDocIds(queryVector, 2, 100)).thenThrow(new RuntimeException("boom"));
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 2);
@@ -328,7 +333,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(queryVector, 10)).thenReturn(annResult);
+    when(mockReader.getDocIds(queryVector, 10, 10)).thenReturn(annResult);
 
     ForwardIndexReader<?> mockForward = createMockForwardIndexReader(new float[][]{
         {1.0f, 0.0f},
@@ -343,7 +348,7 @@ public class VectorSimilarityFilterOperatorTest {
         createVectorIndexConfig("IVF_PQ", VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN));
 
     operator.getBitmaps();
-    verify(mockReader).getDocIds(queryVector, 10);
+    verify(mockReader).getDocIds(queryVector, 10, 10);
   }
 
   @Test
@@ -353,7 +358,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(queryVector, 2)).thenReturn(annResult);
+    when(mockReader.getDocIds(queryVector, 2, 10)).thenReturn(annResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 2);
@@ -364,7 +369,7 @@ public class VectorSimilarityFilterOperatorTest {
         createVectorIndexConfig("IVF_PQ", VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN));
 
     operator.getBitmaps();
-    verify(mockReader).getDocIds(queryVector, 2);
+    verify(mockReader).getDocIds(queryVector, 2, 10);
   }
 
   @Test
@@ -375,7 +380,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt())).thenReturn(annResult);
 
     float[][] vectors = {
         {10.0f, 0.0f},  // farther in L2, identical in cosine
@@ -401,7 +406,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt())).thenReturn(annResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 2);
@@ -428,7 +433,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt())).thenReturn(annResult);
 
     ForwardIndexReader<?> mockForward = createMockForwardIndexReader(new float[][]{{1.0f, 0.0f}});
 
@@ -451,7 +456,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt())).thenReturn(annResult);
 
     // Doc 0: exact distance 0.0 (same vector) -> within threshold 0.5
     // Doc 1: exact distance 2.0 (L2 squared to [0,1]) -> outside threshold 0.5
@@ -484,7 +489,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt())).thenReturn(annResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 10);
@@ -505,7 +510,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt())).thenReturn(annResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 10);
@@ -528,7 +533,7 @@ public class VectorSimilarityFilterOperatorTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(queryVector, 5)).thenReturn(annResult);
+    when(mockReader.getDocIds(queryVector, 5, 100)).thenReturn(annResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 5);
@@ -537,7 +542,7 @@ public class VectorSimilarityFilterOperatorTest {
         100, VectorSearchParams.DEFAULT, null, null, true);
     operator.getBitmaps();
     // Verify topK is used as-is (no over-fetch)
-    verify(mockReader).getDocIds(queryVector, 5);
+    verify(mockReader).getDocIds(queryVector, 5, 100);
   }
 
   @Test
@@ -546,7 +551,7 @@ public class VectorSimilarityFilterOperatorTest {
     float[] queryVector = {1.0f, 2.0f};
     MutableRoaringBitmap expectedResult = new MutableRoaringBitmap();
     expectedResult.add(0);
-    when(mockReader.getDocIds(queryVector, 1)).thenReturn(expectedResult);
+    when(mockReader.getDocIds(queryVector, 1, 100)).thenReturn(expectedResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 1);
@@ -592,7 +597,7 @@ public class VectorSimilarityFilterOperatorTest {
     verify(mockReader).clearEfSearch();
     verify(mockReader).clearUseRelativeDistance();
     verify(mockReader).clearUseBoundedQueue();
-    verify(mockReader, never()).getDocIds(Mockito.any(float[].class), Mockito.anyInt());
+    verify(mockReader, never()).getDocIds(Mockito.any(float[].class), Mockito.anyInt(), Mockito.anyInt());
   }
 
   /// Interface combining VectorIndexReader and NprobeAware for mocking IVF_FLAT readers.
@@ -628,5 +633,117 @@ public class VectorSimilarityFilterOperatorTest {
       VectorIndexConfig.VectorDistanceFunction distanceFunction) {
     return new VectorIndexConfig(false, backendType, 2, 1, distanceFunction,
         Map.of("nlist", "4", "pqM", "2", "pqNbits", "8", "trainSampleSize", "16"));
+  }
+
+  /// When cosineDistance requested the distances of this search, the operator asks the index for them, matches the
+  /// documents they cover and hands them over through the query's [VectorSearchDistances].
+  @Test
+  public void testHandsOverDistancesWhenRequested() {
+    float[] queryVector = {1.0f, 2.0f, 3.0f};
+    VectorIndexReader reader = mock(VectorIndexReader.class);
+    Int2FloatMap distances = distances(1, 3, 5);
+    when(reader.getCosineDistances(queryVector, 3, 100)).thenReturn(distances);
+    VectorSearchDistances searchDistances = new VectorSearchDistances();
+    VectorSearchDistances.Request request = searchDistances.request(reader, queryVector.clone());
+
+    VectorSimilarityFilterOperator operator = newOperator(reader, queryVector, null);
+    operator.setSearchDistances(searchDistances);
+
+    Assert.assertEquals(operator.getBitmaps().reduce().toArray(), new int[]{1, 3, 5});
+    Assert.assertSame(request.getDistances(), distances);
+    verify(reader, never()).getDocIds(any(float[].class), anyInt(), anyInt());
+  }
+
+  /// Exact rerank selects rows by the exact forward-index distance, so the index's approximate distances are not handed
+  /// over: the projection computes the exact ones.
+  @Test
+  public void testDoesNotHandOverDistancesWithExactRerank() {
+    float[] queryVector = {1.0f, 0.0f};
+    VectorIndexReader reader = mock(VectorIndexReader.class);
+    when(reader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt()))
+        .thenReturn(MutableRoaringBitmap.bitmapOf(0, 1));
+    VectorSearchDistances searchDistances = new VectorSearchDistances();
+    VectorSearchDistances.Request request = searchDistances.request(reader, queryVector.clone());
+    ForwardIndexReader<?> forward = createMockForwardIndexReader(new float[][]{{0.9f, 0.1f}, {0.0f, 1.0f}});
+    VectorSearchParams params = new VectorSearchParams(null, true, null, null, null, null, null);
+
+    VectorSimilarityFilterOperator operator = new VectorSimilarityFilterOperator(reader,
+        new VectorSimilarityPredicate(ExpressionContext.forIdentifier("embedding"), queryVector, 1), 10, params,
+        forward);
+    operator.setSearchDistances(searchDistances);
+
+    Assert.assertEquals(operator.getBitmaps().reduce().toArray(), new int[]{0});
+    Assert.assertNull(request.getDistances());
+    verify(reader, never()).getCosineDistances(any(float[].class), anyInt(), anyInt());
+  }
+
+  /// Without a request, a search collects only doc ids, so queries that do not project cosineDistance pay nothing.
+  @Test
+  public void testDoesNotAskForDistancesWithoutRequest() {
+    float[] queryVector = {1.0f, 2.0f, 3.0f};
+    VectorIndexReader reader = mock(VectorIndexReader.class);
+    when(reader.getDocIds(queryVector, 3, 100)).thenReturn(MutableRoaringBitmap.bitmapOf(1, 3, 5));
+    VectorSearchDistances searchDistances = new VectorSearchDistances();
+    searchDistances.request(reader, new float[]{9.0f, 9.0f, 9.0f});
+
+    VectorSimilarityFilterOperator operator = newOperator(reader, queryVector, null);
+    operator.setSearchDistances(searchDistances);
+
+    Assert.assertEquals(operator.getBitmaps().reduce().toArray(), new int[]{1, 3, 5});
+    verify(reader, never()).getCosineDistances(any(float[].class), anyInt(), anyInt());
+  }
+
+  /// An index that returns no distances still answers the filter through `getDocIds`.
+  @Test
+  public void testFallsBackToDocIdsWhenIndexReturnsNoDistances() {
+    float[] queryVector = {1.0f, 2.0f, 3.0f};
+    VectorIndexReader reader = mock(VectorIndexReader.class);
+    when(reader.getCosineDistances(queryVector, 3, 100)).thenReturn(null);
+    when(reader.getDocIds(queryVector, 3, 100)).thenReturn(MutableRoaringBitmap.bitmapOf(1, 3, 5));
+    VectorSearchDistances searchDistances = new VectorSearchDistances();
+    VectorSearchDistances.Request request = searchDistances.request(reader, queryVector);
+
+    VectorSimilarityFilterOperator operator = newOperator(reader, queryVector, null);
+    operator.setSearchDistances(searchDistances);
+
+    Assert.assertEquals(operator.getBitmaps().reduce().toArray(), new int[]{1, 3, 5});
+    Assert.assertNull(request.getDistances());
+  }
+
+  /// A filtered search hands over the distances of the filtered search.
+  @Test
+  public void testHandsOverDistancesOfFilteredSearch() {
+    float[] queryVector = {1.0f, 2.0f, 3.0f};
+    MutableRoaringBitmap requiredDocIds = MutableRoaringBitmap.bitmapOf(2, 4, 6, 8);
+    FilterAwareVectorIndexReader reader = mock(FilterAwareVectorIndexReader.class);
+    when(reader.supportsPreFilter()).thenReturn(true);
+    Int2FloatMap distances = distances(4, 8);
+    when(reader.getCosineDistances(any(float[].class), anyInt(), any(ImmutableRoaringBitmap.class)))
+        .thenReturn(distances);
+    VectorSearchDistances searchDistances = new VectorSearchDistances();
+    VectorSearchDistances.Request request = searchDistances.request(reader, queryVector);
+
+    VectorSimilarityFilterOperator operator = newOperator(reader, queryVector, requiredDocIds);
+    operator.setSearchDistances(searchDistances);
+
+    Assert.assertEquals(operator.getBitmaps().reduce().toArray(), new int[]{4, 8});
+    Assert.assertSame(request.getDistances(), distances);
+    verify(reader, never()).getDocIds(any(float[].class), anyInt(), any(ImmutableRoaringBitmap.class));
+  }
+
+  private static VectorSimilarityFilterOperator newOperator(VectorIndexReader reader, float[] queryVector,
+      MutableRoaringBitmap requiredDocIds) {
+    VectorSimilarityPredicate predicate =
+        new VectorSimilarityPredicate(ExpressionContext.forIdentifier("embedding"), queryVector, 3);
+    return new VectorSimilarityFilterOperator(reader, predicate, 100, VectorSearchParams.DEFAULT, null, null, false,
+        requiredDocIds);
+  }
+
+  private static Int2FloatMap distances(int... docIds) {
+    Int2FloatOpenHashMap distances = new Int2FloatOpenHashMap();
+    for (int docId : docIds) {
+      distances.put(docId, docId / 10f);
+    }
+    return distances;
   }
 }

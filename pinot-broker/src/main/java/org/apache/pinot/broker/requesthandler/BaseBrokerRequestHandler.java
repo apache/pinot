@@ -49,6 +49,7 @@ import org.apache.pinot.common.metrics.BrokerQueryPhase;
 import org.apache.pinot.common.response.BrokerResponse;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.QueryProcessingException;
+import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
@@ -58,6 +59,8 @@ import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.TableAuthorizationResult;
 import org.apache.pinot.spi.auth.broker.RequesterIdentity;
+import org.apache.pinot.spi.config.provider.PinotClusterConfigChangeListener;
+import org.apache.pinot.spi.config.table.QuotaEnforcementMode;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListener;
 import org.apache.pinot.spi.eventlistener.query.BrokerQueryEventListenerFactory;
@@ -73,8 +76,11 @@ import org.slf4j.LoggerFactory;
 
 
 @ThreadSafe
-public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
+public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler, PinotClusterConfigChangeListener {
   private static final Logger LOGGER = LoggerFactory.getLogger(BaseBrokerRequestHandler.class);
+  private static final String ALL_ROLES_QUERY_FINGERPRINTING = "pinot.all.enable.query.fingerprinting";
+  private static final String CURSOR_UNAVAILABLE =
+      "Cursor pagination is unavailable for this query. Run a regular query without a cursor.";
   protected final PinotConfiguration _config;
   protected final String _brokerId;
   protected final RoutingManager _routingManager;
@@ -89,6 +95,8 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
   protected final long _brokerTimeoutMs;
   protected final boolean _enableRowColumnLevelAuth;
   protected final QueryLogger _queryLogger;
+  private final boolean _queryFingerprintingBrokerDefault;
+  protected volatile boolean _enableQueryFingerprinting;
   @Nullable
   protected final String _enableNullHandling;
   @Nullable
@@ -106,6 +114,9 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
   /// Resolves the approximate-function rewrite defaults, live from the Helix cluster config. Registered as a
   /// listener by the broker starter through [#getApproximateFunctionOverrideProvider()].
   protected final ApproximateFunctionOverrideProvider _approximateFunctionOverrideProvider;
+  /// Resolves the default of the `inferAnyValueType` query option, live from the Helix cluster config. Registered as a
+  /// listener by the broker starter through [#getInferAnyValueTypeProvider()].
+  protected final InferAnyValueTypeProvider _inferAnyValueTypeProvider;
 
   public BaseBrokerRequestHandler(PinotConfiguration config, String brokerId,
       BrokerRequestIdGenerator requestIdGenerator, RoutingManager routingManager,
@@ -121,6 +132,7 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
     _threadAccountant = threadAccountant;
     _multiClusterRoutingContext = multiClusterRoutingContext;
     _approximateFunctionOverrideProvider = new ApproximateFunctionOverrideProvider(config);
+    _inferAnyValueTypeProvider = new InferAnyValueTypeProvider(config);
     _brokerMetrics = BrokerMetrics.get();
     _brokerQueryEventListener = BrokerQueryEventListenerFactory.getBrokerQueryEventListener();
     _trackedHeaders = BrokerQueryEventListenerFactory.getTrackedHeaders();
@@ -128,6 +140,9 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
     _enableRowColumnLevelAuth = config.getProperty(Broker.CONFIG_OF_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH,
         Broker.DEFAULT_BROKER_ENABLE_ROW_COLUMN_LEVEL_AUTH);
     _queryLogger = new QueryLogger(config);
+    _queryFingerprintingBrokerDefault = config.getProperty(Broker.CONFIG_OF_BROKER_ENABLE_QUERY_FINGERPRINTING,
+        Broker.DEFAULT_BROKER_ENABLE_QUERY_FINGERPRINTING);
+    updateQueryFingerprinting(_queryFingerprintingBrokerDefault);
     _enableNullHandling = config.getProperty(Broker.CONFIG_OF_BROKER_QUERY_ENABLE_NULL_HANDLING);
     _regexDictSizeThreshold = config.getProperty(Broker.CONFIG_OF_BROKER_QUERY_REGEX_DICT_SIZE_THRESHOLD);
     _enableQueryCancellation = config.getProperty(Broker.CONFIG_OF_BROKER_ENABLE_QUERY_CANCELLATION,
@@ -147,6 +162,42 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
   /// with the cluster config change handler so that the defaults reload without a restart.
   public ApproximateFunctionOverrideProvider getApproximateFunctionOverrideProvider() {
     return _approximateFunctionOverrideProvider;
+  }
+
+  /// Returns the provider that resolves the default of the `inferAnyValueType` query option. The broker starter
+  /// registers it with the cluster config change handler so that the default reloads without a restart.
+  public InferAnyValueTypeProvider getInferAnyValueTypeProvider() {
+    return _inferAnyValueTypeProvider;
+  }
+
+  /// Applies the live cluster override. Removing it restores the broker configuration (enabled by default).
+  /// Literal-value SQL redaction always requires fingerprinting, including when the override is `false`.
+  @Override
+  public void onChange(Set<String> changedConfigs, Map<String, String> clusterConfigs) {
+    if (!changedConfigs.contains(Broker.CONFIG_OF_BROKER_ENABLE_QUERY_FINGERPRINTING)
+        && !changedConfigs.contains(ALL_ROLES_QUERY_FINGERPRINTING)) {
+      return;
+    }
+    String key = clusterConfigs.containsKey(Broker.CONFIG_OF_BROKER_ENABLE_QUERY_FINGERPRINTING)
+        ? Broker.CONFIG_OF_BROKER_ENABLE_QUERY_FINGERPRINTING : ALL_ROLES_QUERY_FINGERPRINTING;
+    String enabled = clusterConfigs.get(key);
+    if (enabled != null && !"true".equalsIgnoreCase(enabled.trim()) && !"false".equalsIgnoreCase(enabled.trim())) {
+      LOGGER.warn("Ignoring invalid value '{}' for {}", enabled, key);
+      return;
+    }
+    updateQueryFingerprinting(
+        enabled != null ? Boolean.parseBoolean(enabled.trim()) : _queryFingerprintingBrokerDefault);
+    LOGGER.info("Updated query fingerprinting: enabled: {}", _enableQueryFingerprinting);
+  }
+
+  private void updateQueryFingerprinting(boolean enabled) {
+    boolean redactionNeedsFingerprinting =
+        _queryLogger.getSqlRedactionMode() == QueryLogger.SqlRedactionMode.LITERAL_VALUES;
+    if (redactionNeedsFingerprinting && !enabled) {
+      LOGGER.warn("SQL redaction mode 'literal_values' requires query fingerprinting. "
+          + "Enabling query fingerprinting automatically.");
+    }
+    _enableQueryFingerprinting = enabled || redactionNeedsFingerprinting;
   }
 
   @Override
@@ -183,16 +234,17 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
     String query = sql.textValue();
     requestContext.setQuery(query);
 
-    // Parse the query if needed
-    if (sqlNodeAndOptions == null) {
-      try {
+    try {
+      if (sqlNodeAndOptions == null) {
         sqlNodeAndOptions = RequestUtils.parseQuery(query, request);
-      } catch (Exception e) {
-        // Do not log or emit metric here because it is pure user error
-        QueryErrorCode errorCode = QueryErrorCode.fromThrowable(e, QueryErrorCode.SQL_PARSING);
-        requestContext.setErrorCode(errorCode);
-        return new BrokerResponseNative(errorCode, e.getMessage());
+      } else {
+        RequestUtils.validateClientQueryOptions(sqlNodeAndOptions.getOptions());
       }
+    } catch (Exception e) {
+      // Do not log or emit metric here because it is pure user error
+      QueryErrorCode errorCode = QueryErrorCode.fromThrowable(e, QueryErrorCode.SQL_PARSING);
+      requestContext.setErrorCode(errorCode);
+      return new BrokerResponseNative(errorCode, e.getMessage());
     }
 
     // check app qps before doing anything
@@ -216,6 +268,10 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
           .putIfAbsent(QueryOptionKey.AUTO_REWRITE_AGGREGATION_TYPE, _enableAutoRewriteAggregationType);
     }
 
+    if (_inferAnyValueTypeProvider.isEnabled()) {
+      sqlNodeAndOptions.getOptions().putIfAbsent(QueryOptionKey.INFER_ANY_VALUE_TYPE, "true");
+    }
+
     if (_regexDictSizeThreshold != null) {
       sqlNodeAndOptions.getOptions().putIfAbsent(QueryOptionKey.REGEX_DICT_SIZE_THRESHOLD, _regexDictSizeThreshold);
     }
@@ -223,6 +279,11 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
     BrokerResponse brokerResponse =
         handleRequest(requestId, query, sqlNodeAndOptions, request, requesterIdentity, requestContext, httpHeaders,
             accessControl);
+    if (QueryOptionsUtils.isGetCursor(sqlNodeAndOptions.getOptions()) && brokerResponse.getExceptionsSize() == 0
+        && !canStoreCursor(brokerResponse, requestContext, requesterIdentity, httpHeaders, accessControl)) {
+      requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      brokerResponse = new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, CURSOR_UNAVAILABLE);
+    }
     brokerResponse.setBrokerId(_brokerId);
     brokerResponse.setRequestId(Long.toString(requestId));
     onQueryCompletion(requestContext, brokerResponse);
@@ -244,13 +305,54 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
       @Nullable HttpHeaders httpHeaders, AccessControl accessControl)
       throws Exception;
 
+  /// Check each subquery before consuming its result. The outer response only reports its own filters,
+  /// and a later policy lookup may no longer return the filters applied by the subquery.
+  protected static void recordCursorSubquery(RequestContext parentContext, BrokerResponse response) {
+    if (response.getRLSFiltersApplied()) {
+      parentContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+      throw QueryErrorCode.QUERY_VALIDATION.asException(CURSOR_UNAVAILABLE);
+    }
+    parentContext.addCursorSubqueryTables(response.getTablesQueried());
+  }
+
+  private boolean canStoreCursor(BrokerResponse response, RequestContext context, @Nullable RequesterIdentity requester,
+      @Nullable HttpHeaders headers, AccessControl accessControl) {
+    Set<String> tables = context.getAuthorizedQueryTables();
+    Set<String> logicalTables = context.getAuthorizedLogicalTables();
+    Set<String> physicalTables = context.getAuthorizedPhysicalTables();
+    return !response.getRLSFiltersApplied() && tables != null && logicalTables != null && physicalTables != null
+        && (!tables.isEmpty() || response.getTablesQueried().isEmpty())
+        && context.getAuthorizedLookupTables() != null && context.getCursorSubqueryTables() != null
+        && AccessControl.authorizeCursorTables(accessControl, requester, headers, tables, logicalTables,
+            physicalTables, _enableRowColumnLevelAuth).hasAccess();
+  }
+
   /// Validates whether the requester has access to all the tables.
   protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,
       RequestContext requestContext, HttpHeaders httpHeaders) {
+    return hasTableAccess(requesterIdentity, tableNames, requestContext, httpHeaders, false);
+  }
+
+  protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,
+      RequestContext requestContext, HttpHeaders httpHeaders, boolean lookupTables) {
+    return hasTableAccess(requesterIdentity, tableNames, requestContext, httpHeaders,
+        lookupTables ? TableAccessType.LOOKUP : TableAccessType.QUERY);
+  }
+
+  protected enum TableAccessType {
+    QUERY, LOOKUP, PHYSICAL
+  }
+
+  protected TableAuthorizationResult hasTableAccess(RequesterIdentity requesterIdentity, Set<String> tableNames,
+      RequestContext requestContext, HttpHeaders httpHeaders, TableAccessType type) {
     final long startTimeNs = System.nanoTime();
     AccessControl accessControl = _accessControlFactory.create();
 
-    TableAuthorizationResult tableAuthorizationResult = accessControl.authorize(requesterIdentity, tableNames);
+    TableAuthorizationResult tableAuthorizationResult = switch (type) {
+      case QUERY -> accessControl.authorize(requesterIdentity, tableNames);
+      case LOOKUP -> accessControl.authorizeLookupTables(requesterIdentity, tableNames);
+      case PHYSICAL -> accessControl.authorizePhysicalTables(requesterIdentity, tableNames);
+    };
 
     Set<String> failedTables = tableNames.stream()
         .filter(table -> !accessControl.hasAccess(httpHeaders, TargetType.TABLE, table, Actions.Table.QUERY))
@@ -311,15 +413,41 @@ public abstract class BaseBrokerRequestHandler implements BrokerRequestHandler {
       return true;
     }
     for (String tableName : tableNames) {
-      if (!_queryQuotaManager.acquire(tableName)) {
+      if (isTableQpsQuotaBreachEnforced(tableName)) {
         LOGGER.warn("Request {}: query exceeds quota for table: {}", requestContext.getRequestId(), tableName);
         requestContext.setErrorCode(QueryErrorCode.TOO_MANY_REQUESTS);
-        String rawTableName = TableNameBuilder.extractRawTableName(tableName);
-        _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_QUOTA_EXCEEDED, 1);
         return true;
       }
     }
     return false;
+  }
+
+  ///  Acquires the QPS quota of the given table (name with or without type suffix) and returns true only if the quota
+  ///  is breached and the table's enforcement mode requires rejecting the query.
+  protected boolean isTableQpsQuotaBreachEnforced(String tableName) {
+    return !_queryQuotaManager.acquire(tableName) && shouldEnforceQpsQuotaBreach(tableName);
+  }
+
+  ///  Same as [#isTableQpsQuotaBreachEnforced(String)] for a logical table.
+  protected boolean isLogicalTableQpsQuotaBreachEnforced(String logicalTableName) {
+    return !_queryQuotaManager.acquireLogicalTable(logicalTableName)
+        && shouldEnforceQpsQuotaBreach(logicalTableName);
+  }
+
+  /// Meters a QPS quota breach of the given table and returns whether its enforcement mode requires rejecting the
+  /// query. The mode is only resolved on a breach, so that queries within quota do not pay for it.
+  private boolean shouldEnforceQpsQuotaBreach(String tableName) {
+    QuotaEnforcementMode enforcementMode = _queryQuotaManager.getQueryQuotaEnforcementMode(tableName);
+    if (enforcementMode == QuotaEnforcementMode.DISABLED) {
+      return false;
+    }
+    _brokerMetrics.addMeteredTableValue(TableNameBuilder.extractRawTableName(tableName),
+        BrokerMeter.QUERY_QUOTA_EXCEEDED, 1);
+    if (enforcementMode == QuotaEnforcementMode.SHADOW) {
+      LOGGER.warn("Query exceeds quota for table: {}, but enforcement mode is SHADOW, allowing the query", tableName);
+      return false;
+    }
+    return true;
   }
 
   protected void updatePhaseTimingForTables(Set<String> tableNames, BrokerQueryPhase phase, long time) {

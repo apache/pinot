@@ -776,6 +776,7 @@ public class TableMetadataReaderCompressionTest {
       int requestNumber = requests.incrementAndGet();
       int active = activeRequests.incrementAndGet();
       maxActiveRequests.accumulateAndGet(active, Math::max);
+      ServerCompressionStatsResponse response;
       try {
         TableSegments requested = JsonUtils.stringToObject(
             new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8), TableSegments.class);
@@ -799,14 +800,16 @@ public class TableMetadataReaderCompressionTest {
         for (String segmentName : requestedSegments) {
           contributions.add(segment(segmentName, true, 1, 1));
         }
-        writeJson(exchange, new ServerCompressionStatsResponse(
-            ServerCompressionStatsResponse.CURRENT_METADATA_VERSION, contributions));
+        response = new ServerCompressionStatsResponse(
+            ServerCompressionStatsResponse.CURRENT_METADATA_VERSION, contributions);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw new IOException("Interrupted while synchronizing compression request wave", e);
       } finally {
+        // Stop counting this request before its response lets the client start another request.
         activeRequests.decrementAndGet();
       }
+      writeJson(exchange, response);
     }, serverExecutor);
     ExecutorService caller = Executors.newSingleThreadExecutor();
     try {
@@ -901,6 +904,7 @@ public class TableMetadataReaderCompressionTest {
       int requestNumber = requests.incrementAndGet();
       int active = activeRequests.incrementAndGet();
       maxActiveRequests.accumulateAndGet(active, Math::max);
+      ServerCompressionStatsResponse response;
       try {
         TableSegments requested = JsonUtils.stringToObject(
             new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8), TableSegments.class);
@@ -919,13 +923,15 @@ public class TableMetadataReaderCompressionTest {
         } else if (requestNumber == 5) {
           fifthRequestStarted.countDown();
         }
-        writeJson(exchange, completeResponse(requested.getSegments()));
+        response = completeResponse(requested.getSegments());
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw new IOException("Interrupted while synchronizing detail requests", e);
       } finally {
+        // Stop counting this request before its response lets the client start another request.
         activeRequests.decrementAndGet();
       }
+      writeJson(exchange, response);
     }, serverExecutor);
     ExecutorService caller = Executors.newSingleThreadExecutor();
     try {

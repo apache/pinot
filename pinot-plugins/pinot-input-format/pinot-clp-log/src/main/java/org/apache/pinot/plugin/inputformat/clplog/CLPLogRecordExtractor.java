@@ -48,7 +48,8 @@ import org.slf4j.LoggerFactory;
 /// Record extractor for log events. Experimental. For configuration options see [CLPLogRecordExtractorConfig].
 ///
 /// Each field configured for CLP encoding is split into three sibling fields — `_logtype`,
-/// `_dictionaryVars`, `_encodedVars`. All other fields are extracted as plain JSON values.
+/// `_dictionaryVars`, `_encodedVars`. All other fields are extracted as plain JSON values. The sibling fields replace
+/// message fields with the same names, and are `null` for a message without the field to encode.
 public class CLPLogRecordExtractor extends BaseRecordExtractor<Map<String, Object>> {
   // The maximum number of variables that can be stored in a cell (row of a single column).
   private static final int MAX_VARIABLES_PER_CELL = ForwardIndexConfig.DEFAULT_MAX_NUM_MULTI_VALUES;
@@ -108,34 +109,32 @@ public class CLPLogRecordExtractor extends BaseRecordExtractor<Map<String, Objec
   public GenericRow extract(Map<String, Object> from, GenericRow to) {
     Set<String> clpEncodedFieldNames = _config.getFieldsForClpEncoding();
 
-    // Preserve topic name if configured, regardless of _extractAll
-    if (_config.getTopicNameDestinationColumn() != null) {
-      to.putValue(_config.getTopicNameDestinationColumn(), _topicName);
-    }
-
+    // Handle un-encoded fields
     if (_extractAll) {
       for (Map.Entry<String, Object> entry : from.entrySet()) {
         String key = entry.getKey();
-        Object value = entry.getValue();
-        if (clpEncodedFieldNames.contains(key)) {
-          encodeFieldWithClp(key, value, to);
-        } else {
+        if (!clpEncodedFieldNames.contains(key)) {
+          Object value = entry.getValue();
           to.putValue(key, value != null ? convert(value) : null);
         }
       }
-      return to;
+    } else {
+      for (String fieldName : _fields) {
+        Object value = from.get(fieldName);
+        to.putValue(fieldName, value != null ? convert(value) : null);
+      }
     }
 
-    // Handle un-encoded fields
-    for (String fieldName : _fields) {
-      Object value = from.get(fieldName);
-      to.putValue(fieldName, value != null ? convert(value) : null);
+    // Handle encoded fields after the un-encoded ones, so the columns they produce replace message fields with the same
+    // names whatever the order of the fields in the message
+    for (String fieldName : clpEncodedFieldNames) {
+      encodeFieldWithClp(fieldName, from.get(fieldName), to);
     }
 
-    // Handle encoded fields
-    for (String fieldName : _config.getFieldsForClpEncoding()) {
-      Object value = from.get(fieldName);
-      encodeFieldWithClp(fieldName, value, to);
+    // The topic name fills in the destination column when the message has no value for it
+    String topicNameDestinationColumn = _config.getTopicNameDestinationColumn();
+    if (topicNameDestinationColumn != null && to.getValue(topicNameDestinationColumn) == null) {
+      to.putValue(topicNameDestinationColumn, _topicName);
     }
     return to;
   }

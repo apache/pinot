@@ -68,9 +68,18 @@ public interface AccessControl extends FineGrainedAccessControl {
     return hasAccess(null, accessType, httpHeaders, endpointUrl);
   }
 
-  /// Determine whether authentication is required for annotated (controller) endpoints only
+  /// Returns whether the authenticated requester is explicitly trusted to write the materialized view.
+  /// The caller must also enforce the ordinary permissions for the operation on the destination table.
+  default boolean canWriteMaterializedView(HttpHeaders httpHeaders, String tableNameWithType) {
+    AccessControlUtils.logMissingMaterializedViewWritePolicy(getClass());
+    return false;
+  }
+
+  /// Determines whether the controller filter protects only endpoints annotated with [Authenticate].
   ///
-  /// @return `true` if annotated methods are protected only, `false` otherwise
+  /// When the filter runs, it also checks [org.apache.pinot.core.auth.Authorize] actions where present.
+  ///
+  /// @return `true` to protect only endpoints annotated with [Authenticate], `false` otherwise
   default boolean protectAnnotatedOnly() {
     return true;
   }

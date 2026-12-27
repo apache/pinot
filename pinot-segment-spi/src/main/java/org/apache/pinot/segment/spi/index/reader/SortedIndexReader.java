@@ -26,6 +26,12 @@ import org.apache.pinot.spi.utils.Pairs;
 public interface SortedIndexReader<T extends ForwardIndexReaderContext>
     extends ForwardIndexReader<T>, InvertedIndexReader<Pairs.IntPair> {
 
+  /// Returns the inclusive range of the ids of the documents with the given dictionary id among the first `numDocs`
+  /// documents, see [InvertedIndexReader#getDocIds(int, int)]. When none of them has the dictionary id, the range is
+  /// the empty `[numDocs, numDocs - 1]`. The range is new on each call, so the caller can modify it.
+  @Override
+  Pairs.IntPair getDocIds(int dictId, int numDocs);
+
   /// NOTE: Sorted index is always dictionary-encoded.
   @Override
   default boolean isDictionaryEncoded() {

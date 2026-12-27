@@ -77,9 +77,17 @@ public class PinotNameMatcher implements SqlNameMatcher {
     throw new UnsupportedOperationException();
   }
 
+  // TODO: Calcite matches some names against the field names of a row type without this method, so only the display
+  //  name of a column works there. For example, SqlValidatorImpl expands an unqualified USING column in the select
+  //  list by looking the name up in the field names of each join input, and fails with IndexOutOfBoundsException when
+  //  the USING clause names the column by another query name: `SELECT name FROM t1 JOIN t2 USING (name)`. A qualified
+  //  column (`t1.name`) and `SELECT *` resolve through this method and work.
   @Nullable
   @Override
   public RelDataTypeField field(RelDataType rowType, String fieldName) {
+    if (rowType instanceof QueryNameRecordType) {
+      return ((QueryNameRecordType) rowType).getFieldByQueryName(fieldName);
+    }
     return rowType.getField(fieldName, _caseSensitive, false);
   }
 

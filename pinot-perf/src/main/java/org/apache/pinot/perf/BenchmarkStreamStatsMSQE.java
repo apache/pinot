@@ -30,7 +30,7 @@ import org.apache.pinot.common.function.FunctionUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.integration.tests.BaseClusterIntegrationTest;
 import org.apache.pinot.integration.tests.ClusterIntegrationTestUtils;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -259,9 +259,8 @@ public class BenchmarkStreamStatsMSQE extends BaseClusterIntegrationTest {
         config.setTableName(TABLE_NAME);
         config.setSegmentName(segmentName);
 
-        SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
         try (RecordReader reader = new GeneratedDataRecordReader(rows)) {
-          driver.init(config, reader);
+          SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, reader);
           driver.build();
         }
 

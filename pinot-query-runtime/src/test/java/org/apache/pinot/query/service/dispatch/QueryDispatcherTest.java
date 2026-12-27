@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.query.service.dispatch;
 
+import io.grpc.ConnectivityState;
+import io.grpc.ManagedChannel;
 import io.grpc.stub.StreamObserver;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -29,9 +31,12 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.proto.Worker;
+import org.apache.pinot.common.response.broker.QueryProcessingException;
+import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsManager;
 import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
@@ -41,9 +46,12 @@ import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.runtime.QueryRunner;
+import org.apache.pinot.query.service.dispatch.streaming.StreamingQuerySession;
+import org.apache.pinot.query.service.dispatch.streaming.StreamingQuerySession.OpChainFailure;
 import org.apache.pinot.query.service.server.QueryServer;
 import org.apache.pinot.query.testutils.QueryTestUtils;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.metrics.PinotMetricUtils;
 import org.apache.pinot.spi.metrics.PinotMetricsRegistry;
 import org.apache.pinot.spi.query.QueryThreadContext;
@@ -55,7 +63,14 @@ import org.mockito.Mockito;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertTrue;
 
 
 public class QueryDispatcherTest extends QueryTestSet {
@@ -87,6 +102,15 @@ public class QueryDispatcherTest extends QueryTestSet {
         new QueryDispatcher(Mockito.mock(MailboxService.class), Mockito.mock(FailureDetector.class), null, true,
             Duration.ofSeconds(1));
   }
+
+  @Test
+  public void testMandatoryStatsUseRemainingQueryBudget() {
+    assertEquals(QueryDispatcher.statsWaitMs(1000, 0, true), 1000L);
+    assertEquals(QueryDispatcher.statsWaitMs(1000, 0, false), 0L);
+    assertEquals(QueryDispatcher.statsWaitMs(10, 50, false), 10L);
+    assertEquals(QueryDispatcher.statsWaitMs(-1, 50, true), 0L);
+  }
+
 
   /// The proto segment list encoding ships disabled and is turned on by an operator through cluster config, which has
   /// to reach the broker without a restart, and off again the same way.
@@ -135,6 +159,144 @@ public class QueryDispatcherTest extends QueryTestSet {
     } finally {
       dispatcher.shutdown();
     }
+  }
+
+  /// When a server becomes routable, the dispatch channel to it resolves the hostname again, and the channel to an
+  /// address it left is shut down.
+  @Test
+  public void testServerEnabledRefreshesAndRetiresChannels() {
+    QueryDispatcher dispatcher =
+        new QueryDispatcher(Mockito.mock(MailboxService.class), Mockito.mock(FailureDetector.class), null, false,
+            Duration.ofSeconds(1));
+    try {
+      // Nothing listens there
+      int port = QueryTestUtils.getAvailablePort();
+      QueryServerInstance server = new QueryServerInstance("Server_localhost_8098", "localhost", port, 8101);
+      DispatchClient client = dispatcher.getOrCreateDispatchClient(server);
+      ManagedChannel channel = client.getChannel();
+      // Connecting fails, but takes the channel out of IDLE
+      channel.getState(true);
+      dispatcher.onServerEnabled(serverInstance("Server_localhost_8098", port));
+      Assert.assertSame(dispatcher.getOrCreateDispatchClient(server), client);
+      TestUtils.waitForCondition(aVoid -> channel.getState(false) == ConnectivityState.IDLE, 10_000L,
+          "The channel did not go back to IDLE");
+      Assert.assertFalse(channel.isShutdown());
+
+      // The server restarted on another port
+      dispatcher.onServerEnabled(serverInstance("Server_localhost_8098", port + 1));
+      Assert.assertTrue(channel.isShutdown());
+      Assert.assertNotSame(dispatcher.getOrCreateDispatchClient(server), client);
+    } finally {
+      dispatcher.shutdown();
+    }
+  }
+
+  /// The dispatch channel to an address stays when the server that had the address moves away, if another server has
+  /// taken the address over.
+  @Test
+  public void testServerEnabledKeepsChannelToAddressTakenOver() {
+    QueryDispatcher dispatcher =
+        new QueryDispatcher(Mockito.mock(MailboxService.class), Mockito.mock(FailureDetector.class), null, false,
+            Duration.ofSeconds(1));
+    try {
+      int port = QueryTestUtils.getAvailablePort();
+      dispatcher.onServerEnabled(serverInstance("Server_localhost_8098", port));
+      DispatchClient client = dispatcher.getOrCreateDispatchClient(
+          new QueryServerInstance("Server_localhost_8098", "localhost", port, 8101));
+
+      // Another server takes over the address, then the server that had it comes back on another port
+      dispatcher.onServerEnabled(serverInstance("Server_localhost_8099", port));
+      dispatcher.onServerEnabled(serverInstance("Server_localhost_8098", port + 1));
+
+      Assert.assertFalse(client.getChannel().isShutdown());
+      Assert.assertSame(dispatcher.getOrCreateDispatchClient(
+          new QueryServerInstance("Server_localhost_8099", "localhost", port, 8101)), client);
+    } finally {
+      dispatcher.shutdown();
+    }
+  }
+
+  /// Each refresh drops the connection that the previous one opened, so a channel is refreshed at most once a second.
+  @Test
+  public void testDispatchChannelRefreshIsDebounced() {
+    DispatchClient client = new DispatchClient("localhost", QueryTestUtils.getAvailablePort(), null);
+    try {
+      Assert.assertTrue(client.refreshChannel());
+      Assert.assertFalse(client.refreshChannel());
+      TestUtils.waitForCondition(aVoid -> client.refreshChannel(), 10_000L, "The channel was not refreshed again");
+    } finally {
+      client.getChannel().shutdownNow();
+    }
+  }
+
+  /// The failure detector checks an instance that the routing manager does not know, for example a server of a remote
+  /// cluster, at the address where a query was last dispatched to it.
+  @Test
+  public void testCheckConnectivityToInstanceAtLastDispatchAddress() {
+    QueryDispatcher dispatcher =
+        new QueryDispatcher(Mockito.mock(MailboxService.class), Mockito.mock(FailureDetector.class), null, false,
+            Duration.ofSeconds(1));
+    String instanceId = "Server_remote_8098";
+    // Nothing listens there until the server starts
+    int port = QueryTestUtils.getAvailablePort();
+    QueryServerInstance instance = new QueryServerInstance(instanceId, "localhost", port, 8101);
+    QueryServer queryServer = new QueryServer(port, Mockito.mock(QueryRunner.class));
+    try {
+      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.UNKNOWN);
+
+      // What a dispatch does
+      dispatcher.recordDispatchAddress(instance);
+      ManagedChannel channel = dispatcher.getOrCreateDispatchClient(instance).getChannel();
+      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.UNHEALTHY);
+      TestUtils.waitForCondition(aVoid -> channel.getState(false) == ConnectivityState.TRANSIENT_FAILURE, 10_000L,
+          "Connecting did not fail");
+      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.UNHEALTHY);
+
+      queryServer.start();
+      TestUtils.waitForCondition(
+          aVoid -> dispatcher.checkConnectivityToInstance(instanceId) == FailureDetector.ServerState.HEALTHY, 10_000L,
+          "The instance did not become healthy after its server started");
+
+      // A request other than a dispatch, for example a cancel, does not change the address to check
+      QueryServerInstance movedInstance =
+          new QueryServerInstance(instanceId, "localhost", QueryTestUtils.getAvailablePort(), 8101);
+      dispatcher.getOrCreateDispatchClient(movedInstance);
+      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.HEALTHY);
+
+      // A dispatch does: the instance moved to another port, where nothing listens
+      dispatcher.recordDispatchAddress(movedInstance);
+      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.UNHEALTHY);
+    } finally {
+      dispatcher.shutdown();
+      queryServer.shutdown();
+    }
+  }
+
+  /// Each dispatch records the address of the instances it reaches, for the failure detector.
+  @Test
+  public void testDispatchRecordsInstanceAddress()
+      throws Exception {
+    Set<QueryServerInstance> servers = new HashSet<>();
+    DispatchableSubPlan dispatchableSubPlan = _queryEnvironment.planQuery("SELECT * FROM a");
+    try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
+      _queryDispatcher.submit(REQUEST_ID_GEN.getAndIncrement(), dispatchableSubPlan, 10_000L, servers, Map.of());
+    }
+    Assert.assertFalse(servers.isEmpty());
+    for (QueryServerInstance server : servers) {
+      Assert.assertEquals(_queryDispatcher.checkConnectivityToInstance(server.getInstanceId()),
+          FailureDetector.ServerState.HEALTHY);
+    }
+  }
+
+  private static ServerInstance serverInstance(String instanceId, int queryServerPort) {
+    InstanceConfig instanceConfig = new InstanceConfig(instanceId);
+    instanceConfig.setHostName("localhost");
+    instanceConfig.setPort(instanceId.substring(instanceId.lastIndexOf('_') + 1));
+    instanceConfig.getRecord()
+        .setIntField(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_SERVICE_PORT_KEY, queryServerPort);
+    instanceConfig.getRecord()
+        .setIntField(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_MAILBOX_PORT_KEY, 8101);
+    return new ServerInstance(instanceConfig);
   }
 
   @AfterClass
@@ -368,5 +530,72 @@ public class QueryDispatcherTest extends QueryTestSet {
     }
 
     statsManager.shutDown();
+  }
+
+  @DataProvider
+  public Object[][] streamModeErrors() {
+    QueryProcessingException cancelled = new QueryProcessingException(QueryErrorCode.QUERY_CANCELLATION,
+        "Received 1 error from stage 1 on Server_2: Cancelled on: Server_2");
+    QueryProcessingException timedOut =
+        new QueryProcessingException(QueryErrorCode.EXECUTION_TIMEOUT, "Timed out on Server_2");
+    int resourceLimit = QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.getId();
+    OpChainFailure failure = new OpChainFailure(resourceLimit,
+        "Error block from stage 3 worker 1 on Server_1. Msg: {SERVER_RESOURCE_LIMIT_EXCEEDED=too many groups}");
+    QueryProcessingException reported = new QueryProcessingException(resourceLimit, failure.errorMessage());
+    return new Object[][]{
+        // The cancellation hides the failure that caused it.
+        {cancelled, failure, reported},
+        // An error that is not a cancellation reached stage 0 first, so it is real.
+        {timedOut, failure, timedOut},
+        // Nothing to report: no failure caused the cancel, the cause is a cancellation itself, or a server older than
+        // OpChainComplete.error_code sent it.
+        {cancelled, null, cancelled},
+        {cancelled, new OpChainFailure(QueryErrorCode.QUERY_CANCELLATION.getId(), "Cancelled on: Server_1"), cancelled},
+        {cancelled, new OpChainFailure(0, "too many groups"), cancelled}
+    };
+  }
+
+  /// In stream mode the broker's own fan-out cancel can hide the failure that triggered it. The broker reports that
+  /// failure instead, when it is known.
+  @Test(dataProvider = "streamModeErrors")
+  public void testResolveStreamModeError(QueryProcessingException error, OpChainFailure fanOutCause,
+      QueryProcessingException expected) {
+    QueryProcessingException resolved = QueryDispatcher.resolveStreamModeError(error, fanOutCause);
+    if (expected == error) {
+      assertSame(resolved, error);
+    } else {
+      assertNotNull(resolved);
+      assertEquals(resolved.getErrorCode(), expected.getErrorCode());
+      assertEquals(resolved.getMessage(), expected.getMessage());
+    }
+  }
+
+  @Test
+  public void testResolveStreamModeErrorWithoutError() {
+    assertNull(QueryDispatcher.resolveStreamModeError(null,
+        new OpChainFailure(QueryErrorCode.QUERY_EXECUTION.getId(), "boom")));
+  }
+
+  /// A user cancel of a stream-mode query goes over the unary cancel RPC, outside the session. The dispatcher still
+  /// marks the session, so that a failure the cancel causes does not replace the cancellation in the response.
+  @Test
+  public void testCancelMarksStreamSession()
+      throws Exception {
+    DispatchableSubPlan plan = _queryEnvironment.planQuery("SELECT * FROM a");
+    long requestId = REQUEST_ID_GEN.getAndIncrement();
+    StreamingQuerySession session = new StreamingQuerySession(requestId, 100);
+    try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
+      _queryDispatcher.submitWithStream(requestId, plan, 10_000L, new HashSet<>(), Map.of(), session);
+    }
+
+    assertTrue(_queryDispatcher.cancel(requestId));
+    // This failure also fans out a cancel, which closes the streams that the submit opened
+    session.recordOpChainComplete(Worker.OpChainComplete.newBuilder()
+        .setStageId(1)
+        .setSuccess(false)
+        .setErrorCode(QueryErrorCode.QUERY_EXECUTION.getId())
+        .setErrorMsg("Mailbox closed")
+        .build());
+    assertNull(session.getFanOutCause());
   }
 }

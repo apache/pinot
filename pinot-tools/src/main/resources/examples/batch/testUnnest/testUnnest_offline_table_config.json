@@ -23,7 +23,6 @@
     "skipSegmentPreprocess": false,
     "optimizeDictionaryType": false,
     "enableDynamicStarTreeCreation": false,
-    "columnMajorSegmentBuilderEnabled": true,
     "createInvertedIndexDuringSegmentGeneration": true,
     "optimizeDictionaryForMetrics": false,
     "noDictionarySizeRatioThreshold": 0,

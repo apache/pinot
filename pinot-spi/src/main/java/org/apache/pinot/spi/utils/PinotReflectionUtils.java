@@ -108,6 +108,13 @@ public class PinotReflectionUtils {
     }
   }
 
+  /// Loads a class through the supplied loader and verifies its type before initialization.
+  public static <T> Class<? extends T> loadClassWithoutInitializing(String className, Class<T> expectedType,
+      ClassLoader classLoader)
+      throws ClassNotFoundException {
+    return Class.forName(className, false, classLoader).asSubclass(expectedType);
+  }
+
   /// Executes the given runnable within the reflection lock.
   public static void runWithLock(Runnable runnable) {
     synchronized (REFLECTION_LOCK) {

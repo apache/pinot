@@ -23,6 +23,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.apache.calcite.sql.SqlDelete;
 import org.apache.calcite.sql.SqlIdentifier;
@@ -44,6 +45,10 @@ import org.apache.pinot.sql.parsers.parser.SqlInsertFromFile;
 import org.apache.pinot.sql.parsers.rewriter.CompileTimeFunctionsInvoker;
 import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.expectThrows;
 
 
 /// Some tests for the SQL compiler.
@@ -967,6 +972,35 @@ public class CalciteSqlCompilerTest {
     } catch (SqlCompilationException sce) {
       // expected.
     }
+  }
+
+  @Test
+  public void testExtractQueryOptionsMatchesFullParser() {
+    for (String sql : List.of(
+        "SELECT * FROM foo",
+        "sEt \"TiMeOuTmS\" = '120000'; SELECT * FROM foo",
+        "SET timeoutMs=120000; SELECT * FROM foo; SET timeoutMs=240000;",
+        "SET a=1;" + "\t".repeat(8) + "SELECT 'x;y' FROM t; SET b=2",
+        "SELECT * FROM foo OPTION(timeoutMs=300000, trace=true); -- trailing comment",
+        "SELECT * FROM foo\u000BOPTION(timeoutMs=300000)",
+        "SET timeoutMs=120000; SELECT * FROM foo OPTION(timeoutMs=300000, trace=true)",
+        "SET \"custom:key\"='a:b;''c'; SELECT \"col:;\"\"name\", 'it''s; SET timeoutMs=7;' FROM foo; "
+            + "/* SET timeoutMs=8; */ SET /* comment */ timeoutMs=120000; -- SET timeoutMs=9;",
+        "ALTER SESSION SET timeoutMs=120000; ALTER SYSTEM SET trace=true; SELECT * FROM foo")) {
+      assertEquals(CalciteSqlParser.extractQueryOptions(sql),
+          CalciteSqlParser.compileToSqlNodeAndOptions(sql).getOptions(), sql);
+    }
+  }
+
+  @Test
+  public void testExtractQueryOptionsWithoutParsingQueryBody() {
+    String sql = "SET timeoutMs=120000; SELECT FROM WHERE OPTION(timeoutMs=300000, trace=true)";
+
+    expectThrows(SqlCompilationException.class, () -> CalciteSqlParser.compileToSqlNodeAndOptions(sql));
+    assertEquals(CalciteSqlParser.extractQueryOptions(sql), Map.of("timeoutMs", "120000", "trace", "true"));
+
+    String multiSet = "SET timeoutMs=120000;\r\nSET trace=true;\r\tSELECT /* unterminated comment";
+    assertEquals(CalciteSqlParser.extractQueryOptions(multiSet), Map.of("timeoutMs", "120000", "trace", "true"));
   }
 
   @Test
@@ -2822,6 +2856,20 @@ public class CalciteSqlCompilerTest {
     expression = CompileTimeFunctionsInvoker.invokeCompileTimeFunctionExpression(expression);
     Assert.assertNotNull(expression.getLiteral());
     Assert.assertFalse(expression.getLiteral().getBoolValue());
+  }
+
+  @Test
+  public void testLegacyCompileTimeInvokerPreservesJsonExtractScalarResultType() {
+    for (String expressionString : List.of(
+        "jsonExtractScalar('{\"v\":true}', '$.v', 'BOOLEAN')",
+        "jsonExtractScalar('{\"v\":[1514805173000]}', '$.v', 'TIMESTAMP_ARRAY')",
+        "jsonExtractScalar('{\"v\":[true,false]}', '$.v', 'BOOLEAN_ARRAY')",
+        "jsonExtractScalar('{\"v\":[1.5]}', '$.v', 'BIG_DECIMAL_ARRAY')")) {
+      Expression expression = compileToExpression(expressionString);
+      expression = CompileTimeFunctionsInvoker.invokeCompileTimeFunctionExpression(expression);
+      assertNotNull(expression.getFunctionCall(), expressionString);
+      assertEquals(expression.getFunctionCall().getOperator(), "jsonextractscalar");
+    }
   }
 
   @Test

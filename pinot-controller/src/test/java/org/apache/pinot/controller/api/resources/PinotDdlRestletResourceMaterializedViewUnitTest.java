@@ -19,8 +19,10 @@
 package org.apache.pinot.controller.api.resources;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import org.apache.helix.task.TaskState;
@@ -29,34 +31,49 @@ import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.access.AccessControl;
 import org.apache.pinot.controller.api.access.AccessControlFactory;
+import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.api.exception.TableAlreadyExistsException;
 import org.apache.pinot.controller.api.resources.ddl.DdlExecutionRequest;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
 import org.apache.pinot.controller.helix.core.minion.PinotTaskManager;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
+import org.apache.pinot.spi.config.table.TableCustomConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.sql.ddl.compile.CompiledCreateMaterializedView;
+import org.apache.pinot.sql.ddl.compile.DdlCompileContext;
 import org.apache.pinot.sql.ddl.compile.DdlCompiler;
+import org.apache.pinot.sql.ddl.compile.MaterializedViewDdlHandler;
 import org.glassfish.grizzly.http.server.Request;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.testng.Assert.ThrowingRunnable;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.apache.pinot.spi.utils.CommonConstants.DATABASE;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -89,6 +106,18 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
 
   private static final String MATERIALIZED_VIEW_RAW = "mv_orders";
   private static final String MATERIALIZED_VIEW_WITH_TYPE = MATERIALIZED_VIEW_RAW + "_OFFLINE";
+
+  @Test
+  public void createMaterializedViewRejectsRedactionMarkerBeforePersistence() {
+    PinotDdlRestletResource resource = newResource();
+    String ddl = "CREATE MATERIALIZED VIEW " + commonMaterializedViewBody(true)
+        .replace("'replication' = '1'", "'replication' = '1', 'provider.password' = '*****'");
+
+    ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
+        () -> resource.executeDdl(new DdlExecutionRequest(ddl), false, mockHeaders(), mockRequest()));
+
+    assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+  }
   private static final String SOURCE = "orders";
 
   /// Happy path: REFRESH EVERY supplied → schedule key set on persisted TableConfig,
@@ -128,6 +157,178 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
           "REFRESH EVERY must surface as a schedule key on the persisted TableConfig; got "
               + taskConfig.getConfigsForTaskType(MaterializedViewTask.TASK_TYPE));
     }
+  }
+
+  @Test
+  public void createMaterializedViewRequiresSourceReadPermission()
+      throws Exception {
+    PinotDdlRestletResource resource = newResource();
+    when(resource._accessControlFactory.create()).thenReturn(new AccessControl() {
+      @Override
+      public boolean hasAccess(String tableName, AccessType accessType, HttpHeaders headers, String endpointUrl) {
+        return accessType != AccessType.READ || !SOURCE.equals(tableName);
+      }
+    });
+
+    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+      ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+          () -> resource.executeDdl(new DdlExecutionRequest(buildCreateMaterializedViewSql(true)), false, mockHeaders(),
+              mockRequest()));
+
+      assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+      verify(resource._pinotHelixResourceManager, never()).addSchema(any(), anyBoolean(), anyBoolean());
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+    }
+  }
+
+  @DataProvider
+  public Object[][] qualifiedSourceNames() {
+    return new Object[][]{{"warehouse.orders_OFFLINE"}, {"\"warehouse\".\"orders_OFFLINE\""}};
+  }
+
+  @Test(dataProvider = "qualifiedSourceNames")
+  public void createMaterializedViewAuthorizesCanonicalQualifiedSource(String writtenSource)
+      throws Exception {
+    PinotDdlRestletResource resource = newResource();
+    HttpHeaders headers = mockHeaders();
+    when(headers.getHeaderString(DATABASE)).thenReturn("sandbox");
+    String source = "warehouse.Orders";
+    String typedSource = source + "_OFFLINE";
+    when(resource._pinotHelixResourceManager.getActualTableName("warehouse.orders_OFFLINE", null))
+        .thenReturn(typedSource);
+    AccessControl accessControl = mock(AccessControl.class, Mockito.CALLS_REAL_METHODS);
+    when(accessControl.hasAccess(anyString(), eq(AccessType.READ), eq(headers), eq("/sql")))
+        .thenAnswer(invocation -> source.equals(invocation.getArgument(0)));
+    when(resource._accessControlFactory.create()).thenReturn(accessControl);
+    String sql = buildCreateMaterializedViewSql(false).replace("FROM " + SOURCE, "FROM " + writtenSource);
+    DdlExecutionRequest request = new DdlExecutionRequest(sql);
+
+    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+      assertEquals(resource.executeDdl(request, true, headers, mockRequest()).getStatus(),
+          Response.Status.OK.getStatusCode());
+      verify(accessControl, atLeastOnce()).hasAccess(source, AccessType.READ, headers, "/sql");
+      verify(accessControl, never()).hasAccess(typedSource, AccessType.READ, headers, "/sql");
+      verify(accessControl).hasAccess(headers, TargetType.TABLE, source, Actions.Table.QUERY);
+
+      when(accessControl.hasAccess(headers, TargetType.TABLE, typedSource, Actions.Table.QUERY)).thenReturn(false);
+      ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+          () -> resource.executeDdl(request, false, headers, mockRequest()));
+      assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+    }
+  }
+
+  @Test
+  public void materializedViewSourceAuthorizationRejectsLogicalTable() {
+    PinotDdlRestletResource resource = newResource();
+    String logicalTable = "warehouse.OrderRollup";
+    when(resource._pinotHelixResourceManager.getActualLogicalTableName("warehouse.orderrollup", null))
+        .thenReturn(logicalTable);
+    when(resource._pinotHelixResourceManager.getLogicalTableConfig(logicalTable))
+        .thenReturn(mock(LogicalTableConfig.class));
+
+    ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+        () -> MaterializedViewSourceAuthorization.check("SELECT ts FROM warehouse.orderrollup", null, mockHeaders(),
+            resource._pinotHelixResourceManager, resource._accessControlFactory));
+    assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(exception.getMessage().contains("physical tables"), exception.getMessage());
+  }
+
+  @Test
+  public void materializedViewSourceAuthorizationChecksHybridMembers() {
+    PinotDdlRestletResource resource = newResource();
+    HttpHeaders headers = mockHeaders();
+    PinotHelixResourceManager resourceManager = resource._pinotHelixResourceManager;
+    String source = "warehouse.Orders";
+    String offline = source + "_OFFLINE";
+    String realtimeRaw = "warehouse.ORDERS";
+    String realtime = realtimeRaw + "_REALTIME";
+    when(resourceManager.getActualTableName("warehouse.orders", null)).thenReturn(source);
+    when(resourceManager.getActualTableName("warehouse.orders_OFFLINE", null)).thenReturn(offline);
+    when(resourceManager.getActualTableName(source + "_REALTIME", null)).thenReturn(realtime);
+    when(resourceManager.getTableConfig(offline)).thenReturn(mock(TableConfig.class));
+    when(resourceManager.getTableConfig(realtime)).thenReturn(mock(TableConfig.class));
+    AccessControl accessControl = mock(AccessControl.class, Mockito.CALLS_REAL_METHODS);
+    when(resource._accessControlFactory.create()).thenReturn(accessControl);
+    when(accessControl.hasAccess(realtimeRaw, AccessType.READ, headers, "/sql")).thenReturn(false);
+
+    MaterializedViewSourceAuthorization.check("SELECT ts FROM warehouse.orders_OFFLINE", null, headers,
+        resourceManager, resource._accessControlFactory);
+    verify(accessControl, atLeastOnce()).hasAccess(source, AccessType.READ, headers, "/sql");
+    verify(accessControl).hasAccess(headers, TargetType.TABLE, offline, Actions.Table.QUERY);
+    verify(accessControl, never()).hasAccess(realtimeRaw, AccessType.READ, headers, "/sql");
+
+    String untypedQuery = "SELECT ts FROM warehouse.orders";
+    ThrowingRunnable sourceCheck = () -> MaterializedViewSourceAuthorization
+        .check(untypedQuery, null, headers, resourceManager, resource._accessControlFactory);
+    assertEquals(expectThrows(ControllerApplicationException.class, sourceCheck).getResponse().getStatus(),
+        Response.Status.FORBIDDEN.getStatusCode());
+    when(accessControl.hasAccess(realtimeRaw, AccessType.READ, headers, "/sql")).thenReturn(true);
+    when(accessControl.hasAccess(headers, TargetType.TABLE, realtime, Actions.Table.QUERY)).thenReturn(false);
+    assertEquals(expectThrows(ControllerApplicationException.class, sourceCheck).getResponse().getStatus(),
+        Response.Status.FORBIDDEN.getStatusCode());
+
+    when(accessControl.hasAccess(headers, TargetType.TABLE, realtime, Actions.Table.QUERY)).thenReturn(true);
+    ControllerApplicationException exception = expectThrows(ControllerApplicationException.class, sourceCheck);
+    assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(exception.getMessage().contains("untyped hybrid"), exception.getMessage());
+
+    when(resourceManager.getTableConfig(offline)).thenReturn(null);
+    exception = expectThrows(ControllerApplicationException.class, sourceCheck);
+    assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(exception.getMessage().contains("OFFLINE"), exception.getMessage());
+    exception = expectThrows(ControllerApplicationException.class,
+        () -> MaterializedViewSourceAuthorization.check("SELECT ts FROM " + realtime, null, headers, resourceManager,
+            resource._accessControlFactory));
+    assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertTrue(exception.getMessage().contains("OFFLINE"), exception.getMessage());
+  }
+
+  @Test
+  public void customRefreshChecksPermissionsOnEachSource() {
+    PinotDdlRestletResource resource = newResource();
+    HttpHeaders headers = mockHeaders();
+    TableTaskConfig taskConfig = new TableTaskConfig(Map.of("CustomRefresh",
+        Map.of(MaterializedViewTask.DEFINED_SQL_KEY, "sql")));
+    TableConfig view = new TableConfigBuilder(TableType.OFFLINE).setTableName("view")
+        .setIsMaterializedView(true).setTaskConfig(taskConfig).build();
+    AccessControl accessControl = mock(AccessControl.class, Mockito.CALLS_REAL_METHODS);
+    when(resource._accessControlFactory.create()).thenReturn(accessControl);
+    for (String source : List.of("facts", "dimensions")) {
+      when(resource._pinotHelixResourceManager.getTableConfig(source + "_OFFLINE"))
+          .thenReturn(new TableConfigBuilder(TableType.OFFLINE).setTableName(source).build());
+    }
+    MaterializedViewDdlHandler handler = mock(MaterializedViewDdlHandler.class, Mockito.CALLS_REAL_METHODS);
+    when(handler.getCustomRefreshSources(view)).thenReturn(Set.of("facts", "dimensions"));
+    try (MockedStatic<DdlCompiler> compiler = Mockito.mockStatic(DdlCompiler.class)) {
+      compiler.when(DdlCompiler::getMaterializedViewDdlHandler).thenReturn(handler);
+      MaterializedViewSourceAuthorization.check(view, headers, resource._pinotHelixResourceManager,
+          resource._accessControlFactory);
+      for (String source : List.of("facts", "dimensions")) {
+        verify(accessControl).hasAccess(headers, TargetType.TABLE, source + "_OFFLINE", Actions.Table.QUERY);
+      }
+      when(accessControl.hasAccess(headers, TargetType.TABLE, "dimensions_OFFLINE", Actions.Table.QUERY))
+          .thenReturn(false);
+      ControllerApplicationException denied = expectThrows(ControllerApplicationException.class,
+          () -> MaterializedViewSourceAuthorization.check(view, headers, resource._pinotHelixResourceManager,
+              resource._accessControlFactory));
+      assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    }
+  }
+
+  @Test
+  public void materializedViewSourceAuthorizationRejectsMultistageOptions() {
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    AccessControlFactory accessControlFactory = mock(AccessControlFactory.class);
+    HttpHeaders headers = mockHeaders();
+    for (String definedSql : List.of("SET useMultiStageEngine = true; SELECT ts FROM orders",
+        "SELECT ts FROM orders OPTION(useMultistageEngine=true)")) {
+      ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
+          () -> MaterializedViewSourceAuthorization.check(definedSql, null, headers, resourceManager,
+              accessControlFactory));
+      assertEquals(exception.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    }
+    verifyNoInteractions(resourceManager, accessControlFactory);
   }
 
   /// REFRESH-less DDL: persisted TableConfig must NOT contain a `schedule` key, so the
@@ -210,6 +411,23 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     }
   }
 
+  @Test
+  public void ifNotExistsAllowsMaskedMaterializedViewWriteFreeNoOp()
+      throws Exception {
+    PinotDdlRestletResource resource = newResource();
+    seedStoredMaterializedView(resource);
+    String ddl = "CREATE MATERIALIZED VIEW IF NOT EXISTS " + commonMaterializedViewBody(true)
+        .replace("'replication' = '1'", "'replication' = '1', 'provider.password' = '*****'");
+
+    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+      Response response = resource.executeDdl(
+          new DdlExecutionRequest(ddl), false, mockHeaders(), mockRequest());
+
+      assertEquals(response.getStatus(), Response.Status.OK.getStatusCode());
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+    }
+  }
+
   /// IF NOT EXISTS no-op response shape: the `tableConfig` and `schema` fields must echo
   /// what is *persisted* in ZK, not what the client submitted. Without this contract an
   /// operator running an idempotent deployment script who has since drifted the local DDL
@@ -225,7 +443,10 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     seedStoredMaterializedView(resource);
 
     TableConfig persisted = resource._pinotHelixResourceManager
-        .getTableConfig(MATERIALIZED_VIEW_WITH_TYPE);
+        .getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false);
+    persisted.setCustomConfig(new TableCustomConfig(new LinkedHashMap<>(Map.of(
+        "provider.password", "persisted-password",
+        "provider.secondary.password", "${MV_PROVIDER_PASSWORD}"))));
     String persistedCron = persisted.getTaskConfig()
         .getConfigsForTaskType(MaterializedViewTask.TASK_TYPE)
         .get(PinotTaskManager.SCHEDULE_KEY);
@@ -256,6 +477,41 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       // persisted instance, so the schemaName field is a sufficient marker.
       assertEquals(body.path("schema").path("schemaName").asText(), MATERIALIZED_VIEW_RAW,
           "Response.schema must echo the persisted schema; got " + body.get("schema"));
+      String echoedConfig = body.path("tableConfig").toString();
+      assertFalse(echoedConfig.contains("persisted-password"), "No-op response returned a literal password");
+      assertTrue(echoedConfig.contains(TableConfigRedactionUtils.REDACTION_MARKER));
+      assertTrue(echoedConfig.contains("${MV_PROVIDER_PASSWORD}"));
+    }
+  }
+
+  @Test
+  public void ifNotExistsNoOpRequiresReadPermissionToReturnPersistedConfig()
+      throws Exception {
+    PinotDdlRestletResource resource = newResource();
+    seedStoredMaterializedView(resource);
+    when(resource._accessControlFactory.create()).thenReturn(new AccessControl() {
+      @Override
+      public boolean hasAccess(String tableName, AccessType accessType, HttpHeaders headers,
+          String endpointUrl) {
+        return accessType != AccessType.READ;
+      }
+
+      @Override
+      public boolean hasAccess(HttpHeaders headers, TargetType targetType, String targetId,
+          String action) {
+        return Actions.Table.CREATE_TABLE.equals(action);
+      }
+    });
+
+    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+      ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
+          () -> resource.executeDdl(
+              new DdlExecutionRequest(
+                  "CREATE MATERIALIZED VIEW IF NOT EXISTS " + commonMaterializedViewBody(true)),
+              false, mockHeaders(), mockRequest()));
+
+      assertEquals(e.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
     }
   }
 
@@ -293,7 +549,7 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     TableConfig plainTable = new TableConfigBuilder(TableType.OFFLINE)
         .setTableName(MATERIALIZED_VIEW_WITH_TYPE)
         .build();
-    when(resource._pinotHelixResourceManager.getTableConfig(MATERIALIZED_VIEW_WITH_TYPE))
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
         .thenReturn(plainTable);
 
     try (QuietValidationMocks ignored = new QuietValidationMocks()) {
@@ -325,7 +581,7 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     TableConfig plainTable = new TableConfigBuilder(TableType.OFFLINE)
         .setTableName(MATERIALIZED_VIEW_WITH_TYPE)
         .build();
-    when(resource._pinotHelixResourceManager.getTableConfig(MATERIALIZED_VIEW_WITH_TYPE))
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
         .thenReturn(plainTable);
 
     try (QuietValidationMocks ignored = new QuietValidationMocks()) {
@@ -350,7 +606,7 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       throws Exception {
     PinotDdlRestletResource resource = newResource();
     String realtimeNameWithType = MATERIALIZED_VIEW_RAW + "_REALTIME";
-    when(resource._pinotHelixResourceManager.getTableConfig(MATERIALIZED_VIEW_WITH_TYPE))
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
         .thenReturn(null);
     when(resource._pinotHelixResourceManager.hasTable(realtimeNameWithType)).thenReturn(true);
 
@@ -429,7 +685,7 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     TableConfig plainTable = new TableConfigBuilder(TableType.OFFLINE)
         .setTableName(MATERIALIZED_VIEW_WITH_TYPE)
         .build();
-    when(resource._pinotHelixResourceManager.getTableConfig(MATERIALIZED_VIEW_WITH_TYPE))
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
         .thenReturn(null)
         .thenReturn(plainTable);
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(false);
@@ -535,6 +791,81 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
         "MV DDL must carry the AS <query> clause; got:\n" + ddl);
   }
 
+  /// The MV representation must use exactly the same display policy as SHOW CREATE TABLE.
+  /// The stored config is deliberately fetched through the unresolved getter so an environment
+  /// placeholder cannot be replaced with controller-process state before redaction runs.
+  @Test
+  public void showCreateMaterializedViewRedactsStoredCredentialsAndPreservesPlaceholders() {
+    String plainPassword = "mv-plain-password-literal";
+    String jaasPassword = "mv-jaas-password-literal";
+    String accessKey = "mv-access-key-literal";
+    String uriUser = "mv-uri-user-literal";
+    String uriPassword = "mv-uri-password-literal";
+    String uriToken = "mv-uri-token-literal";
+    String passwordPlaceholder = "${MV_KAFKA_TRUSTSTORE_PASSWORD}";
+    String benignTopic = "mv-events-topic";
+
+    Map<String, String> streamConfigs = new LinkedHashMap<>();
+    streamConfigs.put("stream.kafka.consumer.prop.ssl.keystore.password", plainPassword);
+    streamConfigs.put("stream.kafka.consumer.prop.ssl.truststore.password", passwordPlaceholder);
+    streamConfigs.put("stream.kafka.consumer.prop.sasl.jaas.config",
+        "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"mv-jaas-user\" password=\""
+            + jaasPassword + "\";");
+    streamConfigs.put("stream.kinesis.accessKey", accessKey);
+    streamConfigs.put("stream.kafka.schema.registry.url",
+        "https://" + uriUser + ":" + uriPassword
+            + "@registry.example.test/schemas?access_token=" + uriToken + "&region=us-west-2");
+    streamConfigs.put("stream.kafka.topic.name", benignTopic);
+
+    CompiledCreateMaterializedView compiled = (CompiledCreateMaterializedView) DdlCompiler.compile(
+        "CREATE MATERIALIZED VIEW " + commonMaterializedViewBody(true), DdlCompileContext.STATELESS);
+    TableConfig storedConfig = compiled.getTableConfig();
+    storedConfig.setTableName(MATERIALIZED_VIEW_WITH_TYPE);
+    storedConfig.getIndexingConfig().setStreamConfigs(streamConfigs);
+
+    PinotDdlRestletResource resource = newResource();
+    when(resource._accessControlFactory.create()).thenReturn(new AccessControl() {
+      @Override
+      public boolean hasAccess(String tableName, AccessType accessType, HttpHeaders headers,
+          String endpointUrl) {
+        return MATERIALIZED_VIEW_RAW.equals(tableName) && accessType == AccessType.READ;
+      }
+
+      @Override
+      public boolean hasAccess(HttpHeaders headers, TargetType targetType, String targetId,
+          String action) {
+        return targetType == TargetType.TABLE && MATERIALIZED_VIEW_WITH_TYPE.equals(targetId)
+            && Actions.Table.GET_TABLE_CONFIG.equals(action);
+      }
+    });
+    when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(true);
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
+        .thenReturn(storedConfig);
+    when(resource._pinotHelixResourceManager.getTableSchema(MATERIALIZED_VIEW_WITH_TYPE))
+        .thenReturn(compiled.getSchema());
+
+    Response response = resource.executeDdl(
+        new DdlExecutionRequest("SHOW CREATE MATERIALIZED VIEW " + MATERIALIZED_VIEW_RAW),
+        false, mockHeaders(), mockRequest());
+
+    assertEquals(response.getStatus(), Response.Status.OK.getStatusCode());
+    String ddl = readBody(response).get("ddl").asText();
+    assertFalse(ddl.contains(plainPassword), "SHOW CREATE returned a literal password");
+    assertFalse(ddl.contains(jaasPassword), "SHOW CREATE returned a literal JAAS password");
+    assertFalse(ddl.contains(accessKey), "SHOW CREATE returned a literal access key");
+    assertFalse(ddl.contains(uriUser), "SHOW CREATE returned literal URI user-info");
+    assertFalse(ddl.contains(uriPassword), "SHOW CREATE returned a literal URI password");
+    assertFalse(ddl.contains(uriToken), "SHOW CREATE returned a literal URI token");
+    assertTrue(ddl.contains(TableConfigRedactionUtils.REDACTION_MARKER));
+    assertTrue(ddl.contains(passwordPlaceholder));
+    assertTrue(ddl.contains(benignTopic));
+    assertTrue(ddl.contains("registry.example.test/schemas"));
+    assertTrue(ddl.contains("region=us-west-2"));
+    verify(resource._pinotHelixResourceManager)
+        .getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false);
+    verify(resource._pinotHelixResourceManager, never()).getTableConfig(MATERIALIZED_VIEW_WITH_TYPE);
+  }
+
   /// Without a stored table the endpoint must 404 — and the message must name the MV-specific
   /// form rather than the generic "Table not found" so tooling can distinguish missing-MV
   /// from missing-table errors when both DDLs run side by side.
@@ -569,6 +900,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
         .build();
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(true);
     when(resource._pinotHelixResourceManager.getTableConfig(MATERIALIZED_VIEW_WITH_TYPE))
+        .thenReturn(plainTable);
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
         .thenReturn(plainTable);
     when(resource._pinotHelixResourceManager.getTableSchema(MATERIALIZED_VIEW_WITH_TYPE))
         .thenReturn(plainSchema);
@@ -661,7 +994,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       throws Exception {
     PinotDdlRestletResource resource = newResource();
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(false);
-    when(resource._pinotHelixResourceManager.getTableConfig(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(null);
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
+        .thenReturn(null);
 
     ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
         () -> resource.executeDdl(
@@ -682,7 +1016,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       throws Exception {
     PinotDdlRestletResource resource = newResource();
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(false);
-    when(resource._pinotHelixResourceManager.getTableConfig(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(null);
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
+        .thenReturn(null);
 
     Response response = resource.executeDdl(
         new DdlExecutionRequest("DROP MATERIALIZED VIEW IF EXISTS " + MATERIALIZED_VIEW_RAW),
@@ -712,7 +1047,7 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
         .setTableName(MATERIALIZED_VIEW_WITH_TYPE)
         .build();
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(true);
-    when(resource._pinotHelixResourceManager.getTableConfig(MATERIALIZED_VIEW_WITH_TYPE))
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
         .thenReturn(plainTable);
 
     ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
@@ -976,6 +1311,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(true);
     when(resource._pinotHelixResourceManager.getTableConfig(MATERIALIZED_VIEW_WITH_TYPE))
         .thenReturn(mvConfig);
+    when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
+        .thenReturn(mvConfig);
     when(resource._pinotHelixResourceManager.getTableSchema(MATERIALIZED_VIEW_WITH_TYPE))
         .thenReturn(mvSchema);
     // CREATE MV IF NOT EXISTS no-op path: the controller re-reads the persisted schema via
@@ -1015,6 +1352,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
   private static PinotDdlRestletResource newResource() {
     PinotDdlRestletResource resource = new PinotDdlRestletResource();
     resource._pinotHelixResourceManager = mock(PinotHelixResourceManager.class);
+    when(resource._pinotHelixResourceManager.getActualTableName(anyString(), isNull()))
+        .thenAnswer(invocation -> invocation.getArgument(0));
     resource._pinotHelixTaskResourceManager = mock(PinotHelixTaskResourceManager.class);
     resource._pinotTaskManager = mock(PinotTaskManager.class);
     resource._controllerConf = mock(ControllerConf.class);

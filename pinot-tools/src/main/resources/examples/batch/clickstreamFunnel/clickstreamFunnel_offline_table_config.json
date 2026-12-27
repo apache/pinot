@@ -31,7 +31,6 @@
     ],
     "enableDefaultStarTree": false,
     "enableDynamicStarTreeCreation": false,
-    "columnMajorSegmentBuilderEnabled": false,
     "optimizeDictionaryForMetrics": false,
     "noDictionarySizeRatioThreshold": 0
   },

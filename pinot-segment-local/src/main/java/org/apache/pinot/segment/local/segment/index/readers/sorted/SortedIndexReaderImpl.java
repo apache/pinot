@@ -109,7 +109,7 @@ public class SortedIndexReaderImpl implements SortedIndexReader<SortedIndexReade
   }
 
   @Override
-  public Pairs.IntPair getDocIds(int dictId) {
+  public Pairs.IntPair getDocIds(int dictId, int numDocs) {
     return new Pairs.IntPair(_reader.getInt(2 * dictId), _reader.getInt(2 * dictId + 1));
   }
 

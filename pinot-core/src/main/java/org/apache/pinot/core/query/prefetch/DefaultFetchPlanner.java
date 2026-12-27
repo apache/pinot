@@ -92,8 +92,13 @@ public class DefaultFetchPlanner implements FetchPlanner {
     List<ExpressionContext> selectExpressions = queryContext.getSelectExpressions();
     if (selectExpressions.size() == 1 && "*".equals(selectExpressions.get(0).getIdentifier())) {
       return indexSegment.getPhysicalColumnNames();
-    } else {
+    }
+    FilterContext rowFilter = queryContext.getRowFilter(indexSegment);
+    if (rowFilter == null || rowFilter == queryContext.getRowFilter()) {
       return queryContext.getColumns();
     }
+    Set<String> columns = new HashSet<>(queryContext.getColumns());
+    rowFilter.getColumns(columns);
+    return columns;
   }
 }

@@ -24,12 +24,16 @@ import java.util.List;
 import java.util.OptionalInt;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.request.context.predicate.Predicate;
+import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.operator.filter.predicate.BaseDictIdBasedRegexpLikePredicateEvaluator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.utils.CommonConstants.Server.ExpressionDictFilterMode;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
@@ -63,17 +67,18 @@ public class FilterOperatorUtils {
     BaseFilterOperator getNotFilterOperator(QueryContext queryContext, BaseFilterOperator filterOperator, int numDocs);
   }
 
-  /// Returns the null rows of the column in this segment, or `null` when there is none.
+  /// Returns the null rows of the column among the first `numDocs` documents of this segment, or `null` when there is
+  /// none.
   ///
   /// A column reports nulls through its null value vector, which is absent when the segment has none for the column
   /// and can also be present but empty. Under null handling these are the rows a predicate on the column is UNKNOWN
   /// over, and the reason a verdict of always true or always false over the column's values does not cover every row.
-  /// A consuming segment hands out a copy of its vector on each read, so callers read it once and keep the result.
+  /// Reading the vector of a consuming segment can copy it, so callers read it once and keep the result.
   @Nullable
-  public static ImmutableRoaringBitmap getNullBitmap(DataSource dataSource) {
+  public static ImmutableRoaringBitmap getNullBitmap(DataSource dataSource, int numDocs) {
     NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
     if (nullValueVector != null) {
-      ImmutableRoaringBitmap nullBitmap = nullValueVector.getNullBitmap();
+      ImmutableRoaringBitmap nullBitmap = nullValueVector.getNullBitmap(numDocs);
       if (!nullBitmap.isEmpty()) {
         return nullBitmap;
       }
@@ -81,9 +86,16 @@ public class FilterOperatorUtils {
     return null;
   }
 
-  /// Returns whether the column holds any null value in this segment, see [#getNullBitmap].
-  public static boolean hasNulls(DataSource dataSource) {
-    return getNullBitmap(dataSource) != null;
+  /// Returns whether the column can hold a null value in this segment, see [#getNullBitmap].
+  ///
+  /// On a consuming segment, a column with a null value vector counts as holding nulls even when no counted row is
+  /// null: ingestion adds a row's values to the dictionary and the column min/max before it records the row's nulls and
+  /// counts the row, so the default null value of a null row being ingested can already be in both.
+  public static boolean hasNulls(IndexSegment segment, DataSource dataSource) {
+    if (segment instanceof MutableSegment) {
+      return dataSource.getNullValueVector() != null;
+    }
+    return getNullBitmap(dataSource, dataSource.getDataSourceMetadata().getNumDocs()) != null;
   }
 
   public static class DefaultImplementation implements Implementation {
@@ -94,13 +106,17 @@ public class FilterOperatorUtils {
       // under either verdict, so it is selected by neither the predicate nor its negation: the leaf has to carry the
       // null rows for the negation to leave them out, instead of collapsing to a constant that knows nothing of them.
       if (predicateEvaluator.isAlwaysFalse()) {
-        ImmutableRoaringBitmap nullBitmap = queryContext.isNullHandlingEnabled() ? getNullBitmap(dataSource) : null;
+        ImmutableRoaringBitmap nullBitmap = queryContext.isNullHandlingEnabled()
+            ? getNullBitmap(dataSource, numDocs)
+            : null;
         if (nullBitmap != null) {
           return new BitmapBasedFilterOperator(new MutableRoaringBitmap(), false, numDocs, nullBitmap);
         }
         return EmptyFilterOperator.getInstance();
       } else if (predicateEvaluator.isAlwaysTrue()) {
-        ImmutableRoaringBitmap nullBitmap = queryContext.isNullHandlingEnabled() ? getNullBitmap(dataSource) : null;
+        ImmutableRoaringBitmap nullBitmap = queryContext.isNullHandlingEnabled()
+            ? getNullBitmap(dataSource, numDocs)
+            : null;
         if (nullBitmap != null) {
           return new BitmapBasedFilterOperator(nullBitmap, true, numDocs, nullBitmap);
         }
@@ -175,7 +191,7 @@ public class FilterOperatorUtils {
         // Return the AND filter operator with re-ordered child filter operators
         reorderAndFilterChildOperators(queryContext, childFilterOperators);
         return new AndFilterOperator(childFilterOperators, queryContext.getQueryOptions(), numDocs,
-            queryContext.isNullHandlingEnabled(), queryContext.isAndRestrictionPushdownEnabled());
+            queryContext.isNullHandlingEnabled(), queryContext.getAndRestrictionPushdown());
       }
     }
 
@@ -200,7 +216,7 @@ public class FilterOperatorUtils {
       } else {
         // Return the OR filter operator with child filter operators
         return new OrFilterOperator(childFilterOperators, queryContext.getQueryOptions(), numDocs,
-            queryContext.isNullHandlingEnabled());
+            queryContext.isNullHandlingEnabled(), queryContext.getAndRestrictionPushdown());
       }
     }
 
@@ -288,6 +304,50 @@ public class FilterOperatorUtils {
   public static BaseFilterOperator getLeafFilterOperator(QueryContext queryContext,
       PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs) {
     return _instance.getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+  }
+
+  /// Returns the leaf filter operator for a dictionary-based evaluator of a predicate on a function of the column (see
+  /// `DictIdSetPredicateEvaluator`).
+  ///
+  /// [ExpressionDictFilterMode#AUTO] picks the operator like for a predicate on the column, through
+  /// [#getLeafFilterOperator]. [ExpressionDictFilterMode#INVERTED] uses the inverted index whenever the column has one
+  /// that the query can use, and [ExpressionDictFilterMode#SCAN] always scans the dictionary ids of the forward index.
+  /// Both forced modes keep the handling of an always-true or always-false evaluator of [#getLeafFilterOperator].
+  /// They are switches to compare the operators, so they build the operator directly: a custom [Implementation] sees
+  /// these predicates only in [ExpressionDictFilterMode#AUTO].
+  ///
+  /// A [ScanBasedFilterOperator] on a column with null rows skips the null rows in the scan itself, so that a parent
+  /// AND restricts the scan to its own candidates even without the AND restriction push-down.
+  public static BaseFilterOperator getDictionaryExpressionLeafFilterOperator(QueryContext queryContext,
+      PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs, ExpressionDictFilterMode mode) {
+    if (predicateEvaluator.isAlwaysTrue() || predicateEvaluator.isAlwaysFalse()) {
+      return getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+    }
+    switch (mode) {
+      case INVERTED:
+        // A sorted column returns its sorted index as inverted index, which InvertedIndexFilterOperator cannot read
+        if (!dataSource.getDataSourceMetadata().isSorted() && dataSource.getInvertedIndex() != null
+            && queryContext.isIndexUseAllowed(dataSource, FieldConfig.IndexType.INVERTED)) {
+          return new InvertedIndexFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+        }
+        return getLeafFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs);
+      case SCAN:
+        return newNullSkippingScan(queryContext, predicateEvaluator, dataSource, numDocs);
+      default:
+        BaseFilterOperator filterOperator = getLeafFilterOperator(queryContext, predicateEvaluator, dataSource,
+            numDocs);
+        if (filterOperator instanceof ScanBasedFilterOperator && filterOperator.mayHaveNulls()) {
+          return newNullSkippingScan(queryContext, predicateEvaluator, dataSource, numDocs);
+        }
+        return filterOperator;
+    }
+  }
+
+  // TODO: Skip the null rows in every scan, see https://github.com/apache/pinot/issues/20465
+  private static ScanBasedFilterOperator newNullSkippingScan(QueryContext queryContext,
+      PredicateEvaluator predicateEvaluator, DataSource dataSource, int numDocs) {
+    return new ScanBasedFilterOperator(queryContext, predicateEvaluator, dataSource, numDocs,
+        BlockDocIdIterator.OPTIMAL_ITERATOR_BATCH_SIZE, true);
   }
 
   /// Returns the AND filter operator or equivalent filter operator.

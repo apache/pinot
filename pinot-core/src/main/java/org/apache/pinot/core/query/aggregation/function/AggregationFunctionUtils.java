@@ -18,19 +18,15 @@
  */
 package org.apache.pinot.core.query.aggregation.function;
 
+import com.clearspring.analytics.hash.MurmurHash;
 import com.clearspring.analytics.stream.cardinality.HyperLogLog;
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
 import com.dynatrace.hash4j.distinctcount.UltraLogLog;
 import com.google.common.base.Preconditions;
-import it.unimi.dsi.fastutil.doubles.DoubleArrayList;
 import it.unimi.dsi.fastutil.doubles.DoubleOpenHashSet;
-import it.unimi.dsi.fastutil.floats.FloatArrayList;
 import it.unimi.dsi.fastutil.floats.FloatOpenHashSet;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
-import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -50,9 +46,10 @@ import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FilterContext;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.common.utils.RoaringBitmapUnion;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.core.common.BlockValSet;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
 import org.apache.pinot.core.common.datatable.DataTableBuilder;
 import org.apache.pinot.core.operator.BaseProjectOperator;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
@@ -66,6 +63,8 @@ import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.startree.StarTreePreAggregatedBlockValSet;
 import org.apache.pinot.core.startree.StarTreeUtils;
 import org.apache.pinot.segment.local.customobject.MinMaxRangePair;
+import org.apache.pinot.segment.local.utils.HyperLogLogPlusUtils;
+import org.apache.pinot.segment.local.utils.ObjectSerDeUtils;
 import org.apache.pinot.segment.local.utils.UltraLogLogUtils;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.segment.spi.SegmentContext;
@@ -77,6 +76,8 @@ import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.ByteArray;
+import org.apache.pinot.spi.utils.UuidUtils;
+import org.roaringbitmap.RoaringBitmap;
 
 
 /// The `AggregationFunctionUtils` class provides utility methods for aggregation function.
@@ -163,7 +164,7 @@ public class AggregationFunctionUtils {
 
   /// Merges two final results, either of which may be `null`, on the same terms as [#merge].
   @Nullable
-  public static <F extends Comparable> F mergeFinalResult(AggregationFunction<?, F> aggregationFunction,
+  public static <F> F mergeFinalResult(AggregationFunction<?, F> aggregationFunction,
       @Nullable F finalResult1, @Nullable F finalResult2) {
     if (finalResult1 == null) {
       return finalResult2;
@@ -295,8 +296,9 @@ public class AggregationFunctionUtils {
     }
   }
 
-  /// Reads the final result from the [DataTable].
-  public static Comparable getFinalResult(DataTable dataTable, ColumnDataType columnDataType, int rowId, int colId) {
+  /// Reads the final result from the [DataTable]. The final result is the stored value, see
+  /// [AggregationFunction#extractFinalResult].
+  public static Object getFinalResult(DataTable dataTable, ColumnDataType columnDataType, int rowId, int colId) {
     switch (columnDataType.getStoredType()) {
       case INT:
         return dataTable.getInt(rowId, colId);
@@ -313,19 +315,19 @@ public class AggregationFunctionUtils {
       case BYTES:
         return dataTable.getBytes(rowId, colId);
       case INT_ARRAY:
-        return IntArrayList.wrap(dataTable.getIntArray(rowId, colId));
+        return dataTable.getIntArray(rowId, colId);
       case LONG_ARRAY:
-        return LongArrayList.wrap(dataTable.getLongArray(rowId, colId));
+        return dataTable.getLongArray(rowId, colId);
       case FLOAT_ARRAY:
-        return FloatArrayList.wrap(dataTable.getFloatArray(rowId, colId));
+        return dataTable.getFloatArray(rowId, colId);
       case DOUBLE_ARRAY:
-        return DoubleArrayList.wrap(dataTable.getDoubleArray(rowId, colId));
+        return dataTable.getDoubleArray(rowId, colId);
       case BIG_DECIMAL_ARRAY:
-        return ObjectArrayList.wrap(dataTable.getBigDecimalArray(rowId, colId));
+        return dataTable.getBigDecimalArray(rowId, colId);
       case STRING_ARRAY:
-        return ObjectArrayList.wrap(dataTable.getStringArray(rowId, colId));
+        return dataTable.getStringArray(rowId, colId);
       case BYTES_ARRAY:
-        return ObjectArrayList.wrap(dataTable.getBytesArray(rowId, colId));
+        return dataTable.getBytesArray(rowId, colId);
       default:
         throw new IllegalStateException("Illegal column data type in final result: " + columnDataType);
     }
@@ -355,6 +357,8 @@ public class AggregationFunctionUtils {
         return dataTable.getString(rowId, colId);
       case BYTES:
         return dataTable.getBytes(rowId, colId).getBytes();
+      case UUID:
+        return UuidUtils.toUUID(dataTable.getBytes(rowId, colId));
       case INT_ARRAY:
         return dataTable.getIntArray(rowId, colId);
       case LONG_ARRAY:
@@ -456,8 +460,8 @@ public class AggregationFunctionUtils {
     if (filterOperator.isResultEmpty()) {
       return null;
     }
-    return StarTreeUtils.createStarTreeBasedAggregationInfo(segmentContext.getIndexSegment(), queryContext,
-        aggregationFunctions, filter, predicateEvaluators);
+    return StarTreeUtils.createStarTreeBasedAggregationInfo(segmentContext, queryContext, aggregationFunctions, filter,
+        predicateEvaluators);
   }
 
   /// Builds [AggregationInfo] for aggregations without using star-tree index.
@@ -513,6 +517,8 @@ public class AggregationFunctionUtils {
     Map<FilterContext, FilteredAggregationContext> filteredAggregationContexts = new HashMap<>();
     List<AggregationFunction> nonFilteredFunctions = new ArrayList<>();
     FilterContext mainFilter = queryContext.getFilter();
+    // The sub-filters cover the documents the main filter covers, since a consuming segment keeps indexing in between
+    int numDocs = mainFilterPlan.getNumDocs();
     for (Pair<AggregationFunction, FilterContext> functionFilterPair : queryContext.getFilteredAggregationFunctions()) {
       AggregationFunction aggregationFunction = functionFilterPair.getLeft();
       FilterContext filter = functionFilterPair.getRight();
@@ -525,7 +531,7 @@ public class AggregationFunctionUtils {
             combinedFilter = FilterContext.forAnd(List.of(mainFilter, filter));
           }
 
-          FilterPlanNode subFilterPlan = new FilterPlanNode(segmentContext, queryContext, filter);
+          FilterPlanNode subFilterPlan = new FilterPlanNode(segmentContext, queryContext, filter, numDocs);
           BaseFilterOperator subFilterOperator = subFilterPlan.run();
           BaseFilterOperator combinedFilterOperator;
           if (mainFilterOperator.isResultMatchingAll() || subFilterOperator.isResultEmpty()) {
@@ -535,7 +541,7 @@ public class AggregationFunctionUtils {
           } else {
             combinedFilterOperator =
                 new CombinedFilterOperator(mainFilterOperator, subFilterOperator, queryContext.getQueryOptions(),
-                    queryContext.isAndRestrictionPushdownEnabled());
+                    queryContext.getAndRestrictionPushdown());
           }
 
           List<Pair<Predicate, PredicateEvaluator>> subPredicateEvaluators = subFilterPlan.getPredicateEvaluators();
@@ -633,6 +639,9 @@ public class AggregationFunctionUtils {
 
     Object result;
     switch (functionType) {
+      case TEXTSCORESTATS:
+        result = ((TextScoreStatsAggregationFunction) aggregationFunction).getSegmentStats(dataSource);
+        break;
       case MIN:
       case MINMV:
         result = getMinValueNumeric(dataSource);
@@ -670,6 +679,10 @@ public class AggregationFunctionUtils {
       case DISTINCTCOUNTOFFHEAP:
         result = ((DistinctCountOffHeapAggregationFunction) aggregationFunction).extractAggregationResult(
             Objects.requireNonNull(dataSource.getDictionary()));
+        break;
+      case DISTINCTCOUNTBITMAP:
+      case DISTINCTCOUNTBITMAPMV:
+        result = getDistinctCountBitmapResult(dataSource, explainPlanName);
         break;
       case DISTINCTCOUNTHLL:
       case DISTINCTCOUNTHLLMV:
@@ -844,12 +857,72 @@ public class AggregationFunctionUtils {
     }
   }
 
+  /// Resolves DISTINCTCOUNTBITMAP from the dictionary, which holds every value of the column exactly once. Reading it
+  /// instead of the rows keeps the work proportional to the number of distinct values.
+  private static RoaringBitmap getDistinctCountBitmapResult(DataSource dataSource, String explainPlanName) {
+    Dictionary dictionary = dataSource.getDictionary();
+    assert dictionary != null;
+    DataSourceMetadata metadata = dataSource.getDataSourceMetadata();
+    if (metadata.getDataType() == DataType.BYTES && metadata.isSingleValue()) {
+      // Logical single-value BYTES dictionary entries are serialized RoaringBitmap objects.
+      RoaringBitmapUnion union = new RoaringBitmapUnion();
+      int numBitmaps = dictionary.length();
+      for (int i = 0; i < numBitmaps; i++) {
+        QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+        union.add(RoaringBitmapUtils.deserialize(dictionary.getBytesValue(i)));
+      }
+      return union.take();
+    }
+    // Convert the dictionary in ranges, to check for termination as often as the other dictionary loops do
+    int length = dictionary.length();
+    int rangeSize = QueryThreadContext.CHECK_TERMINATION_AND_SAMPLE_USAGE_RECORD_MASK + 1;
+    RoaringBitmap valueBitmap = new RoaringBitmap();
+    int fromDictId = 0;
+    while (fromDictId < length) {
+      QueryThreadContext.checkTerminationAndSampleUsage(explainPlanName);
+      int toDictId = (int) Math.min((long) fromDictId + rangeSize, length);
+      DistinctCountBitmapAggregationFunction.addDictionaryValues(dictionary, fromDictId, toDictId, valueBitmap);
+      fromDictId = toDictId;
+    }
+    return valueBitmap;
+  }
+
   private static HyperLogLog getDistinctValueHLL(Dictionary dictionary, int log2m, String explainPlanName) {
     HyperLogLog hll = new HyperLogLog(log2m);
     int length = dictionary.length();
-    for (int i = 0; i < length; i++) {
-      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
-      hll.offer(dictionary.get(i));
+    // HyperLogLog.offer(Object) hashes a boxed number with MurmurHash.hashLong(). Offering that hash for the primitive
+    // value gives the same sketch without allocating an object per dictionary entry.
+    switch (dictionary.getValueType()) {
+      case INT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(dictionary.getIntValue(i)));
+        }
+        break;
+      case LONG:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(dictionary.getLongValue(i)));
+        }
+        break;
+      case FLOAT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(Float.floatToRawIntBits(dictionary.getFloatValue(i))));
+        }
+        break;
+      case DOUBLE:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offerHashed(MurmurHash.hashLong(Double.doubleToRawLongBits(dictionary.getDoubleValue(i))));
+        }
+        break;
+      default:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hll.offer(dictionary.get(i));
+        }
+        break;
     }
     return hll;
   }
@@ -857,10 +930,39 @@ public class AggregationFunctionUtils {
   private static UltraLogLog getDistinctValueULL(Dictionary dictionary, int p, String explainPlanName) {
     UltraLogLog ull = UltraLogLog.create(p);
     int length = dictionary.length();
-    for (int i = 0; i < length; i++) {
-      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
-      Object value = dictionary.get(i);
-      UltraLogLogUtils.hashObject(value).ifPresent(ull::add);
+    // UltraLogLogUtils.hashObject() boxes the value and the hash. Hashing the primitive value gives the same sketch
+    // without allocating objects per dictionary entry.
+    switch (dictionary.getValueType()) {
+      case INT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          ull.add(UltraLogLogUtils.hashInt(dictionary.getIntValue(i)));
+        }
+        break;
+      case LONG:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          ull.add(UltraLogLogUtils.hashLong(dictionary.getLongValue(i)));
+        }
+        break;
+      case FLOAT:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          ull.add(UltraLogLogUtils.hashFloat(dictionary.getFloatValue(i)));
+        }
+        break;
+      case DOUBLE:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          ull.add(UltraLogLogUtils.hashDouble(dictionary.getDoubleValue(i)));
+        }
+        break;
+      default:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          UltraLogLogUtils.hashObject(dictionary.get(i)).ifPresent(ull::add);
+        }
+        break;
     }
     return ull;
   }
@@ -868,9 +970,32 @@ public class AggregationFunctionUtils {
   private static HyperLogLogPlus getDistinctValueHLLPlus(Dictionary dictionary, int p, int sp, String explainPlanName) {
     HyperLogLogPlus hllPlus = new HyperLogLogPlus(p, sp);
     int length = dictionary.length();
-    for (int i = 0; i < length; i++) {
-      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
-      hllPlus.offer(dictionary.get(i));
+    // HyperLogLogPlus.offer(Object) hashes a boxed number through the bytes of its toString(). Hashing the digits of
+    // the primitive value gives the same sketch without allocating objects per dictionary entry. FLOAT and DOUBLE keep
+    // the boxed path because their string form is not simple to reproduce.
+    switch (dictionary.getValueType()) {
+      case INT: {
+        byte[] buffer = new byte[HyperLogLogPlusUtils.HASH_BUFFER_SIZE];
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hllPlus.offerHashed(HyperLogLogPlusUtils.hashLong(dictionary.getIntValue(i), buffer));
+        }
+        break;
+      }
+      case LONG: {
+        byte[] buffer = new byte[HyperLogLogPlusUtils.HASH_BUFFER_SIZE];
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hllPlus.offerHashed(HyperLogLogPlusUtils.hashLong(dictionary.getLongValue(i), buffer));
+        }
+        break;
+      }
+      default:
+        for (int i = 0; i < length; i++) {
+          QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
+          hllPlus.offer(dictionary.get(i));
+        }
+        break;
     }
     return hllPlus;
   }
@@ -952,11 +1077,11 @@ public class AggregationFunctionUtils {
       // Logical BYTES dictionary entries are serialized UltraLogLog objects.
       try {
         QueryThreadContext.checkTerminationAndSampleUsage(explainPlanName);
-        UltraLogLog ull = ObjectSerDeUtils.ULTRA_LOG_LOG_OBJECT_SER_DE.deserialize(dictionary.getBytesValue(0));
+        UltraLogLog ull = ObjectSerDeUtils.ULTRA_LOG_LOG_SER_DE.deserialize(dictionary.getBytesValue(0));
         int length = dictionary.length();
         for (int i = 1; i < length; i++) {
           QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, explainPlanName);
-          ull.add(ObjectSerDeUtils.ULTRA_LOG_LOG_OBJECT_SER_DE.deserialize(dictionary.getBytesValue(i)));
+          ull.add(ObjectSerDeUtils.ULTRA_LOG_LOG_SER_DE.deserialize(dictionary.getBytesValue(i)));
         }
         return ull;
       } catch (Exception e) {

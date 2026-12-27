@@ -41,6 +41,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hc.core5.http.Header;
@@ -63,6 +64,7 @@ import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.filesystem.FileMetadata;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
@@ -202,6 +204,7 @@ public class SegmentPushUtils implements Serializable {
     String tableName = spec.getTableSpec().getTableName();
     TableType tableType = tableName.endsWith("_" + TableType.REALTIME.name()) ? TableType.REALTIME : TableType.OFFLINE;
     boolean cleanUpOutputDir = spec.isCleanUpOutputDir();
+    checkCleanUpOutputDir(spec, tarFilePaths);
     LOGGER.info("Start pushing segments: {}... to locations: {} for table {}",
         Arrays.toString(tarFilePaths.subList(0, Math.min(5, tarFilePaths.size())).toArray()),
         Arrays.toString(spec.getPinotClusterSpecs()), tableName);
@@ -210,10 +213,7 @@ public class SegmentPushUtils implements Serializable {
     try {
       for (String tarFilePath : tarFilePaths) {
         URI tarFileURI = URI.create(tarFilePath);
-        File tarFile = new File(tarFilePath);
-        String fileName = tarFile.getName();
-        Preconditions.checkArgument(fileName.endsWith(Constants.TAR_GZ_FILE_EXT));
-        String segmentName = fileName.substring(0, fileName.length() - Constants.TAR_GZ_FILE_EXT.length());
+        String segmentName = getSegmentName(tarFilePath);
         for (PinotClusterSpec pinotClusterSpec : spec.getPinotClusterSpecs()) {
           URI controllerURI;
           try {
@@ -269,6 +269,7 @@ public class SegmentPushUtils implements Serializable {
       List<Header> headers, List<NameValuePair> parameters)
       throws RetriableOperationException, AttemptsExceededException {
     String tableName = spec.getTableSpec().getTableName();
+    checkCleanUpOutputDir(spec, segmentUris);
     LOGGER.info("Start sending table {} segment URIs: {} to locations: {}", tableName,
         Arrays.toString(segmentUris.subList(0, Math.min(5, segmentUris.size())).toArray()),
         Arrays.toString(spec.getPinotClusterSpecs()));
@@ -462,13 +463,25 @@ public class SegmentPushUtils implements Serializable {
     return generateSegmentMetadataFile(fileSystem, URI.create(tarFilePath));
   }
 
-  /// Segments stored in the deep store do not have the .tar.gz extension.
-  private static String getSegmentName(String tarFilePath) {
+  /// Resolves and validates the segment name from a supported gzip, LZ4, or Zstandard archive path.
+  public static String getSegmentNameFromTarFile(String tarFilePath) {
     String fileName = new File(tarFilePath).getName();
-    String segmentName = fileName.endsWith(Constants.TAR_GZ_FILE_EXT)
-        ? fileName.substring(0, fileName.length() - Constants.TAR_GZ_FILE_EXT.length()) : fileName;
+    Preconditions.checkArgument(Constants.isSegmentTarFile(fileName), "Unsupported segment archive: %s", fileName);
+    String extension = Constants.SEGMENT_TAR_FILE_EXTENSIONS.values().stream().filter(fileName::endsWith)
+        .findFirst().orElseThrow();
+    String segmentName = fileName.substring(0, fileName.length() - extension.length());
     SegmentNameUtils.validatePartialOrFullSegmentName(segmentName);
     return segmentName;
+  }
+
+  /// Segments stored in the deep store can omit the archive extension.
+  public static String getSegmentName(String tarFilePath) {
+    String fileName = new File(tarFilePath).getName();
+    if (Constants.isSegmentTarFile(fileName)) {
+      return getSegmentNameFromTarFile(tarFilePath);
+    }
+    SegmentNameUtils.validatePartialOrFullSegmentName(fileName);
+    return fileName;
   }
 
   private static String getSegmentNameFromMetadataFile(File segmentMetadataFile) {
@@ -669,6 +682,9 @@ public class SegmentPushUtils implements Serializable {
     return allSegmentsMetadataTarFile;
   }
 
+  /// Returns the map from segment URI to segment file path for the files with a segment archive extension, and the
+  /// files without any dot in the name such as the segments in the deep store. Directories are not filtered here, use
+  /// [#listFiles(PinotFS, URI)] to list the files.
   public static Map<String, String> getSegmentUriToTarPathMap(URI outputDirURI, PushJobSpec pushSpec,
       String[] files) {
     Map<String, String> segmentUriToTarPathMap = new HashMap<>();
@@ -684,18 +700,69 @@ public class SegmentPushUtils implements Serializable {
         }
       }
 
-      URI uri = URI.create(file);
+      URI uri = toFileURI(outputDirURI, file);
       if (uri.getPath().endsWith(Constants.METADATA_TAR_GZ_FILE_EXT)) {
         // Skip segment metadata tar gz files
         continue;
       }
-      if (uri.getPath().endsWith(Constants.TAR_GZ_FILE_EXT)) {
+      if (Constants.isSegmentTarFile(uri.getPath()) || isSegmentFileWithoutExtension(uri.getPath())) {
         URI updatedURI = SegmentPushUtils.generateSegmentTarURI(outputDirURI, uri, pushSpec.getSegmentUriPrefix(),
             pushSpec.getSegmentUriSuffix());
         segmentUriToTarPathMap.put(updatedURI.toString(), file);
       }
     }
+    if (segmentUriToTarPathMap.isEmpty()) {
+      LOGGER.warn("No segment archives selected under outputDirURI: {} with pushFileNamePattern: {}", outputDirURI,
+          pushSpec.getPushFileNamePattern());
+    }
     return segmentUriToTarPathMap;
+  }
+
+  /// Converts a path returned by [PinotFS#listFiles(URI, boolean)] to a URI. [LocalPinotFS] returns absolute local
+  /// paths, which can contain characters such as space or `#` that are not valid in a URI.
+  private static URI toFileURI(@Nullable URI outputDirURI, String file) {
+    return outputDirURI != null && "file".equals(outputDirURI.getScheme()) && new File(file).isAbsolute()
+        ? new File(file).toURI() : URI.create(file);
+  }
+
+  /// Segments stored in the deep store, e.g. committed REALTIME segments, have no archive extension. The compression
+  /// format is detected from the content when the segment is decompressed.
+  private static boolean isSegmentFileWithoutExtension(String path) {
+    String fileName = new File(path).getName();
+    // Skip marker files such as _SUCCESS
+    return fileName.indexOf('.') < 0 && !fileName.startsWith("_");
+  }
+
+  /// Segments without archive extension are usually the segments in the deep store of a table, which must not be
+  /// deleted after pushing.
+  @VisibleForTesting
+  static void checkCleanUpOutputDir(SegmentGenerationJobSpec spec, List<String> segmentPaths) {
+    if (spec.isCleanUpOutputDir()) {
+      for (String segmentPath : segmentPaths) {
+        Preconditions.checkArgument(!isSegmentFileWithoutExtension(URI.create(segmentPath).getPath()),
+            "cleanUpOutputDir is not supported for segment without archive extension: %s", segmentPath);
+      }
+    }
+  }
+
+  /// Lists the files under `outputDirURI` recursively for segment push. Directories are skipped because segment files
+  /// without archive extension are also selected for push.
+  public static String[] listFiles(PinotFS outputDirFS, URI outputDirURI)
+      throws IOException {
+    try {
+      return outputDirFS.listFilesWithMetadata(outputDirURI, true).stream()
+          .filter(fileMetadata -> !fileMetadata.isDirectory())
+          .map(FileMetadata::getFilePath)
+          .toArray(String[]::new);
+    } catch (UnsupportedOperationException e) {
+      List<String> files = new ArrayList<>();
+      for (String file : outputDirFS.listFiles(outputDirURI, true)) {
+        if (!isSegmentFileWithoutExtension(file) || !outputDirFS.isDirectory(toFileURI(outputDirURI, file))) {
+          files.add(file);
+        }
+      }
+      return files.toArray(new String[0]);
+    }
   }
 
   /// Generate a segment metadata only tar file, which contains only metadata.properties and creation.meta file.
@@ -711,8 +778,9 @@ public class SegmentPushUtils implements Serializable {
     File tarFile =
         new File(FileUtils.getTempDirectory(), "segmentTar-" + uuid + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
     File segmentMetadataDir = new File(FileUtils.getTempDirectory(), "segmentMetadataDir-" + uuid);
+    boolean localFileSystem = PinotFSFactory.isFileSystemInstanceOf(fileSystem, LocalPinotFS.class);
     try {
-      if (fileSystem instanceof LocalPinotFS) {
+      if (localFileSystem) {
         // For local file system, we don't need to copy the tar file.
         tarFile = new File(URIUtils.decode(tarFileURI.getRawPath()));
       } else {
@@ -743,7 +811,7 @@ public class SegmentPushUtils implements Serializable {
       TarCompressionUtils.createCompressedTarFile(segmentMetadataDir, segmentMetadataTarFile);
       return segmentMetadataTarFile;
     } finally {
-      if (!(fileSystem instanceof LocalPinotFS)) {
+      if (!localFileSystem) {
         // For local file system, we don't need to delete the tar file.
         FileUtils.deleteQuietly(tarFile);
       }
@@ -755,12 +823,25 @@ public class SegmentPushUtils implements Serializable {
   /// segment directory, named `<segmentName>.metadata.tar.gz`, so the segment tar never has to be downloaded back.
   public static File generateSegmentMetadataFile(File segmentDir, File outputDir, String segmentName)
       throws IOException {
+    File metadataFile = SegmentDirectoryPaths.findMetadataFile(segmentDir);
+    File creationMetaFile = SegmentDirectoryPaths.findCreationMetaFile(segmentDir);
+    return generateSegmentMetadataFile(
+        Map.of(metadataFile.getName(), metadataFile, creationMetaFile.getName(), creationMetaFile), outputDir,
+        segmentName);
+  }
+
+  /// Same tar from already collected metadata files, keyed by their name inside the archive. The archive holds one
+  /// top-level directory, as `DefaultMetadataExtractor` expects. Files are copied byte for byte (`creation.meta` is
+  /// binary). The caller owns `outputDir` and the returned tar.
+  public static File generateSegmentMetadataFile(Map<String, File> metadataFiles, File outputDir, String segmentName)
+      throws IOException {
     File metadataDir = new File(outputDir, segmentName + "-metadata");
     File metadataTarFile = new File(outputDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
     try {
       FileUtils.forceMkdir(metadataDir);
-      FileUtils.copyFileToDirectory(SegmentDirectoryPaths.findMetadataFile(segmentDir), metadataDir);
-      FileUtils.copyFileToDirectory(SegmentDirectoryPaths.findCreationMetaFile(segmentDir), metadataDir);
+      for (Map.Entry<String, File> entry : metadataFiles.entrySet()) {
+        FileUtils.copyFile(entry.getValue(), new File(metadataDir, entry.getKey()));
+      }
       TarCompressionUtils.createCompressedTarFile(metadataDir, metadataTarFile);
       return metadataTarFile;
     } finally {

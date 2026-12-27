@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
@@ -45,6 +46,7 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.annotation.Nullable;
@@ -101,7 +103,9 @@ import org.apache.pinot.spi.config.table.assignment.InstancePartitionsType;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.StreamIngestionConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
+import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.stream.LongMsgOffset;
 import org.apache.pinot.spi.stream.LongMsgOffsetFactory;
 import org.apache.pinot.spi.stream.OffsetCriteria;
@@ -113,6 +117,7 @@ import org.apache.pinot.spi.stream.StreamConsumerFactory;
 import org.apache.pinot.spi.stream.StreamConsumerFactoryProvider;
 import org.apache.pinot.spi.stream.StreamMetadata;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
+import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Helix;
 import org.apache.pinot.spi.utils.CommonConstants.Helix.Instance;
@@ -135,6 +140,7 @@ import static org.apache.pinot.controller.ControllerConf.ControllerPeriodicTasks
 import static org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentManager.COMMITTING_SEGMENTS;
 import static org.apache.pinot.spi.utils.CommonConstants.Segment.METADATA_URI_FOR_PEER_DOWNLOAD;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 import static org.testng.Assert.*;
 
@@ -539,6 +545,64 @@ public class PinotLLCRealtimeSegmentManagerTest {
     assertEquals(capturedConfig[0], batchConfig, "pauseConsumption should forward the supplied batch config");
     assertEquals(pauseStatusDetails.getConsumingSegments(), Set.of(consumingSegment),
         "pauseConsumption should include consuming segments from the updated ideal state");
+  }
+
+  /// Pausing and resuming the only topic of a table acts on the table. With more topics, the topic pause and the
+  /// table pause stay independent.
+  @Test
+  public void testPauseAndResumeTopics() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = new FakePinotLLCRealtimeSegmentManager();
+    segmentManager._numReplicas = 1;
+    segmentManager.makeTableConfig();
+    segmentManager._idealState = new IdealState(REALTIME_TABLE_NAME);
+    when(segmentManager._mockResourceManager.getTableConfig(REALTIME_TABLE_NAME)).thenAnswer(
+        invocation -> segmentManager._tableConfig);
+    try (MockedStatic<HelixHelper> helixHelper = mockStatic(HelixHelper.class)) {
+      helixHelper.when(() -> HelixHelper.updateIdealState(any(), eq(REALTIME_TABLE_NAME), any(), any()))
+          .thenAnswer(invocation -> {
+            Function<IdealState, IdealState> updater = invocation.getArgument(2);
+            segmentManager._idealState = updater.apply(segmentManager._idealState);
+            return segmentManager._idealState;
+          });
+
+      PauseState pauseState = segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertTrue(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of());
+      assertTrue(segmentManager.getPauseStatusDetails(REALTIME_TABLE_NAME).getPauseFlag());
+
+      // Also clear the topic pause set by a controller that did not pause the table
+      setPauseState(segmentManager._idealState, true, List.of(0));
+      pauseState = segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertFalse(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of());
+      assertEquals(
+          segmentManager._idealState.getRecord().getSimpleField(PinotLLCRealtimeSegmentManager.IS_TABLE_PAUSED),
+          "false");
+
+      // Same as resumeConsumption, clear a table pause regardless of its reason
+      segmentManager.updatePauseStateInIdealState(REALTIME_TABLE_NAME, true,
+          PauseState.ReasonCode.STORAGE_QUOTA_EXCEEDED, null);
+      assertFalse(segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0)).isPaused());
+
+      segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      Map<String, String> streamConfigMap = segmentManager._streamConfigs.get(0).getStreamConfigsMap();
+      IngestionConfig ingestionConfig = new IngestionConfig();
+      ingestionConfig.setStreamIngestionConfig(new StreamIngestionConfig(List.of(streamConfigMap, streamConfigMap)));
+      segmentManager._tableConfig.setIngestionConfig(ingestionConfig);
+      // The table was paused with its only topic, then a topic was added. Only resuming the table clears the pause.
+      assertTrue(segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0)).isPaused());
+      segmentManager.updatePauseStateInIdealState(REALTIME_TABLE_NAME, false, PauseState.ReasonCode.ADMINISTRATIVE,
+          null);
+
+      pauseState = segmentManager.pauseTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertFalse(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of(0));
+
+      setPauseState(segmentManager._idealState, true, List.of(0, 1));
+      pauseState = segmentManager.resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(0));
+      assertTrue(pauseState.isPaused());
+      assertEquals(pauseState.getIndexOfInactiveTopics(), List.of(1));
+    }
   }
 
   @Test
@@ -1460,6 +1524,236 @@ public class PinotLLCRealtimeSegmentManagerTest {
     assertTrue(otherSegmentFile.exists());
   }
 
+  private CommittingSegmentDescriptor commitSegmentWithMetadataTar(String segmentName, File segmentFile,
+      File tableDir, String metadataTarLocation)
+      throws Exception {
+    FileUtils.write(segmentFile, "temporary file contents");
+    FakePinotLLCRealtimeSegmentManager segmentManager = new FakePinotLLCRealtimeSegmentManager();
+    CommittingSegmentDescriptor descriptor = new CommittingSegmentDescriptor(segmentName,
+        PARTITION_OFFSET.toString(), 0, SCHEME + tableDir + "/" + segmentFile.getName());
+    descriptor.setMetadataTarLocation(metadataTarLocation);
+    segmentManager.commitSegmentFile(REALTIME_TABLE_NAME, descriptor);
+    return descriptor;
+  }
+
+  @Test
+  public void testCommitSegmentFileMovesMetadataTar()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    File tableDir = new File(TEMP_DIR, RAW_TABLE_NAME);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    File segmentFile = new File(tableDir, SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
+    File metadataTmp = new File(tableDir,
+        SegmentCompletionUtils.generateTmpSegmentFileName(segmentName + Constants.METADATA_TAR_GZ_FILE_EXT));
+    FileUtils.write(metadataTmp, "metadata tar contents");
+
+    File finalSidecar = new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
+    try {
+      commitSegmentWithMetadataTar(segmentName, segmentFile, tableDir, SCHEME + metadataTmp.getPath());
+
+      assertFalse(metadataTmp.exists());
+      assertTrue(finalSidecar.exists());
+      Assert.assertEquals(FileUtils.readFileToString(finalSidecar, "UTF-8"), "metadata tar contents");
+    } finally {
+      // Tests share the table dir; do not leak files into other tests
+      FileUtils.deleteQuietly(metadataTmp);
+      FileUtils.deleteQuietly(finalSidecar);
+    }
+  }
+
+  @Test
+  public void testCommitSegmentFileDeletesStaleMetadataTarTmpFiles()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    File tableDir = new File(TEMP_DIR, RAW_TABLE_NAME);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String otherSegmentName = new LLCSegmentName(RAW_TABLE_NAME, 1, 0, CURRENT_TIME_MS).getSegmentName();
+    File segmentFile = new File(tableDir, SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
+    File staleTmp = new File(tableDir,
+        SegmentCompletionUtils.generateTmpSegmentFileName(segmentName + Constants.METADATA_TAR_GZ_FILE_EXT));
+    File otherTmp = new File(tableDir,
+        SegmentCompletionUtils.generateTmpSegmentFileName(otherSegmentName + Constants.METADATA_TAR_GZ_FILE_EXT));
+    FileUtils.write(staleTmp, "stale contents");
+    FileUtils.write(otherTmp, "other segment contents");
+
+    try {
+      commitSegmentWithMetadataTar(segmentName, segmentFile, tableDir, null);
+
+      assertFalse(staleTmp.exists());
+      assertTrue(otherTmp.exists());
+    } finally {
+      FileUtils.deleteQuietly(staleTmp);
+      FileUtils.deleteQuietly(otherTmp);
+    }
+  }
+
+  @Test
+  public void testCommitSegmentFileSucceedsWhenMetadataTarIsMissing()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    File tableDir = new File(TEMP_DIR, RAW_TABLE_NAME);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    File segmentFile = new File(tableDir, SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
+    String missingTmp = SCHEME + tableDir + "/"
+        + SegmentCompletionUtils.generateTmpSegmentFileName(segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
+
+    CommittingSegmentDescriptor descriptor =
+        commitSegmentWithMetadataTar(segmentName, segmentFile, tableDir, missingTmp);
+
+    Assert.assertEquals(descriptor.getSegmentLocation(),
+        URIUtils.getUri(tableDir.toString(), URIUtils.encode(segmentName)).toString());
+    assertFalse(new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT).exists());
+  }
+
+  @Test
+  public void testCommitSegmentFileDropsPreviousMetadataTarWhenNoneUploaded()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    File tableDir = new File(TEMP_DIR, RAW_TABLE_NAME);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    File segmentFile = new File(tableDir, SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
+    // Left by an earlier attempt that published its files and then failed the ZK metadata commit.
+    File previousSidecar = new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
+    FileUtils.write(previousSidecar, "previous build metadata");
+    try {
+      commitSegmentWithMetadataTar(segmentName, segmentFile, tableDir, null);
+
+      assertFalse(previousSidecar.exists());
+    } finally {
+      FileUtils.deleteQuietly(previousSidecar);
+    }
+  }
+
+  @Test
+  public void testCommitSegmentFileDropsPreviousMetadataTarWhenMoveFails()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    File tableDir = new File(TEMP_DIR, RAW_TABLE_NAME);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    File segmentFile = new File(tableDir, SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
+    File previousSidecar = new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
+    FileUtils.write(previousSidecar, "previous build metadata");
+    String missingTmp = SCHEME + tableDir + "/"
+        + SegmentCompletionUtils.generateTmpSegmentFileName(segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
+    try {
+      commitSegmentWithMetadataTar(segmentName, segmentFile, tableDir, missingTmp);
+
+      assertFalse(previousSidecar.exists());
+    } finally {
+      FileUtils.deleteQuietly(previousSidecar);
+    }
+  }
+
+  @Test
+  public void testCommitSegmentFileReplacesPreviousMetadataTar()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    File tableDir = new File(TEMP_DIR, RAW_TABLE_NAME);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    File segmentFile = new File(tableDir, SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
+    File finalSidecar = new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
+    FileUtils.write(finalSidecar, "previous build metadata");
+    File metadataTmp = new File(tableDir,
+        SegmentCompletionUtils.generateTmpSegmentFileName(segmentName + Constants.METADATA_TAR_GZ_FILE_EXT));
+    FileUtils.write(metadataTmp, "new build metadata");
+    try {
+      commitSegmentWithMetadataTar(segmentName, segmentFile, tableDir, SCHEME + metadataTmp.getPath());
+
+      Assert.assertEquals(FileUtils.readFileToString(finalSidecar, "UTF-8"), "new build metadata");
+    } finally {
+      FileUtils.deleteQuietly(metadataTmp);
+      FileUtils.deleteQuietly(finalSidecar);
+    }
+  }
+
+  @Test
+  public void testMoveSegmentFileDropsPreviousMetadataTar()
+      throws Exception {
+    PinotFSFactory.init(new PinotConfiguration());
+    File tableDir = new File(TEMP_DIR, RAW_TABLE_NAME);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    File segmentFile = new File(tableDir, SegmentCompletionUtils.generateTmpSegmentFileName(segmentName));
+    FileUtils.write(segmentFile, "segment contents");
+    // The deep store repair path (uploadToDeepStoreIfMissing) replaces the segment file through moveSegmentFile without
+    // going through commitSegmentFile, so the previous sidecar must be dropped there too.
+    File previousSidecar = new File(tableDir, segmentName + Constants.METADATA_TAR_GZ_FILE_EXT);
+    FileUtils.write(previousSidecar, "previous build metadata");
+    try {
+      FakePinotLLCRealtimeSegmentManager segmentManager = new FakePinotLLCRealtimeSegmentManager();
+      segmentManager.moveSegmentFile(RAW_TABLE_NAME, segmentName, SCHEME + segmentFile.getPath(),
+          PinotFSFactory.create("file"));
+
+      assertFalse(previousSidecar.exists());
+      assertTrue(new File(tableDir, segmentName).exists());
+    } finally {
+      FileUtils.deleteQuietly(segmentFile);
+      FileUtils.deleteQuietly(previousSidecar);
+    }
+  }
+
+  @Test
+  public void testMoveSegmentFileFailsWhenSidecarExistsCheckThrows()
+      throws Exception {
+    PinotFS pinotFS = mock(PinotFS.class);
+    when(pinotFS.exists(any(URI.class))).thenThrow(new IOException("exists failed"));
+    ControllerMetrics controllerMetrics = mock(ControllerMetrics.class);
+    FakePinotLLCRealtimeSegmentManager segmentManager =
+        new FakePinotLLCRealtimeSegmentManager(mock(PinotHelixResourceManager.class), controllerMetrics);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+
+    IOException e = Assert.expectThrows(IOException.class,
+        () -> segmentManager.moveSegmentFile(RAW_TABLE_NAME, segmentName, SCHEME + "/tmp/tmpSegment", pinotFS));
+
+    // The segment file must not be replaced while the previous sidecar could not be ruled out.
+    verify(pinotFS, never()).move(any(URI.class), any(URI.class), anyBoolean());
+    assertTrue(e.getMessage().contains(segmentName));
+    assertEquals(e.getCause().getMessage(), "exists failed");
+    verify(controllerMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
+        ControllerMeter.REALTIME_METADATA_TAR_INVALIDATE_FAILURE, 1L);
+  }
+
+  @Test
+  public void testMoveSegmentFileFailsWhenSidecarDeleteReturnsFalse()
+      throws Exception {
+    PinotFS pinotFS = mock(PinotFS.class);
+    when(pinotFS.exists(any(URI.class))).thenReturn(true);
+    when(pinotFS.delete(any(URI.class), anyBoolean())).thenReturn(false);
+    ControllerMetrics controllerMetrics = mock(ControllerMetrics.class);
+    FakePinotLLCRealtimeSegmentManager segmentManager =
+        new FakePinotLLCRealtimeSegmentManager(mock(PinotHelixResourceManager.class), controllerMetrics);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+
+    IOException e = Assert.expectThrows(IOException.class,
+        () -> segmentManager.moveSegmentFile(RAW_TABLE_NAME, segmentName, SCHEME + "/tmp/tmpSegment", pinotFS));
+
+    verify(pinotFS, never()).move(any(URI.class), any(URI.class), anyBoolean());
+    verify(pinotFS).delete(any(URI.class), eq(true));
+    assertTrue(e.getMessage().contains(segmentName));
+    verify(controllerMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
+        ControllerMeter.REALTIME_METADATA_TAR_INVALIDATE_FAILURE, 1L);
+  }
+
+  @Test
+  public void testMoveSegmentFileFailsWhenSidecarDeleteThrows()
+      throws Exception {
+    PinotFS pinotFS = mock(PinotFS.class);
+    when(pinotFS.exists(any(URI.class))).thenReturn(true);
+    when(pinotFS.delete(any(URI.class), anyBoolean())).thenThrow(new IOException("delete failed"));
+    ControllerMetrics controllerMetrics = mock(ControllerMetrics.class);
+    FakePinotLLCRealtimeSegmentManager segmentManager =
+        new FakePinotLLCRealtimeSegmentManager(mock(PinotHelixResourceManager.class), controllerMetrics);
+    String segmentName = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+
+    IOException e = Assert.expectThrows(IOException.class,
+        () -> segmentManager.moveSegmentFile(RAW_TABLE_NAME, segmentName, SCHEME + "/tmp/tmpSegment", pinotFS));
+
+    verify(pinotFS, never()).move(any(URI.class), any(URI.class), anyBoolean());
+    assertTrue(e.getMessage().contains(segmentName));
+    assertEquals(e.getCause().getMessage(), "delete failed");
+    verify(controllerMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
+        ControllerMeter.REALTIME_METADATA_TAR_INVALIDATE_FAILURE, 1L);
+  }
+
   @Test
   public void testStopSegmentManager()
       throws Exception {
@@ -1986,6 +2280,154 @@ public class PinotLLCRealtimeSegmentManagerTest {
         () -> segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor));
     assertFalse(segmentManager._idealState.getRecord().getMapFields().containsKey(newConsumingSegment));
     assertEquals(segmentManager._segmentZKMetadataMap.get(committingSegment).getStatus(), Status.COMMITTING);
+  }
+
+  private static void setPauseState(IdealState idealState, boolean tablePaused, List<Integer> pausedTopics) {
+    PauseState pauseState = new PauseState(tablePaused, PauseState.ReasonCode.ADMINISTRATIVE, null,
+        Long.toString(CURRENT_TIME_MS), pausedTopics);
+    idealState.getRecord().setSimpleField(PinotLLCRealtimeSegmentManager.PAUSE_STATE, pauseState.toJsonString());
+  }
+
+  /// The table is paused after a failed IdealState update kept the new segment of the commit start. The retry
+  /// completes the commit without a new segment and removes the kept one, so that resuming the table starts
+  /// consumption from the offset selected by the offset criteria instead of adding the kept segment.
+  @Test
+  public void testCommitStartRetryWhileTablePausedRemovesNewSegmentOfEarlierAttempt() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = setUpTableForCommitStart();
+    String committingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String newConsumingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName();
+    CommittingSegmentDescriptor committingSegmentDescriptor = createCommittingSegmentDescriptor(committingSegment);
+    segmentManager._numFailedIdealStateUpdates = 1;
+    assertThrows(RuntimeException.class,
+        () -> segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor));
+    assertTrue(segmentManager._segmentZKMetadataMap.containsKey(newConsumingSegment));
+
+    setPauseState(segmentManager._idealState, true, List.of());
+    segmentManager._currentTimeMs += TimeUnit.MINUTES.toMillis(2);
+    segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor);
+    assertFalse(segmentManager._segmentZKMetadataMap.containsKey(newConsumingSegment));
+    Map<String, Map<String, String>> instanceStatesMap = segmentManager._idealState.getRecord().getMapFields();
+    assertFalse(instanceStatesMap.containsKey(newConsumingSegment));
+    assertEquals(new HashSet<>(instanceStatesMap.get(committingSegment).values()), Set.of(SegmentStateModel.ONLINE));
+
+    setPauseState(segmentManager._idealState, false, List.of());
+    segmentManager._exceededMaxSegmentCompletionTime = true;
+    segmentManager.ensureAllPartitionsConsuming(segmentManager._tableConfig, segmentManager._streamConfigs,
+        segmentManager._idealState,
+        segmentManager.getNewStreamMetadataList(segmentManager._streamConfigs, List.of(), segmentManager._idealState),
+        OffsetCriteria.LARGEST_OFFSET_CRITERIA);
+    String resumedSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, segmentManager._currentTimeMs).getSegmentName();
+    assertFalse(instanceStatesMap.containsKey(newConsumingSegment));
+    assertEquals(new HashSet<>(instanceStatesMap.get(resumedSegment).values()), Set.of(SegmentStateModel.CONSUMING));
+    assertEquals(segmentManager._segmentZKMetadataMap.get(resumedSegment).getStartOffset(),
+        PARTITION_OFFSET.toString());
+  }
+
+  /// Like above, with 2 kept new segments, e.g. created by attempts of the commit start on 2 controllers around a lead
+  /// change. The retry removes both.
+  @Test
+  public void testCommitStartRetryWhileTablePausedRemovesNewSegmentsOfEarlierAttempts() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = setUpTableForCommitStart();
+    String committingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String newConsumingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName();
+    String otherNewConsumingSegment =
+        new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS + TimeUnit.MINUTES.toMillis(1)).getSegmentName();
+    CommittingSegmentDescriptor committingSegmentDescriptor = createCommittingSegmentDescriptor(committingSegment);
+    // Another attempt of the commit start creates its own new segment, and its IdealState update fails as well
+    segmentManager._beforeCommitIdealStateUpdate = () -> {
+      segmentManager.persistSegmentZKMetadata(REALTIME_TABLE_NAME, new SegmentZKMetadata(
+          new ZNRecord(segmentManager._segmentZKMetadataMap.get(newConsumingSegment).toZNRecord(),
+              otherNewConsumingSegment)), -1);
+      segmentManager._beforeCommitIdealStateUpdate = () -> {
+      };
+    };
+    segmentManager._numFailedIdealStateUpdates = 1;
+    assertThrows(RuntimeException.class,
+        () -> segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor));
+    assertTrue(segmentManager._segmentZKMetadataMap.containsKey(newConsumingSegment));
+    assertTrue(segmentManager._segmentZKMetadataMap.containsKey(otherNewConsumingSegment));
+
+    setPauseState(segmentManager._idealState, true, List.of());
+    segmentManager._currentTimeMs += TimeUnit.MINUTES.toMillis(2);
+    segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor);
+    assertFalse(segmentManager._segmentZKMetadataMap.containsKey(newConsumingSegment));
+    assertFalse(segmentManager._segmentZKMetadataMap.containsKey(otherNewConsumingSegment));
+    Map<String, Map<String, String>> instanceStatesMap = segmentManager._idealState.getRecord().getMapFields();
+    assertEquals(new HashSet<>(instanceStatesMap.get(committingSegment).values()), Set.of(SegmentStateModel.ONLINE));
+  }
+
+  /// The retry of a commit start, which completes the commit without the new segment kept by a failed attempt, stalls
+  /// before removing the kept segment. Meanwhile the table is resumed, and validation adds the kept segment to the
+  /// IdealState. The retry must then keep its ZK metadata.
+  @Test
+  public void testCommitStartRetryKeepsNewSegmentOfEarlierAttemptAddedByValidation() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = setUpTableForCommitStart();
+    String committingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String newConsumingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName();
+    CommittingSegmentDescriptor committingSegmentDescriptor = createCommittingSegmentDescriptor(committingSegment);
+    segmentManager._numFailedIdealStateUpdates = 1;
+    assertThrows(RuntimeException.class,
+        () -> segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor));
+
+    setPauseState(segmentManager._idealState, true, List.of());
+    segmentManager._beforeRemovingUnusedNewSegments = () -> {
+      setPauseState(segmentManager._idealState, false, List.of());
+      segmentManager._exceededMaxSegmentCompletionTime = true;
+      segmentManager.ensureAllPartitionsConsuming();
+    };
+    segmentManager._currentTimeMs += TimeUnit.MINUTES.toMillis(2);
+    segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor);
+    Map<String, Map<String, String>> instanceStatesMap = segmentManager._idealState.getRecord().getMapFields();
+    assertEquals(new HashSet<>(instanceStatesMap.get(newConsumingSegment).values()),
+        Set.of(SegmentStateModel.CONSUMING));
+    assertTrue(segmentManager._segmentZKMetadataMap.containsKey(newConsumingSegment));
+  }
+
+  /// The topic is paused after a failed IdealState update kept the new segment of the commit start. The retry completes
+  /// the commit without a new segment and removes the kept one.
+  @Test
+  public void testCommitStartRetryWhileTopicPausedRemovesNewSegmentOfEarlierAttempt() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = setUpTableForCommitStart();
+    String committingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String newConsumingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName();
+    CommittingSegmentDescriptor committingSegmentDescriptor = createCommittingSegmentDescriptor(committingSegment);
+    segmentManager._numFailedIdealStateUpdates = 1;
+    assertThrows(RuntimeException.class,
+        () -> segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor));
+    assertTrue(segmentManager._segmentZKMetadataMap.containsKey(newConsumingSegment));
+
+    setPauseState(segmentManager._idealState, false, List.of(0));
+    segmentManager._currentTimeMs += TimeUnit.MINUTES.toMillis(2);
+    segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor);
+    assertFalse(segmentManager._segmentZKMetadataMap.containsKey(newConsumingSegment));
+    Map<String, Map<String, String>> instanceStatesMap = segmentManager._idealState.getRecord().getMapFields();
+    assertFalse(instanceStatesMap.containsKey(newConsumingSegment));
+    assertEquals(new HashSet<>(instanceStatesMap.get(committingSegment).values()), Set.of(SegmentStateModel.ONLINE));
+  }
+
+  /// The partition is removed from the stream after a failed IdealState update kept the new segment of the commit
+  /// start. The retry completes the commit without adding the kept segment, and removes it.
+  @Test
+  public void testCommitStartRetryAfterPartitionRemovedFromStreamRemovesNewSegmentOfEarlierAttempt() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = setUpTableForCommitStart();
+    String committingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 0, CURRENT_TIME_MS).getSegmentName();
+    String newConsumingSegment = new LLCSegmentName(RAW_TABLE_NAME, 0, 1, CURRENT_TIME_MS).getSegmentName();
+    CommittingSegmentDescriptor committingSegmentDescriptor = createCommittingSegmentDescriptor(committingSegment);
+    segmentManager._numFailedIdealStateUpdates = 1;
+    assertThrows(RuntimeException.class,
+        () -> segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor));
+    assertTrue(segmentManager._segmentZKMetadataMap.containsKey(newConsumingSegment));
+
+    segmentManager._streamMetadataList = List.of(new StreamMetadata(segmentManager._streamConfigs.get(0), 3,
+        IntStream.range(1, 4)
+            .mapToObj(partition -> new PartitionGroupMetadata(partition, PARTITION_OFFSET))
+            .collect(Collectors.toList())));
+    segmentManager._currentTimeMs += TimeUnit.MINUTES.toMillis(2);
+    segmentManager.commitSegmentMetadataToCommitting(REALTIME_TABLE_NAME, committingSegmentDescriptor);
+    assertFalse(segmentManager._segmentZKMetadataMap.containsKey(newConsumingSegment));
+    Map<String, Map<String, String>> instanceStatesMap = segmentManager._idealState.getRecord().getMapFields();
+    assertFalse(instanceStatesMap.containsKey(newConsumingSegment));
+    assertEquals(new HashSet<>(instanceStatesMap.get(committingSegment).values()), Set.of(SegmentStateModel.ONLINE));
   }
 
   /// Runs the production IdealState update with a write that is applied but reported as failed, for both the group
@@ -2566,6 +3008,76 @@ public class PinotLLCRealtimeSegmentManagerTest {
     Assert.assertEquals(partitionIds.size(), 2);
   }
 
+  @DataProvider
+  public Object[][] smallestOffsetStreamCounts() {
+    return new Object[][]{{1, false}, {2, false}, {2, true}, {3, true}};
+  }
+
+  @Test(dataProvider = "smallestOffsetStreamCounts")
+  public void testFetchPartitionGroupIdToSmallestOffset(int numStreams, boolean mixedCriteria) {
+    FakePinotLLCRealtimeSegmentManager segmentManager = spy(new FakePinotLLCRealtimeSegmentManager());
+    List<StreamConfig> streamConfigs = new ArrayList<>();
+    List<OffsetCriteria> originalCriteria = new ArrayList<>();
+    for (int streamIndex = 0; streamIndex < numStreams; streamIndex++) {
+      StreamConfig streamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+      OffsetCriteria offsetCriteria = mixedCriteria && streamIndex % 2 == 1
+          ? OffsetCriteria.SMALLEST_OFFSET_CRITERIA : OffsetCriteria.LARGEST_OFFSET_CRITERIA;
+      streamConfig.setOffsetCriteria(offsetCriteria);
+      streamConfigs.add(streamConfig);
+      originalCriteria.add(offsetCriteria);
+    }
+    IdealState idealState = mock(IdealState.class);
+    doAnswer(invocation -> {
+      List<StreamMetadata> streamMetadataList = new ArrayList<>();
+      for (int streamIndex = 0; streamIndex < streamConfigs.size(); streamIndex++) {
+        StreamConfig streamConfig = streamConfigs.get(streamIndex);
+        long offset = streamConfig.getOffsetCriteria().isSmallest() ? 10L : 100L;
+        List<PartitionGroupMetadata> partitionGroupMetadataList = new ArrayList<>();
+        for (int partitionId = 0; partitionId < 2; partitionId++) {
+          partitionGroupMetadataList.add(new PartitionGroupMetadata(
+              IngestionConfigUtils.getPinotPartitionIdFromStreamPartitionId(partitionId, streamIndex),
+              new LongMsgOffset(offset + partitionId)));
+        }
+        streamMetadataList.add(new StreamMetadata(streamConfig, 2, partitionGroupMetadataList));
+      }
+      return streamMetadataList;
+    }).when(segmentManager).getNewStreamMetadataList(eq(streamConfigs), any(), eq(idealState), eq(true));
+
+    Map<Integer, StreamPartitionMsgOffset> smallestOffsets =
+        segmentManager.fetchPartitionGroupIdToSmallestOffset(streamConfigs, idealState, Map.of());
+
+    assertEquals(smallestOffsets.size(), numStreams * 2);
+    for (int streamIndex = 0; streamIndex < numStreams; streamIndex++) {
+      for (int partitionId = 0; partitionId < 2; partitionId++) {
+        int pinotPartitionId =
+            IngestionConfigUtils.getPinotPartitionIdFromStreamPartitionId(partitionId, streamIndex);
+        assertEquals(smallestOffsets.get(pinotPartitionId).compareTo(new LongMsgOffset(10L + partitionId)), 0);
+      }
+      assertSame(streamConfigs.get(streamIndex).getOffsetCriteria(), originalCriteria.get(streamIndex));
+    }
+    verify(segmentManager).getNewStreamMetadataList(eq(streamConfigs), any(), eq(idealState), eq(true));
+  }
+
+  @Test
+  public void testFetchSmallestOffsetRestoresCriteriaOnFailure() {
+    FakePinotLLCRealtimeSegmentManager segmentManager = spy(new FakePinotLLCRealtimeSegmentManager());
+    StreamConfig firstStreamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+    firstStreamConfig.setOffsetCriteria(OffsetCriteria.LARGEST_OFFSET_CRITERIA);
+    StreamConfig secondStreamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+    secondStreamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
+    List<StreamConfig> streamConfigs = List.of(firstStreamConfig, secondStreamConfig);
+    IdealState idealState = mock(IdealState.class);
+    RuntimeException failure = new RuntimeException("Failed to fetch stream metadata");
+    doThrow(failure).when(segmentManager)
+        .getNewStreamMetadataList(eq(streamConfigs), any(), eq(idealState), eq(true));
+
+    assertSame(expectThrows(RuntimeException.class,
+        () -> segmentManager.fetchPartitionGroupIdToSmallestOffset(streamConfigs, idealState, Map.of())), failure);
+
+    assertSame(firstStreamConfig.getOffsetCriteria(), OffsetCriteria.LARGEST_OFFSET_CRITERIA);
+    assertSame(secondStreamConfig.getOffsetCriteria(), OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
+  }
+
   /// Verifies that `buildPartitionGroupConsumptionStatusFromZKMetadata` produces the same results as
   /// `getPartitionGroupConsumptionStatusList` for the common case where IdealState and ZK metadata are in sync.
   /// This validates that the optimization in `fetchPartitionGroupIdToSmallestOffset` (reusing the pre-computed
@@ -3032,6 +3544,48 @@ public class PinotLLCRealtimeSegmentManagerTest {
     assertTrue(exception.getMessage().contains(donePartialErrorSegment), exception.getMessage());
     verify(mockControllerMetrics).setOrUpdateTableGauge(REALTIME_TABLE_NAME,
         ControllerGauge.PAUSELESS_SEGMENTS_IN_UNRECOVERABLE_ERROR_COUNT, 2L);
+    // The failed re-ingestion trigger and the failed reset are each metered
+    verify(mockControllerMetrics, times(2)).addMeteredTableValue(REALTIME_TABLE_NAME,
+        ControllerMeter.LLC_ERROR_SEGMENT_REPAIR_FAILURES, 1L);
+  }
+
+  @Test
+  public void testRepairSegmentsInErrorStateMetersFailedResetsOnNonPauselessTable() {
+    PinotHelixResourceManager mockHelixResourceManager = mock(PinotHelixResourceManager.class);
+    ControllerMetrics mockControllerMetrics = mock(ControllerMetrics.class);
+    FakePinotLLCRealtimeSegmentManager segmentManager =
+        new FakePinotLLCRealtimeSegmentManager(mockHelixResourceManager, mockControllerMetrics);
+    IdealState idealState = new IdealState(REALTIME_TABLE_NAME);
+    ExternalView externalView = new ExternalView(REALTIME_TABLE_NAME);
+    String failedSegment = addSegmentForErrorRepair(mockHelixResourceManager, idealState, externalView, 0, 0,
+        Status.DONE, SegmentStateModel.ONLINE, SegmentStateModel.ERROR);
+    String otherFailedSegment = addSegmentForErrorRepair(mockHelixResourceManager, idealState, externalView, 1, 0,
+        Status.DONE, SegmentStateModel.ERROR, SegmentStateModel.ONLINE);
+    String repairedSegment = addSegmentForErrorRepair(mockHelixResourceManager, idealState, externalView, 2, 0,
+        Status.DONE, SegmentStateModel.ERROR, SegmentStateModel.ONLINE);
+    segmentManager._idealState = idealState;
+    when(mockHelixResourceManager.getTableExternalView(REALTIME_TABLE_NAME)).thenReturn(externalView);
+    Set<String> segmentsToReset = Set.of(failedSegment, otherFailedSegment, repairedSegment);
+    Set<String> failedSegments = Set.of(failedSegment, otherFailedSegment);
+    when(mockHelixResourceManager.resetErrorReplicas(REALTIME_TABLE_NAME, segmentsToReset)).thenReturn(
+        failedSegments);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(RAW_TABLE_NAME)
+        .setNumReplicas(2)
+        .setStreamConfigs(FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs().getStreamConfigsMap())
+        .build();
+
+    // The three segments are reset in one batch. The two failed ones are metered by their count, which a
+    // non-pauseless table has no unrecoverable gauge for, and fail the pass as before.
+    RuntimeException exception = expectThrows(RuntimeException.class,
+        () -> segmentManager.repairSegmentsInErrorState(tableConfig, false));
+    for (String segmentName : failedSegments) {
+      assertTrue(exception.getMessage().contains(segmentName), exception.getMessage());
+    }
+    verify(mockHelixResourceManager).resetErrorReplicas(REALTIME_TABLE_NAME, segmentsToReset);
+    verify(mockControllerMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
+        ControllerMeter.LLC_ERROR_SEGMENT_REPAIR_FAILURES, 2L);
+    verify(mockControllerMetrics, never()).setOrUpdateTableGauge(eq(REALTIME_TABLE_NAME),
+        eq(ControllerGauge.PAUSELESS_SEGMENTS_IN_UNRECOVERABLE_ERROR_COUNT), anyLong());
   }
 
   @Test
@@ -3290,6 +3844,9 @@ public class PinotLLCRealtimeSegmentManagerTest {
     // Runs before updating the IdealState (step 3) of a segment commit
     Runnable _beforeCommitIdealStateUpdate = () -> {
     };
+    // Runs before removing the ZK metadata of the new segments that a segment commit did not add to the IdealState
+    Runnable _beforeRemovingUnusedNewSegments = () -> {
+    };
     FileUploadDownloadClient _mockedFileUploadDownloadClient;
     PinotHelixResourceManager _mockResourceManager;
     // Segment name to the server endpoint re-ingestion was triggered on
@@ -3466,6 +4023,21 @@ public class PinotLLCRealtimeSegmentManagerTest {
       _beforeCommitIdealStateUpdate.run();
     }
 
+    /// Like the production removal, which is fenced against concurrent updates, only removes the segments that are
+    /// IN_PROGRESS and not in the IdealState when they are removed.
+    @Override
+    void removeUnusedNewSegmentsZKMetadata(String realtimeTableName, Set<String> segmentNames) {
+      _beforeRemovingUnusedNewSegments.run();
+      for (String segmentName : segmentNames) {
+        SegmentZKMetadata segmentZKMetadata = _segmentZKMetadataMap.get(segmentName);
+        if (segmentZKMetadata != null && segmentZKMetadata.getStatus() == Status.IN_PROGRESS
+            && !_idealState.getRecord().getMapFields().containsKey(segmentName)) {
+          _segmentZKMetadataMap.remove(segmentName);
+          _segmentZKMetadataVersionMap.remove(segmentName);
+        }
+      }
+    }
+
     @Override
     public IdealState getIdealState(String realtimeTableName) {
       return _idealState;
@@ -3493,7 +4065,7 @@ public class PinotLLCRealtimeSegmentManagerTest {
           committingSegmentInstanceStateMap != null && committingSegmentInstanceStateMap.containsValue(
               SegmentStateModel.CONSUMING), "Failed to find instance in CONSUMING state in IdealState for segment: %s",
           committingSegmentName);
-      updateInstanceStatesForNewConsumingSegment(_idealState.getRecord().getMapFields(), committingSegmentName,
+      updateInstanceStatesForNewConsumingSegment(_idealState, committingSegmentName,
           isTablePaused(_idealState) || isTopicPaused(_idealState, committingSegmentName) ? null : newSegmentName,
           segmentAssignment, instancePartitionsMap);
       if (_numAppliedButFailedIdealStateUpdates > 0) {

@@ -29,23 +29,27 @@ import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.CharArraySet;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.ConcurrentMergeScheduler;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LogByteSizeMergePolicy;
-import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.NRTCachingDirectory;
+import org.apache.lucene.util.IOUtils;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.LuceneNRTCachingMergePolicy;
 import org.apache.pinot.segment.local.segment.index.text.AbstractTextIndexCreator;
+import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
 import org.apache.pinot.segment.local.segment.store.TextIndexUtils;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.IndexCreationContext;
 import org.apache.pinot.segment.spi.index.TextIndexConfig;
+import org.apache.pinot.segment.spi.index.TextIndexConfig.DocIdTranslatorMode;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
 import org.slf4j.Logger;
@@ -55,9 +59,22 @@ import org.slf4j.LoggerFactory;
 /// This is used to create Lucene based text index.
 /// Used for both offline from [org.apache.pinot.segment.local.segment.creator.impl.SegmentColumnarIndexCreator]
 /// and realtime from [org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLuceneTextIndex]
+///
+/// Each document takes the next doc id. A document Lucene rejects, for a term longer than it allows or because the
+/// analyzer fails on one of its values, is replaced by a document that holds only its doc id and no text, so it still
+/// has one live Lucene document and the documents after it keep their doc ids. A consuming index (`commit` false) then
+/// rethrows the failure for the segment to record. An immutable index logs it and builds on, as the segment keeps the
+/// row, unless the failure is transient, such as an I/O failure in the analyzer: another build can then index the text.
+/// Any other failure to add a document is rethrown.
 public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
   private static final Logger LOGGER = LoggerFactory.getLogger(LuceneTextIndexCreator.class);
-  public static final String LUCENE_INDEX_DOC_ID_COLUMN_NAME = "DocID";
+  /// Stored Pinot document ID used by mutable and legacy immutable indexes.
+  /// Also the alternate numeric doc-values field when the TEXT column is named "PinotDocID".
+  public static final String PINOT_DOC_ID_STORED_FIELD_NAME = "DocID";
+
+  /// Preferred numeric doc-values field holding the Pinot document ID in freshly built immutable indexes.
+  /// Used to build the Lucene-to-Pinot mapping; omitted for per-row indexes explicitly configured with Skip.
+  public static final String PINOT_DOC_ID_DOC_VALUES_FIELD_NAME = "PinotDocID";
 
   private final String _textColumn;
   private final boolean _commitOnClose;
@@ -65,7 +82,11 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
   private final File _segmentDirectory;
   private final TextIndexConfig _config;
   private final File _indexFile;
+  private final LuceneIndexingAnalyzer _indexingAnalyzer;
   private final boolean _reuseMutableIndex;
+  // When true, the index is built over the column dictionary (one document per distinct value, fed via add(String)),
+  // so the per-row IndexCreator entry points (add(Object, int) / add(Object[], int[])) are no-ops.
+  private final boolean _buildOnDictionary;
   private Directory _indexDirectory;
   private IndexWriter _indexWriter;
   private int _nextDocId = 0;
@@ -89,7 +110,7 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
   ///               been added), false if index should not be committed
   /// @param realtimeConversion index creator should create an index using the realtime segment
   /// @param consumerDir consumer dir containing the realtime index, used when realtimeConversion and commit is true
-  /// @param immutableToMutableIdMap immutableToMutableIdMap from segment conversion
+  /// @param mutableToImmutableDocIdMap mutableToImmutableDocIdMap from segment conversion
   /// @param combineAndCleanupFiles true if files should be combined and text index directory should be removed
   /// Note on commit:
   ///               Once [org.apache.pinot.segment.local.segment.creator.impl.SegmentColumnarIndexCreator]
@@ -108,13 +129,17 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
   ///               to offline), we close this lucene index writer to release resources but don't commit.
   /// @param config the text index config
   public LuceneTextIndexCreator(String column, File segmentIndexDir, boolean commit, boolean realtimeConversion,
-      @Nullable File consumerDir, boolean mutableSegmentCompacted, @Nullable int[] immutableToMutableIdMap,
+      @Nullable File consumerDir, boolean mutableSegmentCompacted, @Nullable int[] mutableToImmutableDocIdMap,
       boolean combineAndCleanupFiles, TextIndexConfig config) {
     _textColumn = column;
     _commitOnClose = commit;
     _combineAndCleanupFiles = combineAndCleanupFiles;
     _segmentDirectory = segmentIndexDir;
     _config = config;
+    // Dictionary-based indexing only applies to immutable segments (commit == true): offline creation and the
+    // realtime-to-offline conversion. A consuming (mutable) segment has no immutable dictionary, so it always builds
+    // the per-row index regardless of the flag.
+    _buildOnDictionary = config.isBuildOnDictionary() && commit;
     String luceneAnalyzerClass = config.getLuceneAnalyzerClass();
     try {
       // segment generation is always in V1 and later we convert (as part of post creation processing)
@@ -126,11 +151,15 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
         TextIndexUtils.writeConfigToPropertiesFile(_indexFile, config);
       }
 
-      Analyzer luceneAnalyzer = TextIndexUtils.getAnalyzer(config);
-      IndexWriterConfig indexWriterConfig = new IndexWriterConfig(luceneAnalyzer);
+      _indexingAnalyzer = new LuceneIndexingAnalyzer(TextIndexUtils.getAnalyzer(config));
+      IndexWriterConfig indexWriterConfig = new IndexWriterConfig(_indexingAnalyzer);
       indexWriterConfig.setRAMBufferSizeMB(config.getLuceneMaxBufferSizeMB());
       indexWriterConfig.setCommitOnClose(commit);
       indexWriterConfig.setUseCompoundFile(config.isLuceneUseCompoundFile());
+      // Preserve merge I/O throttling, which Lucene 10 disables by default.
+      ConcurrentMergeScheduler mergeScheduler = new ConcurrentMergeScheduler();
+      mergeScheduler.enableAutoIOThrottle();
+      indexWriterConfig.setMergeScheduler(mergeScheduler);
 
       // Also, for the realtime segment, we set the OpenMode to CREATE to ensure that any existing artifacts
       // will be overwritten. This is necessary because the realtime segment can be created multiple times
@@ -145,11 +174,14 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
       // 1. Not the realtime index, i.e. commit is set to true
       // 2. Happens during realtime segment conversion
       // 3. Mutable segment not compacted
-      _reuseMutableIndex = config.isReuseMutableIndex() && commit && realtimeConversion && !mutableSegmentCompacted;
+      // 4. Not a dictionary-based index: the mutable index is per-row, so a dictionary-based immutable index must be
+      //    rebuilt from the sealed dictionary rather than reusing the mutable index.
+      _reuseMutableIndex = config.isReuseMutableIndex() && commit && realtimeConversion && !mutableSegmentCompacted
+          && !_buildOnDictionary;
       if (_reuseMutableIndex) {
         LOGGER.info("Reusing the realtime lucene index for segment {} and column {}", segmentIndexDir, column);
         indexWriterConfig.setOpenMode(IndexWriterConfig.OpenMode.CREATE_OR_APPEND);
-        convertMutableSegment(segmentIndexDir, consumerDir, immutableToMutableIdMap, indexWriterConfig);
+        convertMutableSegment(segmentIndexDir, consumerDir, mutableToImmutableDocIdMap, indexWriterConfig);
         return;
       }
 
@@ -189,11 +221,11 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
   /// @param commit true if the index should be committed
   /// @param realtimeConversion index creator should create an index using the realtime segment
   /// @param consumerDir consumer dir containing the realtime index
-  /// @param immutableToMutableIdMap immutableToMutableIdMap from segment conversion
+  /// @param mutableToImmutableDocIdMap mutableToImmutableDocIdMap from segment conversion
   /// @param config the text index config
   public LuceneTextIndexCreator(String column, File segmentIndexDir, boolean commit, boolean realtimeConversion,
-      @Nullable File consumerDir, @Nullable int[] immutableToMutableIdMap, TextIndexConfig config) {
-    this(column, segmentIndexDir, commit, realtimeConversion, consumerDir, false, immutableToMutableIdMap, false,
+      @Nullable File consumerDir, @Nullable int[] mutableToImmutableDocIdMap, TextIndexConfig config) {
+    this(column, segmentIndexDir, commit, realtimeConversion, consumerDir, false, mutableToImmutableDocIdMap, false,
         config);
   }
 
@@ -205,6 +237,12 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
 
   public IndexWriter getIndexWriter() {
     return _indexWriter;
+  }
+
+  /// Returns the analyzer configured for the index, to analyze queries with. [#close] and [#abort] close it along with
+  /// the index writer.
+  public Analyzer getAnalyzer() {
+    return _indexingAnalyzer.getDelegate();
   }
 
   /// Copy the mutable lucene index files to create an immutable lucene index
@@ -237,15 +275,15 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
         indexWriter.commit();
         buildMappingFile(segmentIndexDir, _textColumn, destDirectory, mutableToImmutableDocIdMap);
       } catch (Exception e) {
-        throw new RuntimeException("Failed to build the mapping file during segment conversion: " + e);
+        throw new RuntimeException("Failed to build the mapping file during segment conversion", e);
       }
     } catch (IOException e) {
       throw new RuntimeException("Failed to convert the mutable lucene index: " + e);
     }
   }
 
-  /// Generate the mapping file from mutable Pinot docId (stored within the Lucene index) to immutable Pinot docId using
-  /// the mutableToImmutableDocIdMap from segment conversion
+  /// Build a mapping from final Lucene ids to Pinot ids, applying mutable-to-immutable remapping during conversion.
+  /// New immutable indexes persist either the mapping or a verified Skip setting for Pinot 1.4.0 and later readers.
   /// @param segmentIndexDir segment index directory
   /// @param column column name
   /// @param directory directory of the index
@@ -253,40 +291,49 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
   private void buildMappingFile(File segmentIndexDir, String column, Directory directory,
       @Nullable int[] mutableToImmutableDocIdMap)
       throws IOException {
-    IndexReader indexReader = DirectoryReader.open(directory);
-    IndexSearcher indexSearcher = new IndexSearcher(indexReader);
-
-    int numDocs = indexSearcher.getIndexReader().numDocs();
-    int length = Integer.BYTES * numDocs;
-    File docIdMappingFile = new File(SegmentDirectoryPaths.findSegmentDirectory(segmentIndexDir),
-        column + V1Constants.Indexes.LUCENE_TEXT_INDEX_DOCID_MAPPING_FILE_EXTENSION);
-    String desc = "Text index docId mapping buffer: " + column;
-    try (PinotDataBuffer buffer = PinotDataBuffer.mapFile(docIdMappingFile, /* readOnly */ false, 0, length,
-        ByteOrder.LITTLE_ENDIAN, desc)) {
-      try {
-        // If immutableToMutableIdMap is null, then docIds should not change between the mutable and immutable segments.
-        // Therefore, the mapping file can be built without doing an additional docId conversion
-        if (mutableToImmutableDocIdMap == null) {
-          for (int i = 0; i < numDocs; i++) {
-            Document document = indexSearcher.storedFields().document(i);
-            int pinotDocId = Integer.parseInt(document.get(LuceneTextIndexCreator.LUCENE_INDEX_DOC_ID_COLUMN_NAME));
-            buffer.putInt(i * Integer.BYTES, pinotDocId);
-          }
-        } else {
-          for (int i = 0; i < numDocs; i++) {
-            Document document = indexSearcher.storedFields().document(i);
-            int mutableDocId = Integer.parseInt(document.get(LuceneTextIndexCreator.LUCENE_INDEX_DOC_ID_COLUMN_NAME));
-            int immutableDocId = mutableToImmutableDocIdMap[mutableDocId];
-            buffer.putInt(i * Integer.BYTES, immutableDocId);
-          }
-        }
+    if (!_buildOnDictionary && _config.getDocIdTranslatorMode() == DocIdTranslatorMode.Skip) {
+      return;
+    }
+    try (IndexReader indexReader = DirectoryReader.open(directory)) {
+      int numDocs = indexReader.numDocs();
+      int length = Integer.BYTES * numDocs;
+      File docIdMappingFile = new File(SegmentDirectoryPaths.findSegmentDirectory(segmentIndexDir),
+          column + V1Constants.Indexes.LUCENE_TEXT_INDEX_DOCID_MAPPING_FILE_EXTENSION);
+      String desc = "Text index docId mapping buffer: " + column;
+      boolean isIdentityMapping;
+      try (PinotDataBuffer buffer = PinotDataBuffer.mapFile(docIdMappingFile, /* readOnly */ false, 0, length,
+          ByteOrder.LITTLE_ENDIAN, desc)) {
+        isIdentityMapping = TextIndexUtils.fillDocIdMapping(indexReader, buffer, numDocs, mutableToImmutableDocIdMap);
       } catch (Exception e) {
         throw new RuntimeException(
             "Caught exception while building mutable to immutable doc id mapping for text index column: " + column, e);
       }
-    } finally {
-      indexReader.close();
+      if (!_reuseMutableIndex || _config.getDocIdTranslatorMode() == DocIdTranslatorMode.TryOptimize) {
+        if (isIdentityMapping) {
+          FileUtils.delete(docIdMappingFile);
+        }
+        DocIdTranslatorMode mode = isIdentityMapping ? DocIdTranslatorMode.Skip : DocIdTranslatorMode.Default;
+        TextIndexConfig newConfig = new TextIndexConfigBuilder(_config).withDocIdTranslatorMode(mode.name()).build();
+        TextIndexUtils.writeConfigToPropertiesFile(_indexFile, newConfig);
+      }
     }
+  }
+
+  @Override
+  public void add(Object value, int dictId) {
+    // In dictionary mode the index is built once from the dictionary (via add(String)); ignore the per-row callbacks.
+    if (_buildOnDictionary) {
+      return;
+    }
+    super.add(value, dictId);
+  }
+
+  @Override
+  public void add(Object[] values, @Nullable int[] dictIds) {
+    if (_buildOnDictionary) {
+      return;
+    }
+    super.add(values, dictIds);
   }
 
   @Override
@@ -296,14 +343,14 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
     }
 
     // text index on SV column
+    int docId = _nextDocId++;
     Document docToIndex = new Document();
     docToIndex.add(new TextField(_textColumn, document, Field.Store.NO));
-    docToIndex.add(new StoredField(LUCENE_INDEX_DOC_ID_COLUMN_NAME, _nextDocId++));
+    addDocIdFields(docToIndex, docId);
     try {
       _indexWriter.addDocument(docToIndex);
     } catch (Exception e) {
-      throw new RuntimeException(
-          "Caught exception while adding a new document to the Lucene index for column: " + _textColumn, e);
+      handleAddFailure(docId, e);
     }
   }
 
@@ -313,6 +360,7 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
       return; // no-op
     }
 
+    int docId = _nextDocId++;
     Document docToIndex = new Document();
 
     // Whenever multiple fields with the same name appear in one document, both the
@@ -321,13 +369,49 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
     for (int i = 0; i < length; i++) {
       docToIndex.add(new TextField(_textColumn, documents[i], Field.Store.NO));
     }
-    docToIndex.add(new StoredField(LUCENE_INDEX_DOC_ID_COLUMN_NAME, _nextDocId++));
+    addDocIdFields(docToIndex, docId);
 
     try {
       _indexWriter.addDocument(docToIndex);
     } catch (Exception e) {
-      throw new RuntimeException(
-          "Caught exception while adding a new document to the Lucene index for column: " + _textColumn, e);
+      handleAddFailure(docId, e);
+    }
+  }
+
+  /// Handles a failure to add the document with `docId`. When Lucene rejected the document, adds one that holds only
+  /// `docId` in its place, and returns if an immutable index can build on without the text. Rethrows the failure in all
+  /// other cases. A failure that is not a rejection adds nothing, as Lucene can also fail after adding the document.
+  private void handleAddFailure(int docId, Exception failure) {
+    String errorMessage =
+        "Caught exception while adding document: " + docId + " to the Lucene index for column: " + _textColumn;
+    if (!LuceneIndexingAnalyzer.isRejectedDocument(failure)) {
+      throw new RuntimeException(errorMessage, failure);
+    }
+    Document placeholder = new Document();
+    addDocIdFields(placeholder, docId);
+    try {
+      _indexWriter.addDocument(placeholder);
+    } catch (Exception e) {
+      failure.addSuppressed(e);
+      throw new RuntimeException(errorMessage, failure);
+    }
+    if (!_commitOnClose || LuceneIndexingAnalyzer.isTransientFailure(failure)) {
+      throw new RuntimeException(errorMessage, failure);
+    }
+    LOGGER.warn("{}, added a document without text in its place", errorMessage, failure);
+  }
+
+  private void addDocIdFields(Document document, int docId) {
+    if (!_commitOnClose) {
+      // Mutable indexes retain the stored field for existing readers and segment conversion.
+      document.add(new StoredField(PINOT_DOC_ID_STORED_FIELD_NAME, docId));
+    } else if (_buildOnDictionary || _config.getDocIdTranslatorMode() != DocIdTranslatorMode.Skip) {
+      // Dictionary IDs must survive Lucene merges even when the per-row translator is configured with Skip.
+      // Avoid sharing the numeric field with the TEXT column, including empty multi-value documents.
+      String fieldName = _textColumn.equals(PINOT_DOC_ID_DOC_VALUES_FIELD_NAME)
+          ? PINOT_DOC_ID_STORED_FIELD_NAME
+          : PINOT_DOC_ID_DOC_VALUES_FIELD_NAME;
+      document.add(new NumericDocValuesField(fieldName, docId));
     }
   }
 
@@ -399,6 +483,14 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
     }
   }
 
+  /// Discards an incomplete build without committing the writer or publishing a combined index file.
+  public void abort()
+      throws IOException {
+    if (!_reuseMutableIndex) {
+      IOUtils.close(_indexWriter::rollback, _indexDirectory, _indexingAnalyzer);
+    }
+  }
+
   @Override
   public void close()
       throws IOException {
@@ -408,22 +500,15 @@ public class LuceneTextIndexCreator extends AbstractTextIndexCreator {
     try {
       // based on the commit flag set in IndexWriterConfig, this will decide to commit or not
       _indexWriter.close();
-      // Build docIdMapping file if storeInSegmentFile is true
-      // This allows the mapping file to be available during read without building it on-the-fly
-      if (_config.isStoreInSegmentFile()) {
-        //Check if mapping file already exists
-        File mappingFile = new File(SegmentDirectoryPaths.findSegmentDirectory(_segmentDirectory),
-            _textColumn + V1Constants.Indexes.LUCENE_TEXT_INDEX_DOCID_MAPPING_FILE_EXTENSION);
-        if (!mappingFile.exists()) {
-          LOGGER.info("lucene doc IdMapping file doesn't exists for column: {},  building mapping file", _textColumn);
-          // Build the docId mapping file so it's available during segment load
-          buildMappingFile(_segmentDirectory, _textColumn, _indexDirectory, null);
-        }
+      if (_commitOnClose) {
+        // Older readers require the final mapping or verified Skip setting when the stored DocID is absent.
+        buildMappingFile(_segmentDirectory, _textColumn, _indexDirectory, null);
       }
       _indexDirectory.close();
     } catch (Exception e) {
       throw new RuntimeException("Caught exception while closing the Lucene index for column: " + _textColumn, e);
     } finally {
+      _indexingAnalyzer.close();
       // remove leftover write.lock file, as well as artifacts from .commit() being called on the realtime index
       if (!_commitOnClose) {
         FileUtils.deleteQuietly(_indexFile);

@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -51,6 +52,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -91,10 +93,15 @@ import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.datamodel.serializer.ZNRecordSerializer;
 import org.apache.helix.zookeeper.impl.client.ZkClient;
+import org.apache.helix.zookeeper.zkclient.exception.ZkBadVersionException;
+import org.apache.helix.zookeeper.zkclient.exception.ZkException;
+import org.apache.helix.zookeeper.zkclient.exception.ZkNoNodeException;
 import org.apache.pinot.common.assignment.InstanceAssignmentConfigUtils;
 import org.apache.pinot.common.assignment.InstancePartitions;
 import org.apache.pinot.common.assignment.InstancePartitionsUtils;
+import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
 import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.config.provider.ZkTableCache;
 import org.apache.pinot.common.exception.InvalidConfigException;
@@ -102,6 +109,7 @@ import org.apache.pinot.common.exception.SchemaAlreadyExistsException;
 import org.apache.pinot.common.exception.SchemaBackwardIncompatibleException;
 import org.apache.pinot.common.exception.SchemaNotFoundException;
 import org.apache.pinot.common.exception.TableConfigBackwardIncompatibleException;
+import org.apache.pinot.common.exception.TableConfigVersionMismatchException;
 import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.lineage.LineageEntry;
 import org.apache.pinot.common.lineage.LineageEntryState;
@@ -137,6 +145,8 @@ import org.apache.pinot.common.utils.LogicalTableConfigUtils;
 import org.apache.pinot.common.utils.ZkStarter;
 import org.apache.pinot.common.utils.config.AccessControlUserConfigUtils;
 import org.apache.pinot.common.utils.config.InstanceUtils;
+import org.apache.pinot.common.utils.config.SchemaSerDeUtils;
+import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
 import org.apache.pinot.common.utils.config.TagNameUtils;
 import org.apache.pinot.common.utils.config.TierConfigUtils;
 import org.apache.pinot.common.utils.helix.HelixHelper;
@@ -211,6 +221,10 @@ import org.apache.pinot.spi.utils.TimeUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.spi.utils.retry.RetryPolicies;
 import org.apache.pinot.spi.utils.retry.RetryPolicy;
+import org.apache.pinot.sql.ddl.compile.DdlCompiler;
+import org.apache.pinot.sql.ddl.compile.MaterializedViewDdlHandler;
+import org.apache.zookeeper.KeeperException;
+import org.apache.zookeeper.Op;
 import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -221,6 +235,7 @@ public class PinotHelixResourceManager {
   private static final long CACHE_ENTRY_EXPIRE_TIME_HOURS = 6L;
   private static final RetryPolicy DEFAULT_RETRY_POLICY = RetryPolicies.exponentialBackoffRetryPolicy(5, 1000L, 2.0f);
   private static final int DEFAULT_SEGMENT_LINEAGE_UPDATE_NUM_RETRY = 5;
+  private static final int MAX_SEGMENT_ZK_METADATA_REMOVAL_ATTEMPTS = 5;
   public static final String APPEND = "APPEND";
   private static final int DEFAULT_LINEAGE_UPDATER_LOCKERS_SIZE = 500;
   private static final String API_REQUEST_ID_PREFIX = "api-";
@@ -419,7 +434,7 @@ public class PinotHelixResourceManager {
   protected SegmentDeletionManager createSegmentDeletionManager(String dataDir, HelixAdmin helixAdmin,
       String helixClusterName, ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays) {
     return new SegmentDeletionManager(dataDir, helixAdmin, helixClusterName, propertyStore,
-        deletedSegmentsRetentionInDays);
+        deletedSegmentsRetentionInDays, _controllerConf != null && _controllerConf.isDeletedSegmentsPreserveMetadata());
   }
 
   /// Get the Helix manager.
@@ -624,29 +639,34 @@ public class PinotHelixResourceManager {
 
     InstanceConfigValidatorRegistry.validate(newInstance);
 
-    // Asymmetric preservation of the operational `queriesDisabled` flag managed by
-    // PUT /instances/{name}/state?state=QUERIES_DISABLE|QUERIES_ENABLE (see #setQueriesDisabled):
-    //   - body=true  -> set true (legacy path; explicit operator intent in this request).
-    //   - body=false -> if live==true, preserve true (the clobber case: a generic update to
-    //                   host/tags/ports must NOT silently re-route queries to a server an
-    //                   operator has explicitly removed from routing).
-    //   - body=false + live!=true -> leave as is (no-op / cleared).
-    boolean liveQueriesDisabled =
-        Boolean.parseBoolean(instanceConfig.getRecord().getSimpleField(CommonConstants.Helix.QUERIES_DISABLED));
-
     List<String> newTags = newInstance.getTags();
     List<String> oldTags = instanceConfig.getTags();
-    InstanceUtils.updateHelixInstanceConfig(instanceConfig, newInstance);
-    // If the live record had queriesDisabled=true but the request body defaulted it to false,
-    // restore the operational flag so it survives a request-body-driven update.
-    if (liveQueriesDisabled && !newInstance.isQueriesDisabled()) {
-      instanceConfig.getRecord().setSimpleField(CommonConstants.Helix.QUERIES_DISABLED, Boolean.TRUE.toString());
+    // Apply request-owned fields to the latest Helix record. A participant can update its
+    // own fields (for example pinotVersion and capabilities) after the read above but before
+    // this write. A full-record setProperty would overwrite those newer values; updateProperty
+    // runs this updater against the current record and preserves fields not changed here.
+    AtomicBoolean preservedQueriesDisabled = new AtomicBoolean();
+    boolean updated = _helixDataAccessor.updateProperty(_keyBuilder.instanceConfig(instanceId), record -> {
+      InstanceConfig currentConfig = new InstanceConfig(record);
+      boolean liveQueriesDisabled =
+          Boolean.parseBoolean(record.getSimpleField(CommonConstants.Helix.QUERIES_DISABLED));
+      InstanceUtils.updateHelixInstanceConfig(currentConfig, newInstance);
+      // Preserve the operator-controlled flag when the request body supplies its default false.
+      // An explicit true in the request remains supported for the legacy update path.
+      boolean shouldPreserveQueriesDisabled = liveQueriesDisabled && !newInstance.isQueriesDisabled();
+      if (shouldPreserveQueriesDisabled) {
+        currentConfig.getRecord().setSimpleField(CommonConstants.Helix.QUERIES_DISABLED, Boolean.TRUE.toString());
+      }
+      preservedQueriesDisabled.set(shouldPreserveQueriesDisabled);
+      return currentConfig.getRecord();
+    }, instanceConfig);
+    if (!updated) {
+      throw new RuntimeException("Failed to update instance config for instance: " + instanceId);
+    }
+    if (preservedQueriesDisabled.get()) {
       LOGGER.warn("Ignoring request body's queriesDisabled=false for instance: {} because the live config has "
               + "queriesDisabled=true; use PUT /instances/{}/state?state=QUERIES_ENABLE to clear the flag.", instanceId,
           instanceId);
-    }
-    if (!_helixDataAccessor.setProperty(_keyBuilder.instanceConfig(instanceId), instanceConfig)) {
-      throw new RuntimeException("Failed to set instance config for instance: " + instanceId);
     }
 
     // Update broker resource if necessary
@@ -951,10 +971,12 @@ public class PinotHelixResourceManager {
   /// tolerate a single broken znode without aborting.
   private boolean isMaterializedViewResource(String tableNameWithType) {
     try {
-      TableConfig tableConfig = ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
+      TableConfig tableConfig =
+          ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType, false, false);
       return tableConfig != null && tableConfig.isMaterializedView();
     } catch (Exception e) {
-      LOGGER.warn("Failed to read TableConfig for {} while filtering MVs; treating as non-MV", tableNameWithType, e);
+      LOGGER.warn("Failed to read TableConfig for {} while filtering MVs; treating as non-MV ({})",
+          tableNameWithType, e.getClass().getName());
       return false;
     }
   }
@@ -1521,6 +1543,10 @@ public class PinotHelixResourceManager {
           }
         }
       }
+      // The instances of the partition assignment are in use although they might host no segment
+      if (CollectionUtils.containsAny(taggedInstances, PartitionAssignmentUtils.getAllInstances(tableIdealState))) {
+        return false;
+      }
     }
     return true;
   }
@@ -1703,7 +1729,7 @@ public class PinotHelixResourceManager {
     if (oldSchema != null) {
       // Update existing schema
       if (override) {
-        updateSchema(schema, oldSchema, force);
+        persistSchemaUpdate(schema, oldSchema, force);
         refreshTablesUsingSchema(schemaName);
       } else {
         throw new SchemaAlreadyExistsException("Schema: " + schemaName + " already exists");
@@ -1736,7 +1762,12 @@ public class PinotHelixResourceManager {
       throw new SchemaNotFoundException("Schema: " + schemaName + " does not exist");
     }
 
-    updateSchema(schema, oldSchema, forceTableSchemaUpdate);
+    persistSchemaUpdate(schema, oldSchema, forceTableSchemaUpdate);
+    refreshSchema(schemaName, reload);
+  }
+
+  private void refreshSchema(String schemaName, boolean reload)
+      throws TableNotFoundException {
     if (reload) {
       reloadTablesUsingSchema(schemaName);
     } else {
@@ -1780,16 +1811,31 @@ public class PinotHelixResourceManager {
 
   /// Helper method to update the schema, or throw SchemaBackwardIncompatibleException when the new schema is not
   /// backward-compatible with the existing schema.
-  private void updateSchema(Schema schema, Schema oldSchema, boolean forceTableSchemaUpdate)
+  private void persistSchemaUpdate(Schema schema, Schema oldSchema, boolean forceTableSchemaUpdate)
+      throws SchemaBackwardIncompatibleException {
+    if (!prepareSchemaUpdate(schema, oldSchema, forceTableSchemaUpdate)) {
+      return;
+    }
+    ZKMetadataProvider.setSchema(_propertyStore, schema);
+    LOGGER.info("Updated schema: {}", schema.getSchemaName());
+  }
+
+  /// Applies compatibility-preserving normalization and validates an update without writing it.
+  ///
+  /// @return true when the schema differs from the stored schema and must be written
+  private boolean prepareSchemaUpdate(Schema schema, Schema oldSchema, boolean forceTableSchemaUpdate)
       throws SchemaBackwardIncompatibleException {
     String schemaName = schema.getSchemaName();
     schema.updateBooleanFieldsIfNeeded(oldSchema);
     if (schema.equals(oldSchema)) {
       LOGGER.info("New schema: {} is the same as the existing schema, not updating it", schemaName);
-      return;
+      return false;
     }
 
-    boolean isBackwardCompatible = schema.isBackwardCompatibleWith(oldSchema);
+    // Query names that stop resolving, or resolve to another column, break queries as dropping a column does
+    List<String> changedQueryNames =
+        ColumnNameResolver.getChangedQueryNames(oldSchema, schema, getTableCache().isIgnoreCase());
+    boolean isBackwardCompatible = schema.isBackwardCompatibleWith(oldSchema) && changedQueryNames.isEmpty();
     if (!isBackwardCompatible) {
       if (forceTableSchemaUpdate) {
         LOGGER.warn("Force updated schema: {} which is backward incompatible with the existing schema", oldSchema);
@@ -1847,11 +1893,18 @@ public class PinotHelixResourceManager {
           errorMsg.append("\n- Incompatible field specifications: ").append(incompatibleFields);
         }
 
+        if (!changedQueryNames.isEmpty()) {
+          errorMsg.append("\n- Query names that no longer resolve to the same column (column name mode: ")
+              .append(oldSchema.getColumnNameMode()).append(" -> ").append(schema.getColumnNameMode()).append("): ")
+              .append(changedQueryNames);
+        }
+
         // Add suggestions
         errorMsg.append("\n\nSuggestions to fix:");
         errorMsg.append("\n1. Ensure all columns from the existing schema are retained in the new schema");
         errorMsg.append("\n2. Do not change the data type or field type of existing columns");
-        errorMsg.append("\n3. Do not change primary key columns");
+        errorMsg.append("\n3. Do not change primary key columns, and do not remove or move aliases used as query "
+            + "names");
         errorMsg.append("\n4. New columns should be added as optional fields with default values");
         errorMsg.append("\n5. If you must make breaking changes, consider creating a new schema version or use "
             + "force=true (use with caution)");
@@ -1859,8 +1912,7 @@ public class PinotHelixResourceManager {
         throw new SchemaBackwardIncompatibleException(errorMsg.toString());
       }
     }
-    ZKMetadataProvider.setSchema(_propertyStore, schema);
-    LOGGER.info("Updated schema: {}", schemaName);
+    return true;
   }
 
   /// Deletes the given schema. Returns `true` when schema exists, `false` when schema does not exist.
@@ -1879,6 +1931,14 @@ public class PinotHelixResourceManager {
   @Nullable
   public Schema getSchema(String schemaName) {
     return ZKMetadataProvider.getSchema(_propertyStore, schemaName);
+  }
+
+  /// Get the schema and ZK version from one read.
+  ///
+  /// @return a pair of schema and current version, or null if the schema does not exist
+  @Nullable
+  public Pair<Schema, Integer> getSchemaWithVersion(String schemaName) {
+    return ZKMetadataProvider.getSchemaWithVersion(_propertyStore, schemaName);
   }
 
   @Nullable
@@ -1993,29 +2053,25 @@ public class PinotHelixResourceManager {
   /// @throws TableAlreadyExistsException if the table already exists
   public void addTable(TableConfig tableConfig, List<StreamMetadata> streamMetadataList)
       throws IOException {
+    validateTableAddition(tableConfig, streamMetadataList);
+    String tableNameWithType = tableConfig.getTableName();
+    LOGGER.info("Adding table {}: Creating table config in the property store", tableNameWithType);
+    if (!ZKMetadataProvider.createTableConfig(_propertyStore, tableConfig)) {
+      throw new RuntimeException("Failed to create table config for table: " + tableNameWithType);
+    }
+    finishAddingTable(tableConfig, streamMetadataList);
+  }
+
+  private void validateTableAddition(TableConfig tableConfig, List<StreamMetadata> streamMetadataList) {
     String tableNameWithType = tableConfig.getTableName();
     LOGGER.info("Adding table {}: Start", tableNameWithType);
     if (streamMetadataList != null && !streamMetadataList.isEmpty()) {
       LOGGER.info("Adding table {} with {} stream metadata entries", tableNameWithType, streamMetadataList.size());
     }
 
-    if (getTableConfig(tableNameWithType) != null) {
-      throw new TableAlreadyExistsException("Table config for " + tableNameWithType
-          + " already exists. If this is unexpected, try deleting the table to remove all metadata associated"
-          + " with it before attempting to recreate.");
-    }
-
+    checkTableCreationConflicts(tableConfig);
     String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
-    if (ZKMetadataProvider.isLogicalTableExists(_propertyStore, rawTableName)) {
-      throw new TableAlreadyExistsException(
-          "Logical table '" + rawTableName + "' already exists. Please use a different name for the physical table.");
-    }
-    if (_helixAdmin.getResourceExternalView(_helixClusterName, tableNameWithType) != null) {
-      throw new TableAlreadyExistsException("External view for " + tableNameWithType
-          + " still exists. If the table is just deleted, please wait for the clean up to finish before recreating it. "
-          + "If the external view is not removed after a long time, try restarting the servers showing up in the "
-          + "external view");
-    }
+    TableType tableType = tableConfig.getTableType();
 
     LOGGER.info("Adding table {}: Validate table configs", tableNameWithType);
     validateTableTenantConfig(tableConfig);
@@ -2025,22 +2081,20 @@ public class PinotHelixResourceManager {
 
     LOGGER.info("Adding table {}: Successfully validated added table", tableNameWithType);
 
-    IdealState idealState =
-        PinotTableIdealStateBuilder.buildEmptyIdealStateFor(tableNameWithType, tableConfig.getReplication());
-    TableType tableType = tableConfig.getTableType();
     // Ensure that table is not created if schema is not present
     if (ZKMetadataProvider.getSchema(_propertyStore, rawTableName) == null) {
       throw new InvalidTableConfigException("No schema defined for table: " + tableNameWithType);
     }
     Preconditions.checkState(tableType == TableType.OFFLINE || tableType == TableType.REALTIME,
         "Invalid table type: %s", tableType);
+  }
 
-    // Add table config
-    LOGGER.info("Adding table {}: Creating table config in the property store", tableNameWithType);
-    if (!ZKMetadataProvider.createTableConfig(_propertyStore, tableConfig)) {
-      throw new RuntimeException("Failed to create table config for table: " + tableNameWithType);
-    }
-
+  private void finishAddingTable(TableConfig tableConfig, List<StreamMetadata> streamMetadataList)
+      throws IOException {
+    String tableNameWithType = tableConfig.getTableName();
+    TableType tableType = tableConfig.getTableType();
+    IdealState idealState =
+        PinotTableIdealStateBuilder.buildEmptyIdealStateFor(tableNameWithType, tableConfig.getReplication());
     try {
       // Read table config from ZK to ensure we get consistent view across all APIs (e.g. environment variables applied,
       // unknown fields dropped)
@@ -2082,9 +2136,50 @@ public class PinotHelixResourceManager {
     // ZK glitch must not undo a successfully created table, and the notify fallback path
     // remains correct because every MV that reaches this method has already passed
     // `MaterializedViewAnalyzer.analyze` (single-FROM, simple-name source).
+    // Runtime MV metadata is consumed by broker rewriting and must describe the same resolved SQL used to populate
+    // the view. Display endpoints independently source and redact the unresolved TableConfig.
     persistMaterializedViewDefinitionMetadataBestEffort(tableConfig);
     notifyMaterializedViewConsistencyManagerForTableCreate(tableConfig);
     LOGGER.info("Adding table {}: Successfully added table", tableNameWithType);
+  }
+
+  /// Checks for existing metadata or shared names that conflict with creating the table.
+  /// @throws TableAlreadyExistsException if the table cannot be created because of a conflict
+  public void checkTableCreationConflicts(TableConfig tableConfig) {
+    String tableNameWithType = tableConfig.getTableName();
+    if (getTableConfig(tableNameWithType) != null) {
+      throw new TableAlreadyExistsException("Table config for " + tableNameWithType
+          + " already exists. If this is unexpected, try deleting the table to remove all metadata associated"
+          + " with it before attempting to recreate.");
+    }
+
+    String rawTableName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    if (ZKMetadataProvider.isLogicalTableExists(_propertyStore, rawTableName)) {
+      throw new TableAlreadyExistsException(
+          "Logical table '" + rawTableName + "' already exists. Please use a different name for the physical table.");
+    }
+    // The OFFLINE and REALTIME variants share segment storage under the raw table name.
+    if (TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
+      String offlineTableName = rawTableName + "_" + TableType.OFFLINE;
+      TableConfig offlineConfig = getTableConfig(offlineTableName);
+      String definitionPath = ZKMetadataProvider.constructPropertyStorePathForMaterializedViewDefinition(
+          offlineTableName);
+      if ((offlineConfig != null && offlineConfig.isMaterializedView())
+          || _propertyStore.exists(definitionPath, AccessOption.PERSISTENT)) {
+        throw new TableAlreadyExistsException(
+            "A materialized view already uses the REALTIME table name '" + rawTableName + "'.");
+      }
+    } else if (tableConfig.isMaterializedView()
+        && getTableConfig(rawTableName + "_" + TableType.REALTIME) != null) {
+      throw new TableAlreadyExistsException(
+          "A REALTIME table already uses the materialized view name '" + rawTableName + "'.");
+    }
+    if (_helixAdmin.getResourceExternalView(_helixClusterName, tableNameWithType) != null) {
+      throw new TableAlreadyExistsException("External view for " + tableNameWithType
+          + " still exists. If the table is just deleted, please wait for the clean up to finish before recreating it. "
+          + "If the external view is not removed after a long time, try restarting the servers showing up in the "
+          + "external view");
+    }
   }
 
   /// Adds a logical table.
@@ -2278,12 +2373,101 @@ public class PinotHelixResourceManager {
     }
   }
 
+  /// Removes the ZK metadata of the given segments that are IN_PROGRESS and not in the IdealState of the table, i.e.
+  /// new consuming segments that were not added to the IdealState, and returns the segments whose ZK metadata was
+  /// removed.
+  ///
+  /// The removal is submitted in one ZK `multi()` transaction with version-checked deletes of the segment ZK metadata
+  /// read here, and a version-checked write of the unchanged IdealState:
+  /// - An IdealState update that read the IdealState before the transaction fails its version check. An updater that
+  ///   reads the segment ZK metadata again when it retries, like the one of RealtimeSegmentValidationManager, then no
+  ///   longer finds the removed segments.
+  /// - If the IdealState, or the ZK metadata of one of the segments, is updated after it was read here, the transaction
+  ///   fails and is retried.
+  ///
+  /// The data versions cannot tell a segment ZK metadata deleted and recreated with the same name since it was read,
+  /// e.g. by an upload under the same name, from the one that was read. As the IdealState is outside the property
+  /// store, the transaction uses the multi-write ZkClient directly instead of [ZkMultiWriteBuilder].
+  public Set<String> removeInProgressSegmentsZKMetadataNotInIdealState(String tableNameWithType,
+      Collection<String> segmentNames) {
+    return removeInProgressSegmentsZKMetadataNotInIdealState(tableNameWithType, segmentNames, () -> {
+    });
+  }
+
+  /// @param afterRead Runs after reading the IdealState and the segment ZK metadata, before removing it
+  @VisibleForTesting
+  Set<String> removeInProgressSegmentsZKMetadataNotInIdealState(String tableNameWithType,
+      Collection<String> segmentNames, Runnable afterRead) {
+    ZkClient zkClient = getOrBuildMultiWriteZkClient();
+    String idealStatePath = PropertyPathBuilder.idealState(_helixClusterName, tableNameWithType);
+    String propertyStoreRoot = PropertyPathBuilder.propertyStore(_helixClusterName);
+    for (int attempt = 1; ; attempt++) {
+      Stat idealStateStat = new Stat();
+      ZNRecord idealState;
+      try {
+        idealState = zkClient.readData(idealStatePath, idealStateStat);
+      } catch (ZkNoNodeException e) {
+        idealState = null;
+      }
+      if (idealState == null) {
+        // The table was deleted
+        return Set.of();
+      }
+      List<Op> segmentDeletes = new ArrayList<>();
+      Set<String> segmentsToRemove = new HashSet<>();
+      for (String segmentName : segmentNames) {
+        if (idealState.getMapFields().containsKey(segmentName)) {
+          continue;
+        }
+        String segmentPath =
+            propertyStoreRoot + ZKMetadataProvider.constructPropertyStorePathForSegment(tableNameWithType, segmentName);
+        Stat segmentStat = new Stat();
+        ZNRecord segmentRecord;
+        try {
+          segmentRecord = zkClient.readData(segmentPath, segmentStat);
+        } catch (ZkNoNodeException e) {
+          continue;
+        }
+        if (new SegmentZKMetadata(segmentRecord).getStatus() == CommonConstants.Segment.Realtime.Status.IN_PROGRESS) {
+          segmentDeletes.add(Op.delete(segmentPath, segmentStat.getVersion()));
+          segmentsToRemove.add(segmentName);
+        }
+      }
+      if (segmentsToRemove.isEmpty()) {
+        return segmentsToRemove;
+      }
+      afterRead.run();
+      List<Op> ops = new ArrayList<>(segmentDeletes.size() + 1);
+      ops.add(Op.setData(idealStatePath, zkClient.serialize(idealState, idealStatePath), idealStateStat.getVersion()));
+      ops.addAll(segmentDeletes);
+      try {
+        zkClient.multi(ops);
+        return segmentsToRemove;
+      } catch (ZkException e) {
+        // As in ZkMultiWriteBuilder#execute(), the ZkClient wraps the KeeperException of an atomic rollback. A version
+        // mismatch or a missing node means that the IdealState or a segment ZK metadata changed concurrently.
+        boolean concurrentChange = e.getCause() instanceof KeeperException.BadVersionException
+            || e.getCause() instanceof KeeperException.NoNodeException;
+        if (!concurrentChange || attempt == MAX_SEGMENT_ZK_METADATA_REMOVAL_ATTEMPTS) {
+          throw e;
+        }
+        LOGGER.info("Retrying to remove segment ZK metadata for segments: {} of table: {} after a concurrent change",
+            segmentsToRemove, tableNameWithType);
+      }
+    }
+  }
+
   public boolean createZKNode(String path, ZNRecord record, int accessOption, long ttl) {
     return _helixDataAccessor.getBaseDataAccessor().create(path, record, accessOption, ttl);
   }
 
   public boolean deleteZKPath(String path) {
     return _helixDataAccessor.getBaseDataAccessor().remove(path, -1);
+  }
+
+  /// Removes only a leaf, even if children are added concurrently.
+  public boolean deleteZKLeaf(String path) {
+    return _helixDataAccessor.getBaseDataAccessor().removeWithExpectedVersion(path, AccessOption.PERSISTENT, -1);
   }
 
   public ZNRecord readZKData(String path) {
@@ -2375,9 +2559,14 @@ public class PinotHelixResourceManager {
 
   public void updateUserConfig(UserConfig userConfig)
       throws IOException {
-    String usernameWithComponent = userConfig.getUsernameWithComponent();
-    ZKMetadataProvider.setUserConfig(_propertyStore, usernameWithComponent,
-        AccessControlUserConfigUtils.toZNRecord(userConfig));
+    updateUserConfig(userConfig, -1);
+  }
+
+  public boolean updateUserConfig(UserConfig userConfig, int expectedVersion)
+      throws IOException {
+    String path = ZKMetadataProvider.constructPropertyStorePathForUserConfig(userConfig.getUsernameWithComponent());
+    return _propertyStore.set(path, AccessControlUserConfigUtils.toZNRecord(userConfig), expectedVersion,
+        AccessOption.PERSISTENT);
   }
 
   /// Validate the table config and update it
@@ -2395,9 +2584,142 @@ public class PinotHelixResourceManager {
   /// @throws TableConfigBackwardIncompatibleException if config changes are backward incompatible and force is false
   public void updateTableConfig(TableConfig tableConfig, boolean force)
       throws IOException, TableConfigBackwardIncompatibleException {
+    updateTableConfig(tableConfig, -1, force);
+  }
+
+  /// Validate the table config and update it with the expected ZK version.
+  ///
+  /// @param tableConfig the table config to update
+  /// @param expectedVersion the expected version (-1 to ignore version check)
+  /// @param force if true, allows upsert/dedup config changes with a warning
+  /// @throws IOException
+  /// @throws TableConfigBackwardIncompatibleException if config changes are backward incompatible and force is false
+  /// @throws TableConfigVersionMismatchException if the table config changed after it was read
+  public void updateTableConfig(TableConfig tableConfig, int expectedVersion, boolean force)
+      throws IOException, TableConfigBackwardIncompatibleException {
     validateTableTenantConfig(tableConfig);
     validateTableTaskMinionInstanceTagConfig(tableConfig);
-    setExistingTableConfig(tableConfig, -1, force);
+    setExistingTableConfig(tableConfig, expectedVersion, force);
+  }
+
+  /// Atomically updates multiple existing table configs from one versioned read snapshot.
+  public void updateTableConfigsAtomically(Map<TableType, TableConfig> tableConfigs,
+      Map<TableType, Integer> expectedVersions, boolean force)
+      throws IOException, SchemaBackwardIncompatibleException, TableConfigBackwardIncompatibleException,
+      TableNotFoundException {
+    doUpdateTableConfigsAtomically(null, null, tableConfigs, expectedVersions, false, force, false);
+  }
+
+  /// Atomically updates table configs while checking that the schema used for validation is unchanged.
+  public void updateTableConfigsAtomicallyWithSchemaCheck(Schema schema, int expectedSchemaVersion,
+      Map<TableType, TableConfig> tableConfigs, Map<TableType, Integer> expectedVersions, boolean force)
+      throws IOException, SchemaBackwardIncompatibleException, TableConfigBackwardIncompatibleException,
+      TableNotFoundException {
+    doUpdateTableConfigsAtomically(schema, expectedSchemaVersion, tableConfigs, expectedVersions, false, force, true);
+  }
+
+  /// Atomically updates a schema and multiple existing table configs from one versioned read snapshot.
+  public void updateTableConfigsAtomically(Schema schema, int expectedSchemaVersion,
+      Map<TableType, TableConfig> tableConfigs, Map<TableType, Integer> expectedVersions, boolean reload,
+      boolean force)
+      throws IOException, SchemaBackwardIncompatibleException, TableConfigBackwardIncompatibleException,
+      TableNotFoundException {
+    doUpdateTableConfigsAtomically(schema, expectedSchemaVersion, tableConfigs, expectedVersions, reload, force,
+        false);
+  }
+
+  private void doUpdateTableConfigsAtomically(@Nullable Schema schema, @Nullable Integer expectedSchemaVersion,
+      Map<TableType, TableConfig> tableConfigs, Map<TableType, Integer> expectedVersions, boolean reload,
+      boolean force, boolean checkSchemaOnly)
+      throws IOException, SchemaBackwardIncompatibleException, TableConfigBackwardIncompatibleException,
+      TableNotFoundException {
+    Preconditions.checkArgument(!tableConfigs.isEmpty(), "At least one table config is required");
+    Preconditions.checkArgument(tableConfigs.keySet().equals(expectedVersions.keySet()),
+        "Expected versions must exactly match table config types");
+    Map<TableType, TableConfig> preparedTableConfigs = new EnumMap<>(TableType.class);
+    for (Map.Entry<TableType, TableConfig> entry : tableConfigs.entrySet()) {
+      TableConfig tableConfig = Preconditions.checkNotNull(entry.getValue());
+      Preconditions.checkArgument(entry.getKey() == tableConfig.getTableType(),
+          "Table config key must match table type");
+      Preconditions.checkArgument(expectedVersions.get(entry.getKey()) >= 0,
+          "Existing table config updates require non-negative versions");
+      validateTableTenantConfig(tableConfig);
+      validateTableTaskMinionInstanceTagConfig(tableConfig);
+      Pair<TableConfig, Integer> storedTableConfigWithVersion = getTableConfigWithVersion(
+          tableConfig.getTableName(), false, false);
+      if (storedTableConfigWithVersion == null
+          || !expectedVersions.get(entry.getKey()).equals(storedTableConfigWithVersion.getRight())) {
+        throw new TableConfigVersionMismatchException();
+      }
+      preparedTableConfigs.put(entry.getKey(),
+          prepareExistingTableConfigUpdate(tableConfig, storedTableConfigWithVersion.getLeft(), force));
+    }
+
+    boolean schemaChanged = false;
+    if (schema != null) {
+      Preconditions.checkNotNull(expectedSchemaVersion);
+      Pair<Schema, Integer> storedSchemaWithVersion = getSchemaWithVersion(schema.getSchemaName());
+      if (storedSchemaWithVersion == null || !expectedSchemaVersion.equals(storedSchemaWithVersion.getRight())) {
+        throw new TableConfigVersionMismatchException();
+      }
+      if (checkSchemaOnly) {
+        Preconditions.checkArgument(schema.equals(storedSchemaWithVersion.getLeft()),
+            "Check-only schema must match the stored schema");
+      } else {
+        schemaChanged = prepareSchemaUpdate(schema, storedSchemaWithVersion.getLeft(), force);
+      }
+    }
+
+    ZkMultiWriteBuilder multiWrite = multiWriteZK();
+    if (schema != null) {
+      String schemaPath = ZKMetadataProvider.constructPropertyStorePathForSchema(schema.getSchemaName());
+      if (schemaChanged) {
+        multiWrite.set(schemaPath, SchemaSerDeUtils.toZNRecord(schema), expectedSchemaVersion);
+      } else {
+        multiWrite.check(schemaPath, expectedSchemaVersion);
+      }
+    }
+    for (Map.Entry<TableType, TableConfig> entry : preparedTableConfigs.entrySet()) {
+      TableConfig tableConfig = entry.getValue();
+      multiWrite.set(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(tableConfig.getTableName()),
+          TableConfigSerDeUtils.toZNRecord(tableConfig), expectedVersions.get(entry.getKey()));
+    }
+    try {
+      multiWrite.execute();
+    } catch (KeeperException e) {
+      throw new TableConfigVersionMismatchException(e);
+    }
+
+    RuntimeException sideEffectFailure = null;
+    for (TableConfig tableConfig : preparedTableConfigs.values()) {
+      try {
+        applyExistingTableConfigUpdate(tableConfig);
+      } catch (RuntimeException e) {
+        LOGGER.error("Table config was stored, but post-update actions failed for table: {} ({})",
+            tableConfig.getTableName(), e.getClass().getSimpleName());
+        if (sideEffectFailure == null) {
+          sideEffectFailure = e;
+        } else {
+          sideEffectFailure.addSuppressed(e);
+        }
+      }
+    }
+    if (schema != null && !checkSchemaOnly) {
+      try {
+        refreshSchema(schema.getSchemaName(), reload);
+      } catch (TableNotFoundException e) {
+        LOGGER.error("Schema was stored, but post-update actions failed for schema: {} ({})", schema.getSchemaName(),
+            e.getClass().getSimpleName());
+        if (sideEffectFailure == null) {
+          sideEffectFailure = new RuntimeException(e);
+        } else {
+          sideEffectFailure.addSuppressed(e);
+        }
+      }
+    }
+    if (sideEffectFailure != null) {
+      throw sideEffectFailure;
+    }
   }
 
   /// Sets the given table config into zookeeper bypassing validations in updateTableConfig
@@ -2513,12 +2835,35 @@ public class PinotHelixResourceManager {
   public void setExistingTableConfig(TableConfig tableConfig, int expectedVersion, boolean force)
       throws TableConfigBackwardIncompatibleException {
     String tableNameWithType = tableConfig.getTableName();
-    TableConfig existingTableConfig = getTableConfig(tableNameWithType);
+    tableConfig = prepareExistingTableConfigUpdate(tableConfig, getTableConfig(tableNameWithType), force);
+
+    try {
+      if (!ZKMetadataProvider.setTableConfig(_propertyStore, tableConfig, expectedVersion)) {
+        if (expectedVersion >= 0) {
+          throw new TableConfigVersionMismatchException();
+        }
+        throw new RuntimeException("Failed to update table config in Zookeeper for table: " + tableNameWithType);
+      }
+    } catch (ZkBadVersionException e) {
+      throw new TableConfigVersionMismatchException(e);
+    }
+
+    applyExistingTableConfigUpdate(tableConfig);
+  }
+
+  private TableConfig prepareExistingTableConfigUpdate(TableConfig tableConfig,
+      @Nullable TableConfig existingTableConfig, boolean force)
+      throws TableConfigBackwardIncompatibleException {
     if (existingTableConfig != null) {
+      if (existingTableConfig.isMaterializedView() && tableConfig.isMaterializedView()) {
+        MaterializedViewDdlHandler handler = DdlCompiler.getMaterializedViewDdlHandler();
+        existingTableConfig = handler.normalizeRefreshTask(existingTableConfig);
+        tableConfig = handler.normalizeRefreshTask(tableConfig);
+      }
       List<String> violations = TableConfigUtils.validateBackwardCompatibility(tableConfig, existingTableConfig);
       if (!violations.isEmpty()) {
         String tableName = tableConfig.getTableName();
-        if (force) {
+        if (force && !existingTableConfig.isMaterializedView() && !tableConfig.isMaterializedView()) {
           LOGGER.warn("Forcing a config update for table: {} with violations: {}."
               + "This may cause data inconsistencies or data loss. Be cautious during compactions, and "
               + "pause consumption beforehand and disable SNAPSHOT mode in upsertConfig and restart for the changes"
@@ -2530,13 +2875,11 @@ public class PinotHelixResourceManager {
         }
       }
     }
+    return tableConfig;
+  }
 
-    if (!ZKMetadataProvider.setTableConfig(_propertyStore, tableConfig, expectedVersion)) {
-      throw new RuntimeException(
-          "Failed to update table config in Zookeeper for table: " + tableNameWithType + " with" + " expected version: "
-              + expectedVersion);
-    }
-
+  private void applyExistingTableConfigUpdate(TableConfig tableConfig) {
+    String tableNameWithType = tableConfig.getTableName();
     // Update IdealState replication
     IdealState idealState = _helixAdmin.getResourceIdealState(_helixClusterName, tableNameWithType);
     Preconditions.checkArgument(idealState != null,
@@ -2949,8 +3292,7 @@ public class PinotHelixResourceManager {
         instancePartitionsMap = fetchOrComputeInstancePartitions(tableNameWithType, tableConfig);
       }
 
-      SegmentAssignment segmentAssignment =
-          SegmentAssignmentFactory.getSegmentAssignment(_helixZkManager, tableConfig, _controllerMetrics);
+      SegmentAssignment segmentAssignment = SegmentAssignmentFactory.getSegmentAssignment(_helixZkManager, tableConfig);
       HelixHelper.updateIdealState(_helixZkManager, tableNameWithType, idealState -> {
         assert idealState != null;
         Map<String, Map<String, String>> currentAssignment = idealState.getRecord().getMapFields();
@@ -2959,7 +3301,7 @@ public class PinotHelixResourceManager {
               tableNameWithType);
         } else {
           List<String> assignedInstances =
-              segmentAssignment.assignSegment(segmentName, currentAssignment, instancePartitionsMap);
+              segmentAssignment.assignSegment(segmentName, idealState, instancePartitionsMap);
           LOGGER.info("Assigning segment: {} to instances: {} for table: {}", segmentName, assignedInstances,
               tableNameWithType);
           currentAssignment.put(segmentName,
@@ -3019,8 +3361,7 @@ public class PinotHelixResourceManager {
         tierToInstancePartitionsMap = null;
       }
 
-      SegmentAssignment segmentAssignment =
-          SegmentAssignmentFactory.getSegmentAssignment(_helixZkManager, tableConfig, _controllerMetrics);
+      SegmentAssignment segmentAssignment = SegmentAssignmentFactory.getSegmentAssignment(_helixZkManager, tableConfig);
       long segmentAssignmentStartMs = System.currentTimeMillis();
       HelixHelper.updateIdealState(_helixZkManager, tableNameWithType, idealState -> {
         assert idealState != null;
@@ -3039,7 +3380,7 @@ public class PinotHelixResourceManager {
               instancePartitionsMap = tierToInstancePartitionsMap.get(segmentZKMetadata.getTier());
             }
             List<String> assignedInstances =
-                segmentAssignment.assignSegment(segmentName, currentAssignment, instancePartitionsMap);
+                segmentAssignment.assignSegment(segmentName, idealState, instancePartitionsMap);
             LOGGER.info("Assigning segment: {} to instances: {} for table: {}", segmentName, assignedInstances,
                 tableNameWithType);
             currentAssignment.put(segmentName,
@@ -3197,22 +3538,24 @@ public class PinotHelixResourceManager {
 
   public Map<String, Integer> reloadSegments(String tableNameWithType, boolean forceDownload,
       Map<String, List<String>> instanceToSegmentsMap, String reloadJobId) {
-    return reloadSegments(tableNameWithType, forceDownload, false, instanceToSegmentsMap, reloadJobId);
+    return reloadSegments(tableNameWithType, forceDownload, false, false, instanceToSegmentsMap, reloadJobId);
   }
 
   /// Sends reload messages for the given segments to their target instances. When `onlyIfNeeded` is true, servers
-  /// reload only the segments whose loaded copy is out of date and skip the rest.
+  /// reload only the segments whose loaded copy is out of date and skip the rest. When `repair` is true, servers
+  /// rebuild the upsert metadata of each segment.
   public Map<String, Integer> reloadSegments(String tableNameWithType, boolean forceDownload, boolean onlyIfNeeded,
-      Map<String, List<String>> instanceToSegmentsMap, String reloadJobId) {
-    LOGGER.info("Sending reload messages for table: {} with forceDownload: {}, onlyIfNeeded: {}, and "
-        + "instanceToSegmentsMap: {}", tableNameWithType, forceDownload, onlyIfNeeded, instanceToSegmentsMap);
+      boolean repair, Map<String, List<String>> instanceToSegmentsMap, String reloadJobId) {
+    LOGGER.info("Sending reload messages for table: {} with forceDownload: {}, onlyIfNeeded: {}, repair: {}, and "
+        + "instanceToSegmentsMap: {}", tableNameWithType, forceDownload, onlyIfNeeded, repair, instanceToSegmentsMap);
 
     ClusterMessagingService messagingService = _helixZkManager.getMessagingService();
     Map<String, Integer> instanceMsgInfoMap = new HashMap<>();
     for (Map.Entry<String, List<String>> entry : instanceToSegmentsMap.entrySet()) {
       String targetInstance = entry.getKey();
       SegmentReloadMessage message =
-          new SegmentReloadMessage(tableNameWithType, entry.getValue(), forceDownload, onlyIfNeeded, reloadJobId);
+          new SegmentReloadMessage(tableNameWithType, entry.getValue(), forceDownload, onlyIfNeeded, repair,
+              reloadJobId);
       int numMessagesSent =
           MessagingServiceUtils.send(messagingService, message, tableNameWithType, null, targetInstance);
       if (numMessagesSent > 0) {
@@ -3228,19 +3571,20 @@ public class PinotHelixResourceManager {
 
   public Pair<Integer, String> reloadAllSegments(String tableNameWithType, boolean forceDownload,
       @Nullable String targetInstance) {
-    return reloadAllSegments(tableNameWithType, forceDownload, false, targetInstance);
+    return reloadAllSegments(tableNameWithType, forceDownload, false, false, targetInstance);
   }
 
   /// Sends a reload message for all segments of the table. When `onlyIfNeeded` is true, servers reload only the
   /// segments whose loaded copy is out of date and skip the rest.
   public Pair<Integer, String> reloadAllSegments(String tableNameWithType, boolean forceDownload,
-      boolean onlyIfNeeded, @Nullable String targetInstance) {
-    LOGGER.info("Sending reload message for table: {} with forceDownload: {}, onlyIfNeeded: {}, and target: {}",
-        tableNameWithType, forceDownload, onlyIfNeeded, targetInstance == null ? "every instance" : targetInstance);
+      boolean onlyIfNeeded, boolean repair, @Nullable String targetInstance) {
+    LOGGER.info("Sending reload message for table: {} with forceDownload: {}, onlyIfNeeded: {}, repair: {}, and "
+            + "target: {}", tableNameWithType, forceDownload, onlyIfNeeded, repair,
+        targetInstance == null ? "every instance" : targetInstance);
 
     ClusterMessagingService messagingService = _helixZkManager.getMessagingService();
     SegmentReloadMessage message =
-        new SegmentReloadMessage(tableNameWithType, null, forceDownload, onlyIfNeeded, null);
+        new SegmentReloadMessage(tableNameWithType, null, forceDownload, onlyIfNeeded, repair, null);
     int numMessagesSent =
         MessagingServiceUtils.send(messagingService, message, tableNameWithType, null, targetInstance);
     if (numMessagesSent > 0) {
@@ -3254,20 +3598,20 @@ public class PinotHelixResourceManager {
 
   public Pair<Integer, String> reloadSegment(String tableNameWithType, String segmentName, boolean forceDownload,
       @Nullable String targetInstance) {
-    return reloadSegment(tableNameWithType, segmentName, forceDownload, false, targetInstance);
+    return reloadSegment(tableNameWithType, segmentName, forceDownload, false, false, targetInstance);
   }
 
   /// Sends a reload message for a single segment. When `onlyIfNeeded` is true, servers skip the reload if the loaded
   /// copy is already up to date.
   public Pair<Integer, String> reloadSegment(String tableNameWithType, String segmentName, boolean forceDownload,
-      boolean onlyIfNeeded, @Nullable String targetInstance) {
-    LOGGER.info("Sending reload message for segment: {} in table: {} with forceDownload: {}, onlyIfNeeded: {}, and "
-            + "target: {}", segmentName, tableNameWithType, forceDownload, onlyIfNeeded,
+      boolean onlyIfNeeded, boolean repair, @Nullable String targetInstance) {
+    LOGGER.info("Sending reload message for segment: {} in table: {} with forceDownload: {}, onlyIfNeeded: {}, "
+            + "repair: {}, and target: {}", segmentName, tableNameWithType, forceDownload, onlyIfNeeded, repair,
         targetInstance == null ? "every instance" : targetInstance);
 
     ClusterMessagingService messagingService = _helixZkManager.getMessagingService();
     SegmentReloadMessage message =
-        new SegmentReloadMessage(tableNameWithType, List.of(segmentName), forceDownload, onlyIfNeeded, null);
+        new SegmentReloadMessage(tableNameWithType, List.of(segmentName), forceDownload, onlyIfNeeded, repair, null);
     int numMessagesSent =
         MessagingServiceUtils.send(messagingService, message, tableNameWithType, segmentName, targetInstance);
     if (numMessagesSent > 0) {
@@ -3959,6 +4303,19 @@ public class PinotHelixResourceManager {
     return ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
   }
 
+  /// Get the table config and ZK version from one read.
+  ///
+  /// @param tableNameWithType Table name with type suffix
+  /// @param replaceVariables Whether to replace environment variables and system properties with their actual values
+  /// @param applyDecorator Whether to apply the table config decorator
+  /// @return a pair of table config and current version, or null if the table config does not exist
+  @Nullable
+  public Pair<TableConfig, Integer> getTableConfigWithVersion(String tableNameWithType, boolean replaceVariables,
+      boolean applyDecorator) {
+    return ZKMetadataProvider.getTableConfigWithVersion(
+        _propertyStore, tableNameWithType, replaceVariables, applyDecorator);
+  }
+
   /// Get all table configs.
   ///
   /// @return List of table configs. Empty list in case of tables configs does not exist.
@@ -4161,15 +4518,24 @@ public class PinotHelixResourceManager {
     if (!InstanceTypeUtils.isMinion(instanceName)) {
       getAllResources().forEach(resource -> {
         IdealState idealState = _helixAdmin.getResourceIdealState(_helixClusterName, resource);
-        for (String partition : idealState.getPartitionSet()) {
-          if (idealState.getInstanceSet(partition).contains(instanceName)) {
-            response.putIssue(OperationValidationResponse.ErrorCode.CONTAINS_RESOURCE, instanceName, resource);
-            break;
-          }
+        if (isInstanceInIdealState(idealState, instanceName)) {
+          response.putIssue(OperationValidationResponse.ErrorCode.CONTAINS_RESOURCE, instanceName, resource);
         }
       });
     }
     return response.setSafe(response.getIssues().isEmpty());
+  }
+
+  /// Returns whether the given instance is in the given IdealState: it is assigned a partition (a segment of a table),
+  /// or it is in the partition assignment of a table (see [PartitionAssignmentUtils]), whose new segments are assigned
+  /// to the instances of their partition.
+  private static boolean isInstanceInIdealState(IdealState idealState, String instanceName) {
+    for (String partition : idealState.getPartitionSet()) {
+      if (idealState.getInstanceSet(partition).contains(instanceName)) {
+        return true;
+      }
+    }
+    return PartitionAssignmentUtils.getAllInstances(idealState).contains(instanceName);
   }
 
   /// Restores previous tags for a drained minion instance if applicable.
@@ -4412,7 +4778,7 @@ public class PinotHelixResourceManager {
   /// server instances. With BiMap, both mappings are easily available
   public BiMap<String, String> getDataInstanceAdminEndpoints(Set<String> instances)
       throws InvalidConfigException {
-    BiMap<String, String> endpointToInstance = HashBiMap.create(instances.size());
+    BiMap<String, String> instanceToEndpoint = HashBiMap.create(instances.size());
     for (String instance : instances) {
       String instanceAdminEndpoint;
       try {
@@ -4424,9 +4790,9 @@ public class PinotHelixResourceManager {
         LOGGER.error(errorMessage, e);
         throw new InvalidConfigException(errorMessage);
       }
-      endpointToInstance.put(instance, instanceAdminEndpoint);
+      instanceToEndpoint.put(instance, instanceAdminEndpoint);
     }
-    return endpointToInstance;
+    return instanceToEndpoint;
   }
 
   /// Returns the service identity provider used for outbound Server admin API requests.
@@ -4510,18 +4876,10 @@ public class PinotHelixResourceManager {
     // Create a segment lineage entry id
     String segmentLineageEntryId = SegmentLineageUtils.generateLineageEntryId();
 
-    // Check that all the segments from 'segmentsFrom' exist in the table
-    Set<String> segmentsForTable = new HashSet<>(getSegmentsFor(tableNameWithType, true));
-    for (String segment : segmentsFrom) {
-      Preconditions.checkState(segmentsForTable.contains(segment),
-          "Segment: %s from 'segmentsFrom' does not exist in table: %s", segment, tableNameWithType);
-    }
-
-    // Check that all the segments from 'segmentTo' does not exist in the table
-    for (String segment : segmentsTo) {
-      Preconditions.checkState(!segmentsForTable.contains(segment), "Segment: %s from 'segmentsTo' exists in table: %s",
-          segment, tableNameWithType);
-    }
+    validateSegmentsForStartReplace(tableNameWithType, segmentsFrom, segmentsTo,
+        new HashSet<>(getSegmentsFor(tableNameWithType, true)));
+    Set<String> segmentsFromSet = new HashSet<>(segmentsFrom);
+    Set<String> segmentsToSet = new HashSet<>(segmentsTo);
     List<String> segmentsToCleanUp = new ArrayList<>();
     int attemptCount;
     synchronized (getLineageUpdaterLock(tableNameWithType)) {
@@ -4548,6 +4906,12 @@ public class PinotHelixResourceManager {
           Preconditions.checkState(segmentLineage.getLineageEntry(segmentLineageEntryId) == null,
               "Entry id: %s already exists in the segment lineage for table: %s", segmentLineageEntryId,
               tableNameWithType);
+
+          // The check before the lock can be stale because a concurrent 'endReplaceSegments' or revert may change which
+          // segments are served. Re-run it against the lineage read here, which the versioned write below guards.
+          Set<String> servedSegments = new HashSet<>(getSegmentsFor(tableNameWithType, false));
+          SegmentLineageUtils.filterSegmentsBasedOnLineageInPlace(servedSegments, segmentLineage);
+          validateSegmentsForStartReplace(tableNameWithType, segmentsFrom, segmentsTo, servedSegments);
 
           Iterator<Map.Entry<String, LineageEntry>> entryIterator =
               segmentLineage.getLineageEntries().entrySet().iterator();
@@ -4576,8 +4940,8 @@ public class PinotHelixResourceManager {
             //    at any time in case of REFRESH use case.
             if (forceCleanup) {
               if (lineageEntry.getState() == LineageEntryState.IN_PROGRESS && (
-                  !Collections.disjoint(segmentsFrom, lineageEntry.getSegmentsFrom()) || !Collections.disjoint(
-                      segmentsTo, lineageEntry.getSegmentsTo()))) {
+                  !Collections.disjoint(segmentsFromSet, lineageEntry.getSegmentsFrom()) || !Collections.disjoint(
+                      segmentsToSet, lineageEntry.getSegmentsTo()))) {
                 LOGGER.info(
                     "Detected the incomplete lineage entry with overlapped 'segmentsFrom' or 'segmentsTo'. Deleting or "
                         + "reverting the lineage entry to unblock the new segment protocol. tableNameWithType={}, "
@@ -4692,6 +5056,20 @@ public class PinotHelixResourceManager {
         System.currentTimeMillis() - startReplaceSegmentsTs, attemptCount + 1, tableNameWithType, segmentsFrom,
         segmentsTo, segmentLineageEntryId);
     return segmentLineageEntryId;
+  }
+
+  /// Checks that every segment in 'segmentsFrom' is served and no segment in 'segmentsTo' is. 'servedSegments' must
+  /// exclude the segments hidden by the segment lineage.
+  private static void validateSegmentsForStartReplace(String tableNameWithType, List<String> segmentsFrom,
+      List<String> segmentsTo, Set<String> servedSegments) {
+    for (String segment : segmentsFrom) {
+      Preconditions.checkState(servedSegments.contains(segment),
+          "Segment: %s from 'segmentsFrom' does not exist in table: %s", segment, tableNameWithType);
+    }
+    for (String segment : segmentsTo) {
+      Preconditions.checkState(!servedSegments.contains(segment), "Segment: %s from 'segmentsTo' exists in table: %s",
+          segment, tableNameWithType);
+    }
   }
 
   /// Computes the end segment replace phase
@@ -5476,7 +5854,8 @@ public class PinotHelixResourceManager {
       }
     } catch (Exception e) {
       LOGGER.warn("Adding table {}: Best-effort MV definition metadata persist failed; "
-          + "consistency manager will fall back to extractSourceTableName", tableNameWithType, e);
+          + "consistency manager will fall back to extractSourceTableName ({})", tableNameWithType,
+          e.getClass().getName());
     }
   }
 
@@ -5577,7 +5956,8 @@ public class PinotHelixResourceManager {
         mvsNeedingZnodePersist.add(cfg);
         registered++;
       } catch (Exception e) {
-        LOGGER.warn("MV reverse-index backfill: failed to register {} in memory; skipping", tableNameWithType, e);
+        LOGGER.warn("MV reverse-index backfill: failed to register {} in memory; skipping ({})",
+            tableNameWithType, e.getClass().getName());
       }
     }
     LOGGER.info("MV reverse-index backfill phase 1: scanned {} MV(s), registered {} missing entries", mvRawNames.size(),
@@ -5598,8 +5978,8 @@ public class PinotHelixResourceManager {
         persistMaterializedViewDefinitionMetadataBestEffort(cfg);
         znodeAttempted++;
       } catch (Exception e) {
-        LOGGER.warn("MV reverse-index backfill: best-effort znode persist threw for {}; continuing", cfg.getTableName(),
-            e);
+        LOGGER.warn("MV reverse-index backfill: best-effort znode persist threw for {}; continuing ({})",
+            cfg.getTableName(), e.getClass().getName());
       }
     }
     LOGGER.info("MV reverse-index backfill phase 2: attempted znode persist for {} MV(s)", znodeAttempted);
@@ -5630,9 +6010,8 @@ public class PinotHelixResourceManager {
       String sourceTable = MaterializedViewAnalyzer.extractSourceTableName(definedSql);
       return List.of(sourceTable);
     } catch (Exception e) {
-      LOGGER.warn(
-          "MV reverse-index backfill: failed to extract source table from definedSQL " + "for MV table {}; skipping",
-          tableNameWithType, e);
+      LOGGER.warn("MV reverse-index backfill: failed to extract source table from definedSQL "
+          + "for MV table {}; skipping ({})", tableNameWithType, e.getClass().getName());
       return null;
     }
   }
@@ -5670,7 +6049,8 @@ public class PinotHelixResourceManager {
       String sourceTable = MaterializedViewAnalyzer.extractSourceTableName(definedSQL);
       mgr.onMaterializedViewTableCreated(tableConfig.getTableName(), List.of(sourceTable));
     } catch (Exception e) {
-      LOGGER.warn("Failed to register MV table {} with consistency manager", tableConfig.getTableName(), e);
+      LOGGER.warn("Failed to register MV table {} with consistency manager ({})",
+          tableConfig.getTableName(), e.getClass().getName());
     }
   }
 
@@ -5680,7 +6060,8 @@ public class PinotHelixResourceManager {
       return;
     }
     try {
-      TableConfig tableConfig = ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType);
+      TableConfig tableConfig =
+          ZKMetadataProvider.getTableConfig(_propertyStore, tableNameWithType, false, false);
       if (tableConfig != null && !tableConfig.isMaterializedView()) {
         return;
       }
@@ -5715,7 +6096,8 @@ public class PinotHelixResourceManager {
             tableNameWithType);
       }
     } catch (Exception e) {
-      LOGGER.warn("Failed to unregister MV table {} from consistency manager", tableNameWithType, e);
+      LOGGER.warn("Failed to unregister MV table {} from consistency manager ({})",
+          tableNameWithType, e.getClass().getName());
     }
   }
 

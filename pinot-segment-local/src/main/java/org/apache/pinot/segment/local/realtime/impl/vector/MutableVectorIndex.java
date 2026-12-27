@@ -78,8 +78,8 @@ import org.slf4j.LoggerFactory;
 /// to the given Pinot doc ids (used to enforce the upsert doc-ids snapshot). It searches a near-real-time
 /// reader obtained from the writer, so uncommitted rows are visible -- required for upsert correctness,
 /// where the newest version of a record is the most recently added and may not be committed yet. The
-/// unfiltered path keeps searching the last committed generation (cheaper; commit cadence is controlled by
-/// `commitIntervalMs` / `commitDocs`).
+/// unfiltered path, including its search again among the first `numDocs` documents, keeps searching the last
+/// committed generation (cheaper; commit cadence is controlled by `commitIntervalMs` / `commitDocs`).
 ///
 /// **Cost of that freshness.** A reopen flushes the writer's RAM buffer, which writes a new Lucene segment and
 /// builds an HNSW graph over the rows it contains. Query threads never pay that cost directly: a filtered query
@@ -128,6 +128,12 @@ public class MutableVectorIndex
   // Near-real-time searcher over the writer, used by the filtered search path (upsert doc-ids snapshot
   // enforcement) so uncommitted rows are visible; reopened by _reopenThread, reused across queries
   private final SearcherManager _searcherManager;
+  /// Searcher over the last commit, used by the unfiltered search path. Refreshed by the indexing thread right after
+  /// each commit, so unfiltered queries see exactly the committed rows while reusing open segment readers. Opening a
+  /// `DirectoryReader` per query instead maps, header-checks and unmaps every index file on every search.
+  private final SearcherManager _committedSearcherManager;
+  /// A failed commit refresh must be retried even if no more rows arrive.
+  private volatile boolean _committedSearcherRefreshFailed;
   /// Performs every near-real-time reopen on one background thread. Query threads never flush the writer
   /// themselves: they publish the generation they need and block until this thread has reopened past it, so N
   /// concurrent queries share one reopen instead of forcing N.
@@ -199,6 +205,7 @@ public class MutableVectorIndex
     FSDirectory indexDirectory = null;
     IndexWriter indexWriter = null;
     SearcherManager searcherManager = null;
+    SearcherManager committedSearcherManager = null;
     Thread reopenThread = null;
     try {
       // segment generation is always in V1 and later we convert (as part of post creation processing)
@@ -213,13 +220,14 @@ public class MutableVectorIndex
           VectorIndexUtils.getIndexWriterConfig(vectorIndexConfig).setOpenMode(IndexWriterConfig.OpenMode.CREATE));
       indexWriter.commit();
       searcherManager = new SearcherManager(indexWriter, false, false, null);
+      committedSearcherManager = new SearcherManager(indexDirectory, null);
       reopenThread = new Thread(this::reopenLoop, "vector-nrt-reopen-" + segmentName + "-" + vectorColumn);
       reopenThread.setDaemon(true);
       _lastCommitTime = System.currentTimeMillis();
     } catch (Exception e) {
       // IndexWriter does not close the Directory passed to it, so both need to be closed.
       try {
-        IOUtils.close(searcherManager, indexWriter, indexDirectory);
+        IOUtils.close(committedSearcherManager, searcherManager, indexWriter, indexDirectory);
       } catch (Exception closeEx) {
         e.addSuppressed(closeEx);
       }
@@ -230,6 +238,7 @@ public class MutableVectorIndex
     _indexDirectory = indexDirectory;
     _indexWriter = indexWriter;
     _searcherManager = searcherManager;
+    _committedSearcherManager = committedSearcherManager;
     _reopenThread = reopenThread;
     // Started last: the loop reads final fields assigned above, so publishing `this` to another thread any
     // earlier would race construction. Guarded because this is where OutOfMemoryError: unable to create native
@@ -238,7 +247,7 @@ public class MutableVectorIndex
     try {
       _reopenThread.start();
     } catch (Throwable t) {
-      IOUtils.closeWhileHandlingException(_searcherManager, _indexWriter, _indexDirectory);
+      IOUtils.closeWhileHandlingException(_committedSearcherManager, _searcherManager, _indexWriter, _indexDirectory);
       deleteIndexDir();
       throw t;
     }
@@ -269,6 +278,12 @@ public class MutableVectorIndex
         _indexWriter.commit();
         _lastCommitTime = System.currentTimeMillis();
         LOGGER.debug("Committed index for column: {}, segment: {}", _vectorColumn, _segmentName);
+        try {
+          refreshCommittedSearcher(true);
+        } catch (IOException e) {
+          LOGGER.warn("Failed to refresh committed HNSW searcher for segment: {}, column: {}", _segmentName,
+              _vectorColumn, e);
+        }
       }
     } catch (Exception e) {
       throw new RuntimeException(
@@ -276,24 +291,55 @@ public class MutableVectorIndex
     }
   }
 
-  @Override
-  public MutableRoaringBitmap getDocIds(float[] vector, int topK) {
-    return submitSearch(vector, topK, null);
+  /// Serialize the refresh and its outcome so a query retry cannot clear a later commit's failure.
+  private synchronized void refreshCommittedSearcher(boolean newCommit)
+      throws IOException {
+    if (!newCommit && !_committedSearcherRefreshFailed) {
+      return; // Another query already recovered the searcher.
+    }
+    try {
+      doCommittedReopen();
+      _committedSearcherRefreshFailed = false;
+    } catch (IOException e) {
+      _committedSearcherRefreshFailed = true;
+      throw e;
+    }
+  }
+
+  @VisibleForTesting
+  void doCommittedReopen()
+      throws IOException {
+    _committedSearcherManager.maybeRefreshBlocking();
   }
 
   @Override
-  public ImmutableRoaringBitmap getDocIds(float[] vector, int topK, ImmutableRoaringBitmap preFilterBitmap) {
+  public MutableRoaringBitmap getDocIds(float[] vector, int topK, int numDocs) {
+    MutableRoaringBitmap docIds = submitSearch(vector, topK, null, false);
+    // The documents added past numDocs can take top-K slots, so search the last commit again among the first numDocs
+    // documents only. An unfiltered search is faster, and finds documents past numDocs only while the query races
+    // ingestion.
+    if (!docIds.isEmpty() && docIds.last() >= numDocs) {
+      return submitSearch(vector, topK,
+          NumericDocValuesField.newSlowRangeQuery(VECTOR_INDEX_DOC_ID_COLUMN_NAME, 0, numDocs - 1L), false);
+    }
+    return docIds;
+  }
+
+  @Override
+  public MutableRoaringBitmap getDocIds(float[] vector, int topK, ImmutableRoaringBitmap preFilterBitmap) {
     // A null bitmap would fall through to an unfiltered search, returning doc ids outside any filter -- the
     // silent degradation this reader's contract forbids, so fail loudly instead of deep inside Lucene.
     Preconditions.checkNotNull(preFilterBitmap, "Pre-filter bitmap must not be null for filtered vector search");
     if (preFilterBitmap.isEmpty()) {
       return new MutableRoaringBitmap();
     }
-    return submitSearch(vector, topK, preFilterBitmap);
+    return submitSearch(vector, topK, new NumericDocValuesBitmapFilterQuery(preFilterBitmap), true);
   }
 
-  private MutableRoaringBitmap submitSearch(float[] vector, int topK,
-      @Nullable ImmutableRoaringBitmap preFilterBitmap) {
+  /// Searches among the documents `filterQuery` accepts, or among all documents when it is `null`. A near-real-time
+  /// search sees every row added so far, otherwise the search sees the rows of the last commit.
+  private MutableRoaringBitmap submitSearch(float[] vector, int topK, @Nullable Query filterQuery,
+      boolean nearRealTime) {
     int effectiveEfSearch = getEffectiveEfSearch();
     boolean effectiveUseRelativeDistance = getEffectiveUseRelativeDistance();
     boolean effectiveUseBoundedQueue = getEffectiveUseBoundedQueue();
@@ -301,12 +347,12 @@ public class MutableVectorIndex
     // This propagates QueryThreadContext for CPU/memory tracking without registering the task for cancellation,
     // preventing Thread.interrupt() during Lucene search which could corrupt FSDirectory.
     // See https://github.com/apache/lucene/issues/3315 and https://github.com/apache/lucene/issues/9309
-    // The pre-filter bitmap is captured by the lambda; callers hand this reader a bitmap that is never
+    // The filter query is captured by the lambda; callers hand this reader a pre-filter bitmap that is never
     // mutated after submission (the planner passes a query-scoped defensive copy), so the transfer into the
     // executor thread is safe.
     Future<MutableRoaringBitmap> searchFuture = SEARCHER_POOL.getExecutorService().submit(
         () -> executeVectorSearch(vector, topK, effectiveEfSearch, effectiveUseRelativeDistance,
-            effectiveUseBoundedQueue, preFilterBitmap));
+            effectiveUseBoundedQueue, filterQuery, nearRealTime));
     try {
       return searchFuture.get();
     } catch (InterruptedException e) {
@@ -396,25 +442,29 @@ public class MutableVectorIndex
   }
 
   private MutableRoaringBitmap executeVectorSearch(float[] vector, int topK, int efSearch,
-      boolean useRelativeDistance, boolean useBoundedQueue, @Nullable ImmutableRoaringBitmap preFilterBitmap)
+      boolean useRelativeDistance, boolean useBoundedQueue, @Nullable Query filterQuery, boolean nearRealTime)
       throws IOException {
-    if (preFilterBitmap != null) {
+    if (nearRealTime) {
       // Filtered search enforces the query's visible-document set, so it must see every row that set names --
       // including rows still in the writer's RAM buffer. The watermark is read BEFORE waiting, so rows arriving
       // during the reopen are not wrongly claimed as visible.
       awaitSearcherGeneration(_lastAddedSequenceNumber);
       IndexSearcher indexSearcher = _searcherManager.acquire();
       try {
-        return search(indexSearcher, vector, topK, efSearch, useRelativeDistance, useBoundedQueue,
-            new NumericDocValuesBitmapFilterQuery(preFilterBitmap));
+        return search(indexSearcher, vector, topK, efSearch, useRelativeDistance, useBoundedQueue, filterQuery);
       } finally {
         _searcherManager.release(indexSearcher);
       }
     }
     // The unfiltered path keeps the cheaper last-committed view (bounded by commitIntervalMs / commitDocs)
-    try (DirectoryReader directoryReader = DirectoryReader.open(_indexDirectory)) {
-      return search(new IndexSearcher(directoryReader), vector, topK, efSearch, useRelativeDistance,
-          useBoundedQueue, null);
+    if (_committedSearcherRefreshFailed) {
+      refreshCommittedSearcher(false);
+    }
+    IndexSearcher indexSearcher = _committedSearcherManager.acquire();
+    try {
+      return search(indexSearcher, vector, topK, efSearch, useRelativeDistance, useBoundedQueue, filterQuery);
+    } finally {
+      _committedSearcherManager.release(indexSearcher);
     }
   }
 
@@ -705,12 +755,12 @@ public class MutableVectorIndex
     try {
       _indexWriter.commit();
       // IndexWriter does not close the Directory passed to it, so both need to be closed.
-      IOUtils.close(_searcherManager, _indexWriter, _indexDirectory);
+      IOUtils.close(_committedSearcherManager, _searcherManager, _indexWriter, _indexDirectory);
     } catch (Exception e) {
       // commit() can also fail unchecked (for example, after a tragic writer event). Close every remaining resource
       // so the SearcherManager cannot pin an NRT reader and its file handles for the life of the process. All close()
       // implementations are idempotent, so this is a no-op for resources that were already closed above.
-      IOUtils.closeWhileHandlingException(_searcherManager, _indexWriter, _indexDirectory);
+      IOUtils.closeWhileHandlingException(_committedSearcherManager, _searcherManager, _indexWriter, _indexDirectory);
       throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
     } finally {
       deleteIndexDir();

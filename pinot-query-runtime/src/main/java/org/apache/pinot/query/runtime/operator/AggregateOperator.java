@@ -92,6 +92,19 @@ public class AggregateOperator extends MultiStageOperator {
   private final List<RelFieldCollation> _collations;
 
   public AggregateOperator(OpChainExecutionContext context, MultiStageOperator input, AggregateNode node) {
+    this(context, input, node, new int[0]);
+  }
+
+  @VisibleForTesting
+  @Nullable
+  MultistageGroupByExecutor getGroupByExecutor() {
+    return _groupByExecutor;
+  }
+
+  /// @param mvKeyIndexes the positions of the multi-value keys in the group keys, empty for a plain aggregate. See
+  ///                     [MvAggregateOperator].
+  protected AggregateOperator(OpChainExecutionContext context, MultiStageOperator input, AggregateNode node,
+      int[] mvKeyIndexes) {
     super(context);
     _resultSchema = node.getDataSchema();
     _aggFunctions = getAggFunctions(node.getAggCalls());
@@ -136,17 +149,18 @@ public class AggregateOperator extends MultiStageOperator {
 
     // Initialize the appropriate executor.
     AggregateNode.AggType aggType = node.getAggType();
-    // TODO: Allow leaf return final result for non-group-by queries
     boolean leafReturnFinalResult = node.isLeafReturnFinalResult();
     _isGroupBy = !groupKeys.isEmpty();
     if (!_isGroupBy) {
       _aggregationExecutor =
-          new MultistageAggregationExecutor(_aggFunctions, filterArgIds, maxFilterArgId, aggType, _resultSchema);
+          new MultistageAggregationExecutor(_aggFunctions, filterArgIds, maxFilterArgId, aggType, leafReturnFinalResult,
+              _resultSchema);
       _groupByExecutor = null;
     } else {
       _groupByExecutor =
-          new MultistageGroupByExecutor(getGroupKeyIds(groupKeys), _aggFunctions, filterArgIds, maxFilterArgId, aggType,
-              leafReturnFinalResult, _resultSchema, context.getOpChainMetadata(), node.getNodeHint());
+          new MultistageGroupByExecutor(getGroupKeyIds(groupKeys), mvKeyIndexes, _aggFunctions, filterArgIds,
+              maxFilterArgId, aggType, leafReturnFinalResult, _resultSchema, context.getOpChainMetadata(),
+              node.getNodeHint());
       _aggregationExecutor = null;
     }
   }
@@ -160,9 +174,30 @@ public class AggregateOperator extends MultiStageOperator {
     return minGroupTrimSize != null ? minGroupTrimSize : Server.DEFAULT_MSE_MIN_GROUP_TRIM_SIZE;
   }
 
-  private static boolean getErrorOnNumGroupsLimit(PlanNode.NodeHint nodeHint, Map<String, String> opChainMetadata) {
+  /// The error message when an operator reaches `numGroupsLimit` and `errorOnNumGroupsLimit` is set.
+  static String numGroupsLimitReachedMessage(String operatorId) {
+    return "NUM_GROUPS_LIMIT has been reached at: " + operatorId;
+  }
+
+  /// Resolves `errorOnNumGroupsLimit` for an aggregate: its `error_on_num_groups_limit` hint wins, else the query
+  /// option. [LeafOperator] uses it too, for the aggregate that the leaf runs in the single-stage engine.
+  static boolean getErrorOnNumGroupsLimit(PlanNode.NodeHint nodeHint, Map<String, String> opChainMetadata) {
     String option = getOption(nodeHint, PinotHintOptions.AggregateOptions.ERROR_ON_NUM_GROUPS_LIMIT);
     return option != null ? Boolean.parseBoolean(option) : QueryOptionsUtils.getErrorOnNumGroupsLimit(opChainMetadata);
+  }
+
+  /// Resolves `numGroupsLimit` for an aggregate: its `num_groups_limit` hint wins, else the query option, or `null`
+  /// when neither is set so the server default applies. [LeafOperator] and [MultistageGroupByExecutor] share this so
+  /// both stages resolve the limit identically.
+  @Nullable
+  static Integer getNumGroupsLimit(@Nullable PlanNode.NodeHint nodeHint, Map<String, String> opChainMetadata) {
+    if (nodeHint != null) {
+      String option = getOption(nodeHint, PinotHintOptions.AggregateOptions.NUM_GROUPS_LIMIT);
+      if (option != null) {
+        return Integer.parseInt(option);
+      }
+    }
+    return QueryOptionsUtils.getNumGroupsLimit(opChainMetadata);
   }
 
   @Nullable
@@ -265,15 +300,15 @@ public class AggregateOperator extends MultiStageOperator {
         if (_groupByExecutor.isNumGroupsLimitReached()) {
           if (_errorOnNumGroupsLimit) {
             throw QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.asException(
-                "NUM_GROUPS_LIMIT has been reached at: " + _operatorId);
+                numGroupsLimitReachedMessage(_operatorId));
           } else {
             _statMap.merge(StatKey.NUM_GROUPS_LIMIT_REACHED, true);
             _input.earlyTerminate();
           }
         }
         if (_groupByExecutor.getNumGroups() >= _groupByExecutor.getNumGroupsWarningLimit()) {
-          LOGGER.warn("numGroups reached warning limit: {} (actual: {})",
-              _groupByExecutor.getNumGroupsWarningLimit(), _groupByExecutor.getNumGroups());
+          LOGGER.warn("numGroups reached warning limit: {} (actual: {})", _groupByExecutor.getNumGroupsWarningLimit(),
+              _groupByExecutor.getNumGroups());
           _statMap.merge(StatKey.NUM_GROUPS_WARNING_LIMIT_REACHED, true);
         }
         return dataBlock;

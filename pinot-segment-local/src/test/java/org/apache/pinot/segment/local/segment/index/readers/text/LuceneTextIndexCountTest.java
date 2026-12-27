@@ -55,6 +55,7 @@ import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Covers the `count(*)` short-circuit: [LuceneTextIndexReader#getNumMatchingDocs] and the
@@ -147,8 +148,8 @@ public class LuceneTextIndexCountTest {
   public void testCountMatchesMaterializedDocIds(String query, String options)
       throws IOException {
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, INDEX_DIR, DOCS.length, Map.of())) {
-      int expected = reader.getDocIds(query, options).getCardinality();
-      assertEquals(reader.getNumMatchingDocs(query, options), expected,
+      int expected = reader.getDocIds(query, options, DOCS.length).getCardinality();
+      assertEquals(reader.getNumMatchingDocs(query, options, DOCS.length), expected,
           "count disagreed with materialized doc ids for query: " + query);
     }
   }
@@ -157,10 +158,10 @@ public class LuceneTextIndexCountTest {
   public void testCountIsExactForKnownQueries()
       throws IOException {
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, INDEX_DIR, DOCS.length, Map.of())) {
-      assertEquals(reader.getNumMatchingDocs("order", null), 4);
-      assertEquals(reader.getNumMatchingDocs("connection", null), 2);
-      assertEquals(reader.getNumMatchingDocs("sentinelall", null), DOCS.length);
-      assertEquals(reader.getNumMatchingDocs("nonexistentterm", null), 0);
+      assertEquals(reader.getNumMatchingDocs("order", null, DOCS.length), 4);
+      assertEquals(reader.getNumMatchingDocs("connection", null, DOCS.length), 2);
+      assertEquals(reader.getNumMatchingDocs("sentinelall", null, DOCS.length), DOCS.length);
+      assertEquals(reader.getNumMatchingDocs("nonexistentterm", null, DOCS.length), 0);
     }
   }
 
@@ -208,31 +209,30 @@ public class LuceneTextIndexCountTest {
       for (Object[] row : queries()) {
         String q = (String) row[0];
         String o = (String) row[1];
-        assertEquals(permuted.getNumMatchingDocs(q, o), permuted.getDocIds(q, o).getCardinality(),
+        int count = permuted.getNumMatchingDocs(q, o, DOCS.length);
+        assertEquals(count, permuted.getDocIds(q, o, DOCS.length).getCardinality(),
             "count disagreed with doc ids under a permuted mapping for query: " + q);
-        assertEquals(permuted.getNumMatchingDocs(q, o), identity.getNumMatchingDocs(q, o),
+        assertEquals(count, identity.getNumMatchingDocs(q, o, DOCS.length),
             "count changed with doc id order for query: " + q);
       }
     }
   }
 
-  /// A Lucene index larger than the segment means a broken doc-id mapping. Counting does not consult the
-  /// translator, so it must refuse the fast path and fall back to the doc-id path, which fails loudly rather
-  /// than returning an inflated count.
+  /// Both query paths reject an oversized index even when a persisted Skip setting removes translator bounds checks.
   @Test
-  public void testOversizedIndexFallsBackInsteadOfCountingWrong()
+  public void testOversizedIndexRejectsInvalidDocIds()
       throws Exception {
     int understatedNumDocs = DOCS.length - 4;
     try (LuceneTextIndexReader reader =
         new LuceneTextIndexReader(COLUMN, INDEX_DIR, understatedNumDocs, Map.of())) {
-      try {
-        int count = reader.getNumMatchingDocs("sentinelall", null);
-        assertTrue(count <= understatedNumDocs,
-            "returned a count larger than the segment (" + count + " > " + understatedNumDocs + ")");
-      } catch (RuntimeException e) {
-        // Falling back and failing loudly is the intended behaviour for a broken mapping. The fallback runs
-        // getDocIds, whose translator throws, and getNumMatchingDocs rewraps it with its own wording.
-        assertTrue(e.getMessage().contains("text index"), "unexpected failure: " + e.getMessage());
+      RuntimeException countFailure = expectThrows(RuntimeException.class,
+          () -> reader.getNumMatchingDocs("sentinelall", null, understatedNumDocs));
+      RuntimeException idsFailure =
+          expectThrows(RuntimeException.class, () -> reader.getDocIds("sentinelall", null, understatedNumDocs));
+      for (RuntimeException failure : new RuntimeException[]{countFailure, idsFailure}) {
+        assertTrue(failure.getMessage().contains("text index"));
+        assertTrue(failure.getCause() instanceof IllegalStateException);
+        assertTrue(failure.getCause().getMessage().contains("exceeding segment document count"));
       }
     }
   }
@@ -250,7 +250,7 @@ public class LuceneTextIndexCountTest {
     String phrase = "\"place order\"";
     int fullCount;
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, INDEX_DIR, DOCS.length, Map.of())) {
-      fullCount = reader.getNumMatchingDocs(phrase, null);
+      fullCount = reader.getNumMatchingDocs(phrase, null, DOCS.length);
       assertTrue(fullCount > 0, "phrase should match without a deadline");
     }
 
@@ -262,8 +262,8 @@ public class LuceneTextIndexCountTest {
         QueryThreadContext ignored =
             QueryThreadContext.open(expiredContext, ThreadAccountantUtils.getNoOpAccountant())) {
       // A phrase cannot be counted from index metadata, so this reaches the collecting branch.
-      int counted = reader.getNumMatchingDocs(phrase, null);
-      int collected = reader.getDocIds(phrase, null).getCardinality();
+      int counted = reader.getNumMatchingDocs(phrase, null, DOCS.length);
+      int collected = reader.getDocIds(phrase, null, DOCS.length).getCardinality();
       assertTrue(counted < fullCount, "counting ignored the expired deadline: " + counted + " of " + fullCount);
       assertEquals(counted, collected, "counting and collecting disagreed under an expired deadline");
     }

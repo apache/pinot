@@ -22,6 +22,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.utils.DataSchema;
 
 
@@ -55,6 +56,12 @@ public interface MaterializedViewQueryExecutor extends Closeable {
   /// @throws IOException if communication with the broker fails or the schema frame is missing
   QueryHandle executeQuery(String sql, Map<String, String> authHeaders)
       throws IOException;
+
+  /// Issues a refresh query with its destination table name for diagnostics.
+  default QueryHandle executeQuery(String sql, Map<String, String> authHeaders, @Nullable String viewTableName)
+      throws IOException {
+    return executeQuery(sql, authHeaders);
+  }
 
   /// Streaming handle for a single executing query: exposes the schema plus a row iterator
   /// backed by the underlying transport.

@@ -58,12 +58,19 @@
                         <include>com.google.common.**</include>
                       </includes>
                     </relocation>
+                    <!-- Spark provides its own Netty. Keep Pinot's gRPC providers and Netty JNI libraries isolated. -->
                     <relocation>
                       <pattern>io</pattern>
-                      <shadedPattern>${shadeBase}.io</shadedPattern>
+                      <shadedPattern>org.apache.pinot.shaded.io</shadedPattern>
                       <includes>
                         <include>io.grpc.**</include>
+                        <include>io.netty.**</include>
                       </includes>
+                    </relocation>
+                    <relocation>
+                      <pattern>^META-INF/native/(lib)?netty_</pattern>
+                      <shadedPattern>META-INF/native/$1org_apache_pinot_shaded_netty_</shadedPattern>
+                      <rawString>true</rawString>
                     </relocation>
                   </relocations>
                 </configuration>
@@ -169,7 +176,6 @@
             --add-opens=java.base/java.lang.reflect=ALL-UNNAMED
             --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
             -Dio.netty.tryReflectionSetAccessible=true
-            -Dio.grpc.netty.shaded.io.netty.tryReflectionSetAccessible=true
           </argLine>
         </configuration>
       </plugin>

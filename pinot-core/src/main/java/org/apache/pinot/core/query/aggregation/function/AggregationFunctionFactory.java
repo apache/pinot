@@ -222,8 +222,9 @@ public class AggregationFunctionFactory {
           case MAXLONG:
             return new MaxLongAggregationFunction(arguments, nullHandlingEnabled);
           case SUM:
-          case SUM0:
             return new SumAggregationFunction(arguments, nullHandlingEnabled);
+          case SUM0:
+            return new Sum0AggregationFunction(arguments, nullHandlingEnabled);
           case SUMINT:
             return new SumIntAggregationFunction(arguments, nullHandlingEnabled);
           case SUMLONG:
@@ -290,6 +291,8 @@ public class AggregationFunctionFactory {
             return new DistinctAvgAggregationFunction(arguments, nullHandlingEnabled);
           case IDSET:
             return new IdSetAggregationFunction(arguments, nullHandlingEnabled);
+          case TEXTSCORESTATS:
+            return new TextScoreStatsAggregationFunction(arguments, nullHandlingEnabled);
           case COUNTMV:
             return new CountMVAggregationFunction(arguments, nullHandlingEnabled);
           case MINMV:

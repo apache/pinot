@@ -18,17 +18,21 @@
  */
 package org.apache.pinot.plugin.minion.tasks.materializedview;
 
+import java.net.URI;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.apache.helix.AccessOption;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
+import org.apache.pinot.common.auth.StaticTokenAuthProvider;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.restlet.resources.StartReplaceSegmentsRequest;
 import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
 import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.minion.PinotTaskConfig;
@@ -37,12 +41,17 @@ import org.apache.pinot.materializedview.metadata.PartitionFingerprint;
 import org.apache.pinot.materializedview.metadata.PartitionInfo;
 import org.apache.pinot.materializedview.metadata.PartitionState;
 import org.apache.pinot.materializedview.scheduler.MaterializedViewTaskUtils;
+import org.apache.pinot.minion.MinionConf;
 import org.apache.pinot.minion.MinionContext;
+import org.apache.pinot.plugin.minion.tasks.SegmentConversionUtils;
+import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.zookeeper.data.Stat;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -50,6 +59,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -67,6 +77,37 @@ public class MaterializedViewTaskExecutorTest {
   private static final String TABLE = "mv_orders";
   private static final long WINDOW_START = 1_700_000_000_000L;
   private static final long WINDOW_END = 1_700_086_400_000L;
+
+  @Test
+  public void testEmptyWindowReplacementUsesPublicationCredential()
+      throws Exception {
+    String tableName = TABLE + "_OFFLINE";
+    String segmentName = tableName + "_" + WINDOW_START + "_" + WINDOW_END;
+    URI controller = URI.create("https://controller.example/");
+    String uploadUrl = controller.resolve("segments").toString();
+    AuthProvider readAuthProvider = new StaticTokenAuthProvider("Basic read-test");
+    MinionConf minionConf = new MinionConf(Map.of("task.materializedview.auth.token", "publisher-test"));
+    MaterializedViewTaskExecutor executor = new MaterializedViewTaskExecutor(null, minionConf, null);
+    ArgumentCaptor<AuthProvider> publicationProviders = ArgumentCaptor.forClass(AuthProvider.class);
+
+    try (MockedStatic<SegmentConversionUtils> segments = mockStatic(SegmentConversionUtils.class)) {
+      segments.when(() -> SegmentConversionUtils.getSegmentNamesForTable(tableName, controller, readAuthProvider))
+          .thenReturn(Set.of(segmentName));
+      segments.when(() -> SegmentConversionUtils.startSegmentReplace(eq(tableName), eq(uploadUrl),
+          any(StartReplaceSegmentsRequest.class), any(AuthProvider.class))).thenReturn("lineage-entry");
+
+      executor.replaceWindowSegments(tableName, WINDOW_START, WINDOW_END, List.of(), uploadUrl, readAuthProvider);
+
+      segments.verify(() -> SegmentConversionUtils.getSegmentNamesForTable(tableName, controller, readAuthProvider));
+      segments.verify(() -> SegmentConversionUtils.startSegmentReplace(eq(tableName), eq(uploadUrl),
+          any(StartReplaceSegmentsRequest.class), publicationProviders.capture()));
+      segments.verify(() -> SegmentConversionUtils.endSegmentReplace(eq(tableName), eq(uploadUrl), eq("lineage-entry"),
+          eq(minionConf.getEndReplaceSegmentsTimeoutMs()), publicationProviders.capture()));
+    }
+    for (AuthProvider provider : publicationProviders.getAllValues()) {
+      assertEquals(provider.getRequestHeaders(), Map.of("Authorization", "Basic publisher-test"));
+    }
+  }
 
   @Test
   public void testUnderLimitPasses() {

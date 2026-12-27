@@ -135,6 +135,32 @@ public class LuceneTextIndexQueryCacheTest {
   }
 
   @Test
+  public void testDictionaryQueriesShareParsingWithSegmentSpecificMatches()
+      throws Exception {
+    TextIndexConfig config = new TextIndexConfigBuilder().withBuildOnDictionary(true).build();
+    File firstDir = new File(TEMP_DIR, "firstDictionary");
+    File secondDir = new File(TEMP_DIR, "secondDictionary");
+    for (File indexDir : List.of(firstDir, secondDir)) {
+      FileUtils.forceMkdir(indexDir);
+      try (LuceneTextIndexCreator creator = new LuceneTextIndexCreator(COLUMN, indexDir, true, false, null, null,
+          config)) {
+        for (int i = 0; i < DOCS.length; i++) {
+          creator.add(DOCS[indexDir.equals(firstDir) ? i : DOCS.length - 1 - i]);
+        }
+        creator.seal();
+      }
+    }
+    CountingCache cache = new CountingCache();
+    try (LuceneTextIndexReader first = new LuceneTextIndexReader(COLUMN, firstDir, DOCS.length, config);
+        LuceneTextIndexReader second = new LuceneTextIndexReader(COLUMN, secondDir, DOCS.length, config)) {
+      assertEquals(first.getDictIds("alice", null, cache).toArray(), new int[]{0});
+      assertEquals(second.getDictIds("alice", null, cache).toArray(), new int[]{3});
+      assertEquals(cache.computeCount(), 1);
+      assertEquals(first.getDictIds("alice", null).toArray(), new int[]{0});
+    }
+  }
+
+  @Test
   public void testNoCacheMeansNoSharing()
       throws Exception {
     try (LuceneTextIndexReader reader = reader(configWithProperties(Map.of()))) {
@@ -142,7 +168,7 @@ public class LuceneTextIndexQueryCacheTest {
       Query b = reader.buildQuery("order", null, null);
       assertNotSame(b, a);
       assertEquals(b, a);
-      assertEquals(reader.getNumMatchingDocs("order", null, null), 2);
+      assertEquals(reader.getNumMatchingDocs("order", null, null, DOCS.length), 2);
     }
   }
 
@@ -176,8 +202,8 @@ public class LuceneTextIndexQueryCacheTest {
             configWithProperties(Map.of(FieldConfig.TEXT_INDEX_USE_AND_FOR_MULTI_TERM_QUERIES, "true")))) {
       assertNotEquals(andReader.buildQuery("failed order", null, cache),
           orReader.buildQuery("failed order", null, cache));
-      assertEquals(orReader.getNumMatchingDocs("failed order", null, cache), 3);
-      assertEquals(andReader.getNumMatchingDocs("failed order", null, cache), 1);
+      assertEquals(orReader.getNumMatchingDocs("failed order", null, cache, DOCS.length), 3);
+      assertEquals(andReader.getNumMatchingDocs("failed order", null, cache, DOCS.length), 1);
     }
   }
 
@@ -231,23 +257,23 @@ public class LuceneTextIndexQueryCacheTest {
   /// Guards overload resolution for [MultiColumnTextIndexReader].
   ///
   /// Cast null options to String to select the column-aware overloads instead of the overloads
-  /// ending in a query-scoped cache.
+  /// taking a query-scoped cache.
   @Test
   public void testMultiColumnNullOptionsWithExplicitCast() {
     MultiColumnTextIndexReader reader = multiColumnReaderReturning(new MutableRoaringBitmap());
-    assertEquals(reader.getDocIds("body", "error", (String) null).getCardinality(), 0);
-    assertEquals(reader.getNumMatchingDocs("body", "error", (String) null), 0);
+    assertEquals(reader.getDocIds("body", "error", (String) null, 0).getCardinality(), 0);
+    assertEquals(reader.getNumMatchingDocs("body", "error", (String) null, 0), 0);
   }
 
   private static MultiColumnTextIndexReader multiColumnReaderReturning(MutableRoaringBitmap docIds) {
     return new MultiColumnTextIndexReader() {
       @Override
-      public MutableRoaringBitmap getDocIds(String column, String searchQuery, String optionsString) {
+      public MutableRoaringBitmap getDocIds(String column, String searchQuery, String optionsString, int numDocs) {
         return docIds;
       }
 
       @Override
-      public MutableRoaringBitmap getDocIds(String searchQuery) {
+      public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
         return docIds;
       }
 

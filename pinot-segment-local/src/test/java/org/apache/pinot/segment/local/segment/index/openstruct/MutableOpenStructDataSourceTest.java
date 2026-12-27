@@ -137,13 +137,13 @@ public class MutableOpenStructDataSourceTest {
       MutableOpenStructDataSource ds = new MutableOpenStructDataSource(spec(), idx, 1);
       DataSource first = ds.getDataSource("clicks");
       assertNotNull(first);
-      assertTrue(first.getNullValueVector().getNullBitmap().isEmpty());
+      assertTrue(first.getNullValueVector().getNullBitmap(1).isEmpty());
 
       idx.index(1, Map.of("clicks", 7L));
       idx.index(2, Map.of("clicks", "not-a-long"));
 
       assertSame(ds.getDataSource("clicks"), first);
-      assertTrue(first.getNullValueVector().getNullBitmap().isEmpty());
+      assertTrue(first.getNullValueVector().getNullBitmap(1).isEmpty());
     }
   }
 
@@ -156,9 +156,27 @@ public class MutableOpenStructDataSourceTest {
       idx.index(0, Map.of("country", "US"));
       idx.index(1, Map.of("clicks", 5L));
       MutableOpenStructDataSource ds = new MutableOpenStructDataSource(spec(), idx, 2);
-      ImmutableRoaringBitmap nulls = ds.getDataSource("clicks").getNullValueVector().getNullBitmap();
+      ImmutableRoaringBitmap nulls = ds.getDataSource("clicks").getNullValueVector().getNullBitmap(2);
       assertTrue(nulls.contains(0));
       assertFalse(nulls.contains(1));
+    }
+  }
+
+  /// A key's source counts the documents of the snapshot, not the capacity of the index, so its null bitmap over its
+  /// own count holds only the counted documents missing the key.
+  @Test
+  public void testKeyDataSourceCountsSnapshotDocs()
+      throws Exception {
+    try (MutableOpenStructIndex idx = new MutableOpenStructIndex("metrics", "testTable_REALTIME", spec(),
+        OpenStructIndexConfig.DEFAULT, _mm, 100)) {
+      idx.index(0, Map.of("country", "US"));
+      idx.index(1, Map.of("clicks", 5L));
+      MutableOpenStructDataSource ds = new MutableOpenStructDataSource(spec(), idx, 2);
+      idx.index(2, Map.of("country", "CA"));
+      DataSource clicks = ds.getDataSource("clicks");
+      int numDocs = clicks.getDataSourceMetadata().getNumDocs();
+      assertEquals(numDocs, 2);
+      assertEquals(clicks.getNullValueVector().getNullBitmap(numDocs), MutableRoaringBitmap.bitmapOf(0));
     }
   }
 
@@ -192,8 +210,8 @@ public class MutableOpenStructDataSourceTest {
       // The inverted index mirrors the dictionary reservation: slot 0 exists but stays empty
       // (no doc explicitly wrote the default), slot 1 holds the doc that wrote the real value.
       MutableKeyColumn col = idx.getKeyColumn("clicks");
-      assertTrue(col.getInvertedIndex().getDocIds(0).isEmpty());
-      assertTrue(col.getInvertedIndex().getDocIds(1).contains(0));
+      assertTrue(col.getInvertedIndex().getDocIds(0, 1).isEmpty());
+      assertTrue(col.getInvertedIndex().getDocIds(1, 1).contains(0));
     }
   }
 
@@ -271,9 +289,9 @@ public class MutableOpenStructDataSourceTest {
 
       // Absent docs are folded into the reserved default's (dictId 0) postings, matching what a
       // sealed segment would have built for the same rows.
-      assertEquals(clicks.getInvertedIndex().getDocIds(0), MutableRoaringBitmap.bitmapOf(1, 2, 4, 5));
+      assertEquals(clicks.getInvertedIndex().getDocIds(0, numDocs), MutableRoaringBitmap.bitmapOf(1, 2, 4, 5));
       int dictIdOfFive = clicks.getDictionary().indexOf(5L);
-      assertEquals(clicks.getInvertedIndex().getDocIds(dictIdOfFive), MutableRoaringBitmap.bitmapOf(0));
+      assertEquals(clicks.getInvertedIndex().getDocIds(dictIdOfFive, numDocs), MutableRoaringBitmap.bitmapOf(0));
     }
   }
 
@@ -291,7 +309,9 @@ public class MutableOpenStructDataSourceTest {
       assertNotNull(clicks);
 
       // dictId 0's postings = {3} (explicit write) folded with the absent complement {1,2,4,5}.
-      assertEquals(clicks.getInvertedIndex().getDocIds(0), MutableRoaringBitmap.bitmapOf(1, 2, 3, 4, 5));
+      assertEquals(clicks.getInvertedIndex().getDocIds(0, numDocs), MutableRoaringBitmap.bitmapOf(1, 2, 3, 4, 5));
+      // The null bitmap the postings are folded with stays the absent complement.
+      assertEquals(clicks.getNullValueVector().getNullBitmap(numDocs), MutableRoaringBitmap.bitmapOf(1, 2, 4, 5));
     }
   }
 

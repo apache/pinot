@@ -41,6 +41,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
+/// Base class of the combine operators that stream their results block by block instead of merging them into one.
+///
+/// A streaming combine returns its data blocks first and then a single [MetadataResultsBlock]. The final block is the
+/// only one whose metadata reaches the instance response: [StreamingInstanceResponseOperator] streams the data
+/// blocks without their metadata, and builds the response from the final block. So the final block must carry all
+/// the metadata of the query, merged over every segment: the execution stats and anything a subclass reports, such
+/// as the group flags of [StreamingGroupByCombineOperator].
 @SuppressWarnings({"rawtypes", "unchecked"})
 public abstract class BaseStreamingCombineOperator<T extends BaseResultsBlock> extends BaseCombineOperator<T> {
   private static final Logger LOGGER = LoggerFactory.getLogger(BaseStreamingCombineOperator.class);

@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.plugin.inputformat.arrow;
 
-import com.google.common.base.Preconditions;
 import java.io.ByteArrayInputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
@@ -71,15 +70,17 @@ public class ArrowMessageDecoder implements StreamMessageDecoder<byte[]> {
     }
     RecordExtractorConfig extractorConfig = null;
     if (configClass != null) {
-      extractorConfig = PluginManager.get().createInstance(configClass);
+      extractorConfig = PluginManager.get().createTypedInstance(configClass, RecordExtractorConfig.class);
       extractorConfig.init(props);
     }
     // Validate the extractor extends ArrowRecordExtractor: the decoder loop calls `setReader` per batch,
     // and that hook only exists on this base class.
-    Object extractor = PluginManager.get().createInstance(extractorClass);
-    Preconditions.checkState(extractor instanceof ArrowRecordExtractor,
-        "Record extractor class %s must extend ArrowRecordExtractor", extractorClass);
-    _extractor = (ArrowRecordExtractor) extractor;
+    try {
+      _extractor = PluginManager.get().createTypedInstance(extractorClass, ArrowRecordExtractor.class);
+    } catch (ClassCastException e) {
+      throw new IllegalStateException(
+          "Record extractor class " + extractorClass + " must extend ArrowRecordExtractor", e);
+    }
     _extractor.init(fieldsToRead, extractorConfig);
     _streamTopicName = topicName;
 

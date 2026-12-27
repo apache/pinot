@@ -21,6 +21,7 @@ package org.apache.pinot.segment.local.upsert.merger;
 import java.util.List;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.spi.config.table.UpsertConfig;
+import org.apache.pinot.spi.utils.PinotReflectionUtils;
 
 
 public class PartialUpsertMergerFactory {
@@ -34,8 +35,9 @@ public class PartialUpsertMergerFactory {
     // If a custom implementation is provided in config, initialize an implementation and return.
     if (StringUtils.isNotBlank(customMergerClassName)) {
       try {
-        Class<?> partialUpsertMergerClass = Class.forName(customMergerClassName);
-        return (PartialUpsertMerger) partialUpsertMergerClass.getConstructor(List.class, List.class, UpsertConfig.class)
+        return PinotReflectionUtils.loadClassWithoutInitializing(customMergerClassName, PartialUpsertMerger.class,
+                PartialUpsertMergerFactory.class.getClassLoader())
+            .getConstructor(List.class, List.class, UpsertConfig.class)
             .newInstance(primaryKeyColumns, comparisonColumns, upsertConfig);
       } catch (Exception e) {
         throw new RuntimeException(

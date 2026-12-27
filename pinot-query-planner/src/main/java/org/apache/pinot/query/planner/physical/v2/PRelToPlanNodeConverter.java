@@ -37,7 +37,6 @@ import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.core.Values;
 import org.apache.calcite.rel.core.Window;
 import org.apache.calcite.rel.type.RelDataType;
-import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rel.type.RelRecordType;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.sql.type.SqlTypeName;
@@ -46,6 +45,7 @@ import org.apache.pinot.calcite.rel.rules.GroupingSetsPlanUtils;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.DatabaseUtils;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.logical.RexExpressionUtils;
@@ -65,6 +65,7 @@ import org.apache.pinot.query.planner.plannode.SortNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
 import org.apache.pinot.query.planner.plannode.ValueNode;
 import org.apache.pinot.query.planner.plannode.WindowNode;
+import org.apache.pinot.query.type.OpenStructSqlType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -226,11 +227,8 @@ public class PRelToPlanNodeConverter {
 
   public static TableScanNode convertTableScan(TableScan node) {
     String tableName = getTableNameFromTableScan(node);
-    List<RelDataTypeField> fields = node.getRowType().getFieldList();
-    List<String> columns = new ArrayList<>(fields.size());
-    for (RelDataTypeField field : fields) {
-      columns.add(field.getName());
-    }
+    // Servers read the physical columns, which can differ from the field names; see [PinotTable]
+    List<String> columns = PinotTable.getPhysicalColumnNames(node);
     return new TableScanNode(DEFAULT_STAGE_ID, toDataSchema(node.getRowType()), NodeHint.fromRelHints(node.getHints()),
         List.of(), tableName, columns);
   }
@@ -293,6 +291,10 @@ public class PRelToPlanNodeConverter {
   }
 
   public static ColumnDataType convertToColumnDataType(RelDataType relDataType) {
+    if (relDataType instanceof OpenStructSqlType) {
+      // The leaf returns an OPEN_STRUCT column as JSON text, as the single-stage engine does
+      return ColumnDataType.JSON;
+    }
     SqlTypeName sqlTypeName = relDataType.getSqlTypeName();
     if (sqlTypeName == SqlTypeName.NULL) {
       return ColumnDataType.UNKNOWN;

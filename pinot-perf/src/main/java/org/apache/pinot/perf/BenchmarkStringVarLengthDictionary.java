@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -129,8 +129,8 @@ public class BenchmarkStringVarLengthDictionary {
     fixedDictionarySegmentGeneratorConfig.setFormat(FileFormat.AVRO);
     fixedDictionarySegmentGeneratorConfig.setSegmentName(segmentName);
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(fixedDictionarySegmentGeneratorConfig, new GenericRowRecordReader(rows));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(fixedDictionarySegmentGeneratorConfig,
+        new GenericRowRecordReader(rows));
     driver.build();
 
     // Update table config for variable length string dictionary
@@ -143,8 +143,8 @@ public class BenchmarkStringVarLengthDictionary {
     varLengthDictionarySegmentGeneratorConfig.setOutDir(varLengthIndexDir.getParent());
     varLengthDictionarySegmentGeneratorConfig.setFormat(FileFormat.AVRO);
     varLengthDictionarySegmentGeneratorConfig.setSegmentName(varSegmentName);
-    driver = new SegmentIndexCreationDriverImpl();
-    driver.init(varLengthDictionarySegmentGeneratorConfig, new GenericRowRecordReader(rows));
+    driver = new SegmentIndexCreationDriver(varLengthDictionarySegmentGeneratorConfig,
+        new GenericRowRecordReader(rows));
     driver.build();
 
     _immutableSegmentWithFixedDictionary = ImmutableSegmentLoader.load(fixedLengthIndexDir, ReadMode.mmap);

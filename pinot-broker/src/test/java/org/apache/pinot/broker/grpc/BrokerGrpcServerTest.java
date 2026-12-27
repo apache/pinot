@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.broker.grpc;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
 import java.net.ServerSocket;
@@ -30,6 +31,7 @@ import org.apache.pinot.common.proto.Broker;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
@@ -213,6 +215,55 @@ public class BrokerGrpcServerTest {
     verify(_brokerMetrics).addMeteredGlobalValue(
         eq(BrokerMeter.GRPC_BYTES_RECEIVED), eq((long) request.getSerializedSize()));
     verify(_brokerMetrics).addMeteredGlobalValue(eq(BrokerMeter.GRPC_BYTES_SENT), anyLong());
+  }
+
+  @Test
+  public void testRefreshUsesProtocolSqlAndKeepsAuthenticationMetadata()
+      throws Exception {
+    String query = "SELECT col FROM testTable";
+    Broker.BrokerRequest request = Broker.BrokerRequest.newBuilder().setSql(query)
+        .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true")
+        .putMetadata(CommonConstants.Broker.Request.SQL, "metadata")
+        .putMetadata(CommonConstants.Broker.Request.QUERY_OPTIONS, "trace=true")
+        .putMetadata("test-auth", "test-value").build();
+    when(_brokerRequestHandler.handleRequest(any(), any(), any(), any(), any())).thenAnswer(invocation -> {
+      JsonNode body = invocation.getArgument(0);
+      assertEquals(body.get(CommonConstants.Broker.Request.SQL).asText(), query);
+      assertFalse(body.has(CommonConstants.Broker.Request.QUERY_OPTIONS));
+      GrpcRequesterIdentity identity = invocation.getArgument(2);
+      assertTrue(identity.getMetadata().containsEntry("test-auth", "test-value"));
+      return new BrokerResponseNative();
+    });
+    _brokerGrpcServer.submit(request, createMockStreamObserver(new ArrayList<>()));
+    verify(_brokerRequestHandler).handleRequest(any(), any(), any(), any(), any());
+  }
+
+  @Test
+  public void testMaterializedViewRefreshAcknowledgmentRequiresBrokerValidation()
+      throws Exception {
+    String versionKey = CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION;
+    Broker.BrokerRequest request = Broker.BrokerRequest.newBuilder().setSql("SELECT col FROM testTable")
+        .putMetadata(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH, "true")
+        .putMetadata(versionKey, CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1)
+        .build();
+    BrokerResponseNative brokerResponse = new BrokerResponseNative();
+    DataSchema dataSchema = new DataSchema(new String[]{"col"}, new ColumnDataType[]{ColumnDataType.STRING});
+    brokerResponse.setResultTable(new ResultTable(dataSchema, List.of()));
+    when(_brokerRequestHandler.handleRequest(any(), any(), any(), any(), any())).thenReturn(brokerResponse)
+        .thenAnswer(invocation -> {
+          GrpcRequesterIdentity.markMaterializedViewRefreshValidated(invocation.getArgument(2));
+          return brokerResponse;
+        });
+
+    List<Broker.BrokerResponse> responses = new ArrayList<>();
+    _brokerGrpcServer.submit(request, createMockStreamObserver(responses));
+    assertFalse(responses.getFirst().containsMetadata(versionKey));
+
+    responses.clear();
+    _brokerGrpcServer.submit(request, createMockStreamObserver(responses));
+    assertEquals(responses.getFirst().getMetadataOrThrow(versionKey),
+        CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1);
+    assertFalse(responses.get(1).containsMetadata(versionKey));
   }
 
   @Test

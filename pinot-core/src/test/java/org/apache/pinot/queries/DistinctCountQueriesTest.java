@@ -20,6 +20,7 @@ package org.apache.pinot.queries;
 
 import com.clearspring.analytics.stream.cardinality.HyperLogLog;
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
+import com.dynatrace.hash4j.distinctcount.UltraLogLog;
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -49,8 +50,9 @@ import org.apache.pinot.core.query.aggregation.groupby.GroupKeyGenerator;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.local.utils.ObjectSerDeUtils;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -179,8 +181,8 @@ public class DistinctCountQueriesTest extends BaseQueriesTest {
     segmentGeneratorConfig.setSegmentName(SEGMENT_NAME);
     segmentGeneratorConfig.setOutDir(INDEX_DIR.getPath());
 
-    SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-    driver.init(segmentGeneratorConfig, new GenericRowRecordReader(records));
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(segmentGeneratorConfig,
+        new GenericRowRecordReader(records));
     driver.build();
 
     ImmutableSegment immutableSegment = ImmutableSegmentLoader.load(new File(INDEX_DIR, SEGMENT_NAME), ReadMode.mmap);
@@ -384,6 +386,8 @@ public class DistinctCountQueriesTest extends BaseQueriesTest {
           interSegmentsExpectedResults);
     }
 
+    assertDictionaryBasedSketchesMatchScan(query, ObjectSerDeUtils.HYPER_LOG_LOG_SER_DE);
+
     // Regular aggregation
     query = query + " WHERE intColumn >= 500";
 
@@ -425,6 +429,53 @@ public class DistinctCountQueriesTest extends BaseQueriesTest {
     HyperLogLog hll = (HyperLogLog) aggregationResult.get(0);
     // Check log2m is 12
     assertEquals(hll.sizeof(), 2732);
+  }
+
+  @Test
+  public void testHLLPlus() {
+    // The last function keeps the sparse representation
+    String query = "SELECT DISTINCTCOUNTHLLPLUS(intColumn), DISTINCTCOUNTHLLPLUS(longColumn), "
+        + "DISTINCTCOUNTHLLPLUS(floatColumn), DISTINCTCOUNTHLLPLUS(doubleColumn), DISTINCTCOUNTHLLPLUS(stringColumn), "
+        + "DISTINCTCOUNTHLLPLUS(longColumn, 12, 20) FROM testTable";
+    List<Object> dictionaryBasedResult =
+        assertDictionaryBasedSketchesMatchScan(query, ObjectSerDeUtils.HYPER_LOG_LOG_PLUS_SER_DE);
+    for (Object result : dictionaryBasedResult) {
+      long actualResult = ((HyperLogLogPlus) result).cardinality();
+      int expectedResult = _values.size();
+      // The standard deviation of the error for p 12 is 1.625%, allow 5% error
+      assertEquals(actualResult, expectedResult, expectedResult * 0.05);
+    }
+  }
+
+  @Test
+  public void testULL() {
+    String query = "SELECT DISTINCTCOUNTULL(intColumn), DISTINCTCOUNTULL(longColumn), DISTINCTCOUNTULL(floatColumn), "
+        + "DISTINCTCOUNTULL(doubleColumn), DISTINCTCOUNTULL(stringColumn) FROM testTable";
+    List<Object> dictionaryBasedResult =
+        assertDictionaryBasedSketchesMatchScan(query, ObjectSerDeUtils.ULTRA_LOG_LOG_SER_DE);
+    for (Object result : dictionaryBasedResult) {
+      long actualResult = Math.round(((UltraLogLog) result).getDistinctCountEstimate());
+      int expectedResult = _values.size();
+      // The standard deviation of the error for p 12 is about 1.2%, allow 5% error
+      assertEquals(actualResult, expectedResult, expectedResult * 0.05);
+    }
+  }
+
+  /// Checks that the dictionary based plan of the given query builds the same sketches as a scan of every row, and
+  /// returns the dictionary based sketches. They must match, because the sketches of segments that took different
+  /// paths get merged. The added filter selects every row, but not in a way the planner can tell.
+  private <T> List<Object> assertDictionaryBasedSketchesMatchScan(String query, ObjectSerDeUtils.ObjectSerDe<T> serDe) {
+    NonScanBasedAggregationOperator dictionaryBasedOperator = getOperator(query);
+    List<Object> dictionaryBasedResult = dictionaryBasedOperator.nextBlock().getResults();
+    AggregationOperator scanOperator = getOperator(query + " WHERE intColumn < 500 OR intColumn >= 500");
+    List<Object> scanBasedResult = scanOperator.nextBlock().getResults();
+    assertEquals(scanOperator.getExecutionStatistics().getNumDocsScanned(), NUM_RECORDS);
+    assertEquals(dictionaryBasedResult.size(), scanBasedResult.size());
+    for (int i = 0; i < dictionaryBasedResult.size(); i++) {
+      assertEquals(serDe.serialize((T) dictionaryBasedResult.get(i)), serDe.serialize((T) scanBasedResult.get(i)),
+          "Sketch: " + i);
+    }
+    return dictionaryBasedResult;
   }
 
   @Test

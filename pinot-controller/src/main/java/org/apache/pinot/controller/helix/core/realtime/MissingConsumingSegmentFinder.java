@@ -46,6 +46,7 @@ import org.apache.pinot.spi.stream.StreamConsumerFactoryProvider;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffsetFactory;
 import org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateModel;
+import org.apache.pinot.spi.utils.IngestionConfigUtils;
 import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,6 +64,8 @@ public class MissingConsumingSegmentFinder {
   private final SegmentMetadataFetcher _segmentMetadataFetcher;
   private final Map<Integer, StreamPartitionMsgOffset> _partitionGroupIdToLargestStreamOffsetMap;
   private final StreamPartitionMsgOffsetFactory _streamPartitionMsgOffsetFactory;
+  // Only tracked for tables with multiple topics. Pausing the only topic of a table pauses the table.
+  private final List<Integer> _pausedTopicIndices = new ArrayList<>();
 
   private ControllerMetrics _controllerMetrics;
 
@@ -82,6 +85,9 @@ public class MissingConsumingSegmentFinder {
     });
     try {
       PauseState pauseState = PinotLLCRealtimeSegmentManager.extractTablePauseState(idealState);
+      if (pauseState != null && streamConfigs.size() > 1) {
+        _pausedTopicIndices.addAll(pauseState.getIndexOfInactiveTopics());
+      }
       PinotTableIdealStateBuilder.getStreamMetadataList(streamConfigs, List.of(),
               pauseState == null ? new ArrayList<>() : pauseState.getIndexOfInactiveTopics(), false)
           .forEach(streamMetadata -> {
@@ -174,8 +180,10 @@ public class MissingConsumingSegmentFinder {
         }
       });
     } else {
+      // The stream metadata is empty when it cannot be fetched, but also when all topics are paused
       partitionGroupIdToLatestCompletedSegmentMap.forEach((partitionGroupId, latestCompletedSegment) -> {
-        if (!partitionGroupIdToLatestConsumingSegmentMap.containsKey(partitionGroupId)) {
+        if (!partitionGroupIdToLatestConsumingSegmentMap.containsKey(partitionGroupId) && !_pausedTopicIndices.contains(
+            IngestionConfigUtils.getStreamConfigIndexFromPinotPartitionId(partitionGroupId))) {
           missingSegmentInfo._totalCount++;
           long segmentCompletionTimeMillis = _segmentMetadataFetcher
               .fetchSegmentCompletionTime(_realtimeTableName, latestCompletedSegment.getSegmentName());

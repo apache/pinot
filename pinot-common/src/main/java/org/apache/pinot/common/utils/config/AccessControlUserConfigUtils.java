@@ -19,10 +19,13 @@
 package org.apache.pinot.common.utils.config;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.google.common.base.Preconditions;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.spi.config.user.AccessType;
 import org.apache.pinot.spi.config.user.UserConfig;
@@ -46,13 +49,15 @@ public class AccessControlUserConfigUtils {
 
     List<String> tableList = znRecord.getListField(UserConfig.TABLES_KEY);
     List<String> excludeTableList = znRecord.getListField(UserConfig.EXCLUDE_TABLES_KEY);
+    List<String> fineGrainedPermissionList = znRecord.getListField(UserConfig.FINE_GRAINED_PERMISSIONS_KEY);
 
     List<String> permissionListFromZNRecord = znRecord.getListField(UserConfig.PERMISSIONS_KEY);
     List<AccessType> permissionList = null;
     if (permissionListFromZNRecord != null) {
       permissionList = permissionListFromZNRecord.stream().map(x -> AccessType.valueOf(x)).collect(Collectors.toList());
     }
-    return new UserConfig(username, password, component, role, tableList, excludeTableList, permissionList);
+    return new UserConfig(username, password, component, role, tableList, excludeTableList, permissionList,
+        fineGrainedPermissionList);
   }
 
   public static ZNRecord toZNRecord(UserConfig userConfig)
@@ -82,10 +87,20 @@ public class AccessControlUserConfigUtils {
       listFields.put(UserConfig.PERMISSIONS_KEY,
           userConfig.getPermissions().stream().map(e -> e.toString()).collect(Collectors.toList()));
     }
+    List<String> fineGrainedPermissionList = userConfig.getFineGrainedPermissions();
+    validateFineGrainedPermissions(fineGrainedPermissionList);
+    if (fineGrainedPermissionList != null) {
+      listFields.put(UserConfig.FINE_GRAINED_PERMISSIONS_KEY, fineGrainedPermissionList);
+    }
 
     ZNRecord znRecord = new ZNRecord(userConfig.getUserName());
     znRecord.setSimpleFields(simpleFields);
     znRecord.setListFields(listFields);
     return znRecord;
+  }
+
+  public static void validateFineGrainedPermissions(@Nullable List<String> permissions) {
+    Preconditions.checkArgument(permissions == null || permissions.stream().allMatch(StringUtils::isNotBlank),
+        "Fine-grained permissions must contain only non-blank action names");
   }
 }

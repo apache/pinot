@@ -18,18 +18,30 @@
  */
 package org.apache.pinot.segment.spi.index.reader;
 
+import it.unimi.dsi.fastutil.ints.Int2FloatMap;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.pinot.segment.spi.index.IndexReader;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 
 
 /// Reader for vector index.
 public interface VectorIndexReader extends IndexReader {
-  /// Returns the bitmap of top k closest vectors from the given vector.
+  /// Returns the bitmap of top k closest vectors from the given vector among the first `numDocs` documents, see
+  /// [IndexReader].
   /// @param vector vector to search
   /// @param topK number of closest vectors to return
+  /// @param numDocs number of documents the caller counted
   /// @return bitmap of top k closest vectors
-  ImmutableRoaringBitmap getDocIds(float[] vector, int topK);
+  ImmutableRoaringBitmap getDocIds(float[] vector, int topK, int numDocs);
+
+  /// Searches like [#getDocIds(float[], int, int)] and returns the same top-K documents, keyed by Pinot doc id, with
+  /// approximate cosine distances (1 - cosine similarity) from the loaded index. A reader that cannot supply
+  /// cosine distances returns `null` without executing a search, so the caller can use [#getDocIds(float[], int, int)].
+  @Nullable
+  default Int2FloatMap getCosineDistances(float[] vector, int topK, int numDocs) {
+    return null;
+  }
 
   /// Returns a map of effective runtime state for debug and explain output.
   /// Implementations should report actual loaded values, not just requested config.

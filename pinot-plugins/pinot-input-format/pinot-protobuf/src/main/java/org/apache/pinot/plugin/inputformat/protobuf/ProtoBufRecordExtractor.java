@@ -78,7 +78,7 @@ public class ProtoBufRecordExtractor extends BaseRecordExtractor<Message> {
       String[] fieldNames = new String[numFields];
       int i = 0;
       for (String fieldName : _fields) {
-        Descriptors.FieldDescriptor fieldDescriptor = descriptor.findFieldByName(fieldName);
+        Descriptors.FieldDescriptor fieldDescriptor = ProtoBufUtils.findField(descriptor, fieldName);
         if (fieldDescriptor != null) {
           fieldDescriptors[i] = fieldDescriptor;
           fieldNames[i] = fieldName;

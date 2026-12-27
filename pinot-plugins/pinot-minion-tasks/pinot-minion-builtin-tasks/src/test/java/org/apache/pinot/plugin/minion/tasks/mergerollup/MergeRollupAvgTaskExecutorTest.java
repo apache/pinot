@@ -30,14 +30,13 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.utils.config.SchemaSerDeUtils;
 import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
 import org.apache.pinot.core.common.MinionConstants;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.minion.MinionConf;
 import org.apache.pinot.minion.MinionContext;
 import org.apache.pinot.plugin.minion.tasks.MinionTaskTestUtils;
 import org.apache.pinot.plugin.minion.tasks.SegmentConversionResult;
 import org.apache.pinot.segment.local.customobject.AvgPair;
-import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
+import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.segment.readers.PinotSegmentRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
@@ -240,7 +239,7 @@ public class MergeRollupAvgTaskExecutorTest {
   private static GenericRow makeRow(String dimensionValue, AvgPair avgPair) {
     GenericRow row = new GenericRow();
     row.putValue(DIMENSION_COL, dimensionValue);
-    row.putValue(AVG_COL, ObjectSerDeUtils.AVG_PAIR_SER_DE.serialize(avgPair));
+    row.putValue(AVG_COL, avgPair.toBytes());
     return row;
   }
 
@@ -254,8 +253,7 @@ public class MergeRollupAvgTaskExecutorTest {
       config.setOutDir(ORIGINAL_SEGMENT_DIR.getPath());
       config.setTableName(TABLE_NAME);
       config.setSegmentName(segmentName);
-      SegmentIndexCreationDriverImpl driver = new SegmentIndexCreationDriverImpl();
-      driver.init(config, recordReader);
+      SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, recordReader);
       driver.build();
       segmentDirs.add(new File(ORIGINAL_SEGMENT_DIR, segmentName));
     }
@@ -290,7 +288,7 @@ public class MergeRollupAvgTaskExecutorTest {
       GenericRow row = reader.next();
       String key = (String) row.getValue(DIMENSION_COL);
       byte[] bytes = (byte[]) row.getValue(AVG_COL);
-      result.put(key, ObjectSerDeUtils.AVG_PAIR_SER_DE.deserialize(bytes));
+      result.put(key, AvgPair.fromBytes(bytes));
     }
     reader.close();
     return result;

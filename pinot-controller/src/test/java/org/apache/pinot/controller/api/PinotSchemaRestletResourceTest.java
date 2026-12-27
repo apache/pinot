@@ -22,8 +22,11 @@ import java.util.List;
 import org.apache.pinot.client.admin.PinotAdminClient;
 import org.apache.pinot.client.admin.PinotAdminNotFoundException;
 import org.apache.pinot.client.admin.PinotAdminValidationException;
+import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
+import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
@@ -174,6 +177,113 @@ public class PinotSchemaRestletResourceTest {
     // Update non-existing schema
     expectNotFoundException(
         () -> adminClient.getSchemaClient().updateSchema(newSchemaName, schema.toSingleLineJsonString()));
+  }
+
+  /// An update that stops a query name from resolving to its column breaks queries like dropping a column does, so it
+  /// needs `force`, while adding query names does not
+  @Test
+  public void testQueryNameChangesNeedForce()
+      throws Exception {
+    PinotAdminClient adminClient = TEST_INSTANCE.getOrCreateAdminClient();
+    String schemaName = "queryNameChangesNeedForce";
+    Schema schema = TEST_INSTANCE.createDummySchema(schemaName);
+    schema.setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE);
+    schema.getFieldSpecFor("dimA").setAliases(List.of("x"));
+    adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString());
+    try {
+      // Adding an alias keeps every query name
+      schema.getFieldSpecFor("dimA").setAliases(List.of("x", "y"));
+      adminClient.getSchemaClient().updateSchema(schemaName, schema.toSingleLineJsonString());
+
+      // Moving `x` to another column, and hiding `dimB` behind it
+      schema.getFieldSpecFor("dimA").setAliases(List.of("y"));
+      schema.getFieldSpecFor("dimB").setAliases(List.of("x"));
+      expectValidationExceptionWithMessage(
+          () -> adminClient.getSchemaClient().updateSchema(schemaName, schema.toSingleLineJsonString()),
+          "Query names that no longer resolve to the same column (column name mode: ALIASES_OVERRIDE -> "
+              + "ALIASES_OVERRIDE): [dimB, x]");
+      // Back to the default mode, where aliases are not query names
+      Schema nameMode = Schema.fromString(adminClient.getSchemaClient().getSchemaObject(schemaName)
+          .toSingleLineJsonString());
+      nameMode.setColumnNameMode(ColumnNameMode.NAME);
+      expectValidationExceptionWithMessage(
+          () -> adminClient.getSchemaClient().updateSchema(schemaName, nameMode.toSingleLineJsonString()), "[x, y]");
+
+      adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString(), true, true);
+      assertEquals(adminClient.getSchemaClient().getSchemaObject(schemaName).getFieldSpecFor("dimB").getAliases(),
+          List.of("x"));
+    } finally {
+      adminClient.getSchemaClient().deleteSchema(schemaName);
+    }
+  }
+
+  // Exercise legacy FieldSpec transforms still accepted in persisted schemas.
+  @SuppressWarnings("deprecation")
+  @Test
+  public void testSchemaGroovyPolicy()
+      throws Exception {
+    PinotAdminClient adminClient = TEST_INSTANCE.getOrCreateAdminClient();
+    ControllerConf controllerConf = TEST_INSTANCE.getControllerConfig();
+    boolean originalDisableGroovy = controllerConf.isDisableIngestionGroovy();
+    String schemaName = "schemaGroovyPolicy";
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(schemaName)
+        .addSingleValueDimension("source", DataType.STRING)
+        .addSingleValueDimension("groovySource", DataType.STRING)
+        .addSingleValueDimension("result", DataType.STRING).build();
+    String disabledMessage = "Groovy transform functions are disabled for schema";
+    try {
+      TEST_INSTANCE.setClusterIngestionGroovyConfig(null);
+      // Even invalid Groovy must be rejected by policy before evaluator compilation.
+      for (String prefix : List.of("Groovy", "groovy", "gRoOvY")) {
+        schema.getFieldSpecFor("result").setTransformFunction(prefix + "({ def invalid = }, source)");
+        expectValidationExceptionWithMessage(
+            () -> adminClient.getSchemaClient().validateSchema(schema.toSingleLineJsonString()), disabledMessage);
+      }
+      schema.getFieldSpecFor("result").setTransformFunction("Groovy({source.reverse()}, source)");
+      expectValidationExceptionWithMessage(
+          () -> adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString()), disabledMessage);
+
+      schema.getFieldSpecFor("result").setTransformFunction("groovySource");
+      adminClient.getSchemaClient().validateSchema(schema.toSingleLineJsonString());
+      schema.getFieldSpecFor("result").setTransformFunction("reverse(source)");
+      adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString());
+      schema.getFieldSpecFor("result").setTransformFunction("Groovy({source.reverse()}, source)");
+      expectValidationExceptionWithMessage(
+          () -> adminClient.getSchemaClient().updateSchema(schemaName, schema.toSingleLineJsonString()),
+          disabledMessage);
+
+      TEST_INSTANCE.setClusterIngestionGroovyConfig("false");
+      adminClient.getSchemaClient().validateSchema(schema.toSingleLineJsonString());
+      adminClient.getSchemaClient().updateSchema(schemaName, schema.toSingleLineJsonString());
+      adminClient.getSchemaClient().deleteSchema(schemaName);
+      adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString());
+    } finally {
+      TEST_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
+      TEST_INSTANCE.getHelixResourceManager().deleteSchema(schemaName);
+    }
+  }
+
+  // Empty legacy transforms on virtual map fields must not compile implicit Groovy during REST validation.
+  @SuppressWarnings("deprecation")
+  @Test
+  public void testImplicitMapTransformsWithGroovyDisabled()
+      throws Exception {
+    boolean originalDisableGroovy = TEST_INSTANCE.getControllerConfig().isDisableIngestionGroovy();
+    try {
+      TEST_INSTANCE.setClusterIngestionGroovyConfig(null);
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(true);
+      for (String suffix : List.of("__KEYS", "__VALUES")) {
+        Schema schema = new Schema.SchemaBuilder().setSchemaName("implicitMapTransform")
+            .addSingleValueDimension("attrs" + suffix, DataType.STRING).build();
+        DimensionFieldSpec fieldSpec = schema.getDimensionFieldSpecs().get(0);
+        fieldSpec.setTransformFunction("");
+        fieldSpec.setVirtualColumnProvider("test");
+        TEST_INSTANCE.getOrCreateAdminClient().getSchemaClient().validateSchema(schema.toSingleLineJsonString());
+      }
+    } finally {
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
+      TEST_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
+    }
   }
 
   @Test

@@ -155,17 +155,23 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
           schema.setPrimaryKeyColumns(table._primaryKeyColumns);
         }
         schemaMap.put(tableName, schema);
-        factory1.registerTable(schema, offlineTableName);
-        factory2.registerTable(schema, offlineTableName);
+        // H2 keeps the schema and rows of the test case; the servers and the planner get the ones of toPinotSchema
+        Schema pinotSchema = toPinotSchema(schema);
+        factory1.registerTable(pinotSchema, offlineTableName);
+        factory2.registerTable(pinotSchema, offlineTableName);
         List<QueryTestCase.ColumnAndType> columnAndTypes = table._schema;
         List<GenericRow> genericRows = toRow(columnAndTypes, table._inputs);
         if (table._replicated) {
-          ImmutableSegment segment = addSegmentReplicated(factory1, factory2, offlineTableName, genericRows);
+          List<GenericRow> pinotRows = new ArrayList<>(genericRows.size());
+          for (GenericRow row : genericRows) {
+            pinotRows.add(toPinotRow(row));
+          }
+          ImmutableSegment segment = addSegmentReplicated(factory1, factory2, offlineTableName, pinotRows);
           if (table._isDimTable) {
             if (table._isActualDimTableNeeded) {
-              registerRealDimensionTable(offlineTableName, schema, table, segment, table._disablePreload);
+              registerRealDimensionTable(offlineTableName, pinotSchema, table, segment, table._disablePreload);
             } else {
-              registerMockDimensionTable(offlineTableName, schema, table, segment);
+              registerMockDimensionTable(offlineTableName, pinotSchema, segment);
             }
           }
           continue;
@@ -206,14 +212,15 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
               }
               partitionId = (hashCode & Integer.MAX_VALUE) % numPartitions;
             }
-            partitionIdToRowsMap.get(partitionId).add(row);
+            partitionIdToRowsMap.get(partitionId).add(toPinotRow(row));
           }
         }
         addSegments(factory1, factory2, offlineTableName, allowEmptySegment, partitionIdToRowsMap,
             partitionIdToSegmentsMap, numPartitions);
 
         if (partitionColumn != null) {
-          partitionedSegmentsMap.put(offlineTableName, Pair.of(partitionColumn, partitionIdToSegmentsMap));
+          partitionedSegmentsMap.put(offlineTableName,
+              Pair.of(toPhysicalColumnName(partitionColumn), partitionIdToSegmentsMap));
         }
       }
 
@@ -232,8 +239,8 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
           String tableName = e.getKey();
           Schema schema = e.getValue();
           addTableToH2(tableName, schema);
-          addDataToH2(tableName, schema, factory1.buildTableRowsMap().get(tableName));
-          addDataToH2(tableName, schema, factory2.buildTableRowsMap().get(tableName));
+          addDataToH2(tableName, schema, toH2Rows(factory1.buildTableRowsMap().get(tableName)));
+          addDataToH2(tableName, schema, toH2Rows(factory2.buildTableRowsMap().get(tableName)));
         }
       }
     }
@@ -256,8 +263,9 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
     Map<String, Object> reducerConfig = new HashMap<>();
     reducerConfig.put(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_HOSTNAME, _reducerHostname);
     reducerConfig.put(MultiStageQueryRunner.KEY_OF_QUERY_RUNNER_PORT, _reducerPort);
-    _mailboxService =
-        new MailboxService(_reducerHostname, _reducerPort, InstanceType.BROKER, new PinotConfiguration(reducerConfig));
+    // The broker id of the test planner, so that the reducer checks that every stream it receives is meant for it
+    _mailboxService = new MailboxService(_reducerHostname, _reducerPort, InstanceType.BROKER,
+        new PinotConfiguration(reducerConfig), null, null, "Broker_localhost");
     _mailboxService.start();
 
     QueryServerEnclosure server1 = new QueryServerEnclosure(factory1);
@@ -274,6 +282,38 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
     _queryEnvironment = QueryEnvironmentTestBase.getQueryEnvironment(_reducerPort, server1.getPort(), server2.getPort(),
         factory1.getRegisteredSchemaMap(), factory1.buildTableSegmentNameMap(), factory2.buildTableSegmentNameMap(),
         partitionedSegmentsMap);
+  }
+
+  /// Returns the schema the servers and the planner use for a table of the test case, whose schema H2 uses.
+  protected Schema toPinotSchema(Schema schema) {
+    return schema;
+  }
+
+  /// Returns the physical column name, in the schema of [#toPinotSchema], of a column of the test case.
+  protected String toPhysicalColumnName(String columnName) {
+    return columnName;
+  }
+
+  /// Returns the row the servers hold for a row of the test case.
+  protected GenericRow toPinotRow(GenericRow row) {
+    return row;
+  }
+
+  /// Returns the row of the test case for a row the servers hold.
+  protected GenericRow toH2Row(GenericRow row) {
+    return row;
+  }
+
+  @Nullable
+  private List<GenericRow> toH2Rows(@Nullable List<GenericRow> rows) {
+    if (rows == null) {
+      return null;
+    }
+    List<GenericRow> h2Rows = new ArrayList<>(rows.size());
+    for (GenericRow row : rows) {
+      h2Rows.add(toH2Row(row));
+    }
+    return h2Rows;
   }
 
   private void addSegments(MockInstanceDataManagerFactory factory1, MockInstanceDataManagerFactory factory2,
@@ -309,9 +349,8 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
   /// The rows of the test case cannot be used directly: they hold the values that the JSON parser produced, where an
   /// `Integer` stands where the query supplies a `Long`, and [PrimaryKey] compares values with equals, so the lookup
   /// would miss for reasons that have nothing to do with the code under test.
-  private void registerMockDimensionTable(String offlineTableName, Schema schema, QueryTestCase.Table table,
-      ImmutableSegment segment) {
-    List<String> primaryKeyColumns = table._primaryKeyColumns;
+  private void registerMockDimensionTable(String offlineTableName, Schema schema, ImmutableSegment segment) {
+    List<String> primaryKeyColumns = schema.getPrimaryKeyColumns();
     if (primaryKeyColumns == null || primaryKeyColumns.isEmpty()) {
       throw new IllegalStateException(
           "isDimTable=true requires primaryKeyColumns to be set for table: " + offlineTableName);
@@ -567,7 +606,7 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
   }
 
   @DataProvider
-  private Object[][] testResourceQueryTestCaseProviderBoth()
+  protected Object[][] testResourceQueryTestCaseProviderBoth()
       throws Exception {
     Map<String, QueryTestCase> testCaseMap = getTestCases();
     List<Object[]> providerContent = new ArrayList<>();
@@ -604,7 +643,7 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
   }
 
   @DataProvider
-  private Object[][] testResourceQueryTestCaseProviderWithMetadata()
+  protected Object[][] testResourceQueryTestCaseProviderWithMetadata()
       throws Exception {
     Map<String, QueryTestCase> testCaseMap = getTestCases();
     List<Object[]> providerContent = new ArrayList<>();
@@ -651,7 +690,7 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
   }
 
   @DataProvider
-  private Object[][] testResourceQueryTestCaseProviderInputOnly()
+  protected Object[][] testResourceQueryTestCaseProviderInputOnly()
       throws Exception {
     Map<String, QueryTestCase> testCaseMap = getTestCases();
     List<Object[]> providerContent = new ArrayList<>();

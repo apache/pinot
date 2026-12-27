@@ -46,7 +46,10 @@ public class BSONMessageDecoder implements StreamMessageDecoder<byte[]> {
     if (recordExtractorClass == null) {
       recordExtractorClass = BSON_RECORD_EXTRACTOR_CLASS;
     }
-    _bsonRecordExtractor = PluginManager.get().createInstance(recordExtractorClass);
+    @SuppressWarnings("unchecked") // The generic input type is erased at runtime.
+    RecordExtractor<Map<String, Object>> extractor =
+        PluginManager.get().createTypedInstance(recordExtractorClass, RecordExtractor.class);
+    _bsonRecordExtractor = extractor;
     _bsonRecordExtractor.init(fieldsToRead, null);
   }
 

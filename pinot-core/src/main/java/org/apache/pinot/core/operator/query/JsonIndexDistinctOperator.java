@@ -69,6 +69,9 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 ///    `JsonExtractIndexTransformFunction`'s convention).
 /// 2. Convert matching flattened doc ids back to segment doc ids.
 /// 3. Apply any remaining row-level WHERE filter and materialize DISTINCT results, including missing-path handling.
+///
+/// The result holds the values of the docs matched by the filter operator, and nothing else. On a consuming segment,
+/// the values of docs indexed after the filter was planned are left out.
 public class JsonIndexDistinctOperator extends BaseOperator<DistinctResultsBlock> {
   private static final String EXPLAIN_NAME = "DISTINCT_JSON_INDEX";
   private static final String FUNCTION_NAME = "jsonExtractIndex";
@@ -102,10 +105,12 @@ public class JsonIndexDistinctOperator extends BaseOperator<DistinctResultsBlock
   private long _numEntriesScannedInFilter = 0;
   private int _numEntriesExaminedPostFilter = 0;
 
+  /// Creates a JsonIndexDistinctOperator over the first `numDocs` documents of the segment, which are the documents
+  /// the filter operator was planned on.
   public JsonIndexDistinctOperator(IndexSegment indexSegment, QueryContext queryContext,
-      BaseFilterOperator filterOperator) {
+      BaseFilterOperator filterOperator, int numDocs) {
     _indexSegment = indexSegment;
-    _totalDocs = indexSegment.getSegmentMetadata().getTotalDocs();
+    _totalDocs = numDocs;
     _queryContext = queryContext;
     _filterOperator = filterOperator;
     List<ExpressionContext> expressions = queryContext.getSelectExpressions();
@@ -258,7 +263,7 @@ public class JsonIndexDistinctOperator extends BaseOperator<DistinctResultsBlock
     // The 5-arg form's filter literal is pushed into the JSON index; WHERE-clause filters remain row-level and are
     // applied after converting flattened doc IDs to real doc IDs.
     Map<String, RoaringBitmap> valueToMatchingDocs =
-        _jsonIndexReader.getMatchingFlattenedDocsMap(_jsonPathString, _filterJsonExpression);
+        _jsonIndexReader.getMatchingFlattenedDocsMap(_jsonPathString, _filterJsonExpression, _totalDocs);
     _jsonIndexReader.convertFlattenedDocIdsToDocIds(valueToMatchingDocs);
     return buildDistinctResultsBlock(valueToMatchingDocs, docIds != null ? docIds.toRoaringBitmap() : null);
   }

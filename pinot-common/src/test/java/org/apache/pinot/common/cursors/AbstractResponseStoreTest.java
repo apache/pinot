@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import org.apache.pinot.common.metrics.BrokerMetrics;
 import org.apache.pinot.common.response.CursorResponse;
 import org.apache.pinot.common.response.broker.CursorResponseNative;
@@ -32,6 +33,7 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
+import static org.testng.Assert.assertEquals;
 
 
 public class AbstractResponseStoreTest {
@@ -44,6 +46,19 @@ public class AbstractResponseStoreTest {
     _store = new TestResponseStore();
     _store.init(new PinotConfiguration(), "localhost", 8099, "Broker_localhost_8099",
         mock(BrokerMetrics.class), "1h");
+  }
+
+  @Test
+  public void testStoredMetadataIncludesSubqueryTables()
+      throws Exception {
+    CursorResponseNative response = new CursorResponseNative();
+    response.setRequestId("scope");
+    response.setTablesQueried(Set.of("events"));
+    _store.storeResponse(response, Set.of("dim_OFFLINE"), Set.of("users"));
+    CursorResponse stored = _store.readResponse("scope");
+    assertEquals(stored.getTablesQueried(), Set.of("events", "users"));
+    assertEquals(stored.getAuthorizedLookupTables(), Set.of("dim_OFFLINE"));
+    assertEquals(response.getTablesQueried(), Set.of("events"));
   }
 
   @Test
