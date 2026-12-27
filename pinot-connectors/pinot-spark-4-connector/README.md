@@ -32,7 +32,10 @@ by default, so both connectors share the same common library.
 ## Requirements
 
 - Apache Spark 4.1.x (Scala 2.13)
-- JDK 17+ (the build emits JDK 25 bytecode by default, matching the Spark 3 connector)
+- **JDK 25+** — Spark 4 itself requires JDK 17+, but the published connector
+  artifact (including bundled Pinot classes) emits JDK 25 bytecode, matching the
+  project-wide `jdk.version` setting. The shaded jar cannot be loaded on a JDK
+  older than 25.
 
 ## Building
 

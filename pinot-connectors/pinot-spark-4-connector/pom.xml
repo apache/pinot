@@ -107,7 +107,12 @@
     <profile>
       <id>scala-build</id>
       <activation>
-        <activeByDefault>true</activeByDefault>
+        <!-- Property-based activation so this profile stays active even when
+             another profile (e.g. build-shaded-jar) is explicitly selected.
+             activeByDefault is silently deactivated in that scenario. -->
+        <property>
+          <name>!skipScalaBuild</name>
+        </property>
       </activation>
       <dependencies>
         <dependency>
