@@ -9,7 +9,7 @@ Prometheus is not a full-fledged dashboarding solution and needs to be hooked up
 Currently, Pinot metrics are exposed as JMX mbeans through the PinotJmxReporter. 
 These JMX mbeans are consumed by Prometheus using the [Prometheus JMX Exporter](https://github.com/prometheus/jmx_exporter).
 Fairly comprehensive Prometheus JMX Exporter config files can be found under
-[docker/images/pinot/etc/jmx_prometheus_javaagent/configs/](docker/images/pinot/etc/jmx_prometheus_javaagent/configs/).
+[docker/images/pinot/etc/jmx_prometheus_javaagent/configs/](configs/).
 
 See the [Pinot docs](https://docs.pinot.apache.org/operators/operating-pinot/monitoring) for more info.
 
