@@ -24,6 +24,8 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.Float4Vector;
@@ -43,6 +45,8 @@ import org.testng.SkipException;
 import org.testng.annotations.Test;
 
 import static org.apache.arrow.vector.types.pojo.FieldType.nullable;
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
 
 
 public class ArrowRecordReaderTest extends AbstractRecordReaderTest {
@@ -217,6 +221,37 @@ public class ArrowRecordReaderTest extends AbstractRecordReaderTest {
   @Override
   protected String getDataFileName() {
     return "data.arrow";
+  }
+
+  @Test
+  public void testInitRejectsRequestedColumnWithDuplicateName()
+      throws IOException {
+    File file = new File(_tempDir, "duplicate.arrow");
+    Field dupField = new Field("dup", nullable(new ArrowType.Int(32, true)), null);
+    try (RootAllocator allocator = new RootAllocator();
+        VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(dupField, dupField)), allocator);
+        FileOutputStream fos = new FileOutputStream(file);
+        FileChannel channel = fos.getChannel();
+        ArrowFileWriter writer = new ArrowFileWriter(root, null, channel)) {
+      writer.start();
+      writer.end();
+    }
+
+    AtomicInteger closeCalls = new AtomicInteger();
+    ArrowRecordReader reader = new ArrowRecordReader() {
+      @Override
+      public void close()
+          throws IOException {
+        closeCalls.incrementAndGet();
+        super.close();
+      }
+    };
+    IllegalArgumentException error = expectThrows(IllegalArgumentException.class,
+        () -> reader.init(file, Set.of("dup"), null));
+    assertEquals(error.getMessage(), "Arrow column 'dup' appears more than once in the schema");
+    // The failed init closes the reader, which releases the file and the allocator without an error of its own.
+    assertEquals(closeCalls.get(), 1);
+    assertEquals(error.getSuppressed().length, 0);
   }
 
   @Test

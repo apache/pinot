@@ -48,7 +48,8 @@ final class ArrowAccumulators {
   private ArrowAccumulators() {
   }
 
-  /// @param columns the columns to accumulate; the ones the reader does not have are skipped
+  /// @param columns the columns to accumulate; the ones the reader does not have are skipped, and one that appears more
+  ///                than once in the reader's schema is rejected with [IllegalArgumentException]
   static Result populate(ArrowReader reader, BufferAllocator allocator, Set<String> columns,
       boolean extractRawTimeValues)
       throws IOException {
@@ -66,9 +67,12 @@ final class ArrowAccumulators {
       Map<String, VectorAppender> appenders = new LinkedHashMap<>();
       for (FieldVector source : perBatchRoot.getFieldVectors()) {
         String name = source.getField().getName();
-        if (!columns.contains(name)) {
+        // An unnamed field is never requested, and `contains(null)` throws on an immutable set.
+        if (name == null || !columns.contains(name)) {
           continue;
         }
+        Preconditions.checkArgument(!accumulators.containsKey(name),
+            "Arrow column '%s' appears more than once in the schema", name);
         // Dictionary-encoded columns (the standard Arrow representation for low-cardinality strings)
         // surface as their index type (e.g. Int32) rather than the decoded logical type. The
         // accumulator therefore holds the DECODED logical values, typed from the bound dictionary's

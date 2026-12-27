@@ -78,7 +78,7 @@ public class PinotDispatchPlanner {
     // 3. add worker assignment after the dispatchable plan context is fulfilled after the visit.
     context.getWorkerManager().assignWorkers(rootFragment, context);
     // 4. compute the mailbox assignment for each stage.
-    rootNode.visit(MailboxAssignmentVisitor.INSTANCE, context);
+    rootNode.visit(new MailboxAssignmentVisitor(), context);
     // 5. Run validations
     runValidations(rootFragment, context, ArrayToMvValidationVisitor.hasMvAggregate(rootFragment));
     // 6. convert it into query plan.
