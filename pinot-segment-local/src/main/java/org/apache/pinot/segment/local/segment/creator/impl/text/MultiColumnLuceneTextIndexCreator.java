@@ -44,7 +44,6 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.NRTCachingDirectory;
-import org.apache.lucene.util.BytesRefHash.MaxBytesLengthExceededException;
 import org.apache.pinot.segment.local.realtime.impl.invertedindex.LuceneNRTCachingMergePolicy;
 import org.apache.pinot.segment.local.segment.index.readers.text.MultiColumnLuceneTextIndexReader;
 import org.apache.pinot.segment.local.segment.index.readers.text.MultiColumnLuceneTextIndexReader.ColumnConfig;
@@ -66,11 +65,12 @@ import org.slf4j.LoggerFactory;
 /// While this is an index creator, it consumes values for multiple columns in a single call,
 /// which doesn't fit IndexCreator.
 ///
-/// Each document takes the next doc id. A document Lucene rejects for a term longer than it allows is replaced by a
-/// document that holds only its doc id and no text, so it still has one live Lucene document and the documents after it
-/// keep their doc ids. A consuming index (`commit` false) then rethrows the failure for the segment to record, and an
-/// immutable index logs it and builds on, as the segment keeps the row. Any other failure to add a document is
-/// rethrown.
+/// Each document takes the next doc id. A document Lucene rejects, for a term longer than it allows or because the
+/// analyzer fails on one of its values, is replaced by a document that holds only its doc id and no text, so it still
+/// has one live Lucene document and the documents after it keep their doc ids. A consuming index (`commit` false) then
+/// rethrows the failure for the segment to record. An immutable index logs it and builds on, as the segment keeps the
+/// row, unless the failure is transient, such as an I/O failure in the analyzer: another build can then index the text.
+/// Any other failure to add a document is rethrown.
 public class MultiColumnLuceneTextIndexCreator implements Closeable {
   private static final Logger LOGGER = LoggerFactory.getLogger(MultiColumnLuceneTextIndexCreator.class);
   public static final String LUCENE_INDEX_DOC_ID_COLUMN_NAME = "DocID";
@@ -81,6 +81,7 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
   private final boolean _commitOnClose;
   private final boolean _reuseMutableIndex;
   private final File _indexFile;
+  private final LuceneIndexingAnalyzer _indexingAnalyzer;
   private Directory _indexDirectory;
   private IndexWriter _indexWriter;
   private int _nextDocId = 0;
@@ -142,8 +143,9 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
       Map<String, ColumnConfig> perColConfigs =
           MultiColumnLuceneTextIndexReader.buildColumnConfigs(mcTextConfig.getPerColumnProperties());
 
-      Analyzer luceneAnalyzer = MultiColumnLuceneTextIndexReader.buildAnalyzer(config, perColConfigs);
-      IndexWriterConfig indexWriterConfig = new IndexWriterConfig(luceneAnalyzer);
+      _indexingAnalyzer =
+          new LuceneIndexingAnalyzer(MultiColumnLuceneTextIndexReader.buildAnalyzer(config, perColConfigs));
+      IndexWriterConfig indexWriterConfig = new IndexWriterConfig(_indexingAnalyzer);
       indexWriterConfig.setRAMBufferSizeMB(config.getLuceneMaxBufferSizeMB());
       indexWriterConfig.setCommitOnClose(commit);
       indexWriterConfig.setUseCompoundFile(config.isLuceneUseCompoundFile());
@@ -208,6 +210,12 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
 
   public IndexWriter getIndexWriter() {
     return _indexWriter;
+  }
+
+  /// Returns the analyzer configured for the index, to analyze queries with. [#close] closes it along with the index
+  /// writer.
+  public Analyzer getAnalyzer() {
+    return _indexingAnalyzer.getDelegate();
   }
 
   /// Copy the mutable lucene index files to create an immutable lucene index
@@ -376,14 +384,13 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
     }
   }
 
-  /// Handles a failure to add the document with `docId`. A document Lucene rejected for a term longer than it allows is
-  /// replaced by a document that holds only `docId`, and the failure is then rethrown in a consuming index or logged in
-  /// an immutable one. Any other failure is rethrown, as Lucene can also fail after it has added the document.
+  /// Handles a failure to add the document with `docId`. When Lucene rejected the document, adds one that holds only
+  /// `docId` in its place, and returns if an immutable index can build on without the text. Rethrows the failure in all
+  /// other cases. A failure that is not a rejection adds nothing, as Lucene can also fail after adding the document.
   private void handleAddFailure(int docId, Exception failure) {
     String errorMessage =
         "Caught exception while adding document: " + docId + " to the Lucene index for columns: " + _textColumns;
-    if (!(failure instanceof IllegalArgumentException
-        && failure.getCause() instanceof MaxBytesLengthExceededException)) {
+    if (!LuceneIndexingAnalyzer.isRejectedDocument(failure)) {
       throw new RuntimeException(errorMessage, failure);
     }
     Document placeholder = new Document();
@@ -394,7 +401,7 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
       failure.addSuppressed(e);
       throw new RuntimeException(errorMessage, failure);
     }
-    if (!_commitOnClose) {
+    if (!_commitOnClose || LuceneIndexingAnalyzer.isTransientFailure(failure)) {
       throw new RuntimeException(errorMessage, failure);
     }
     LOGGER.warn("{}, added a document without text in its place", errorMessage, failure);
@@ -440,6 +447,7 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
     } catch (Exception e) {
       throw new RuntimeException("Caught exception while closing the Lucene index for column: " + _textColumns, e);
     } finally {
+      _indexingAnalyzer.close();
       // remove leftover write.lock file, as well as artifacts from .commit() being called on the realtime index
       if (!_commitOnClose) {
         FileUtils.deleteQuietly(_indexFile);

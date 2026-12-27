@@ -26,6 +26,7 @@ import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -36,6 +37,7 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
+import org.apache.pinot.segment.local.utils.LuceneIndexTestUtils.FailingAnalyzer;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextIndexConstants;
 import org.apache.pinot.spi.config.table.FieldConfig;
@@ -115,6 +117,28 @@ public class MultiColumnLuceneTextIndexCreatorTest {
           "DocId mapping file must be sized for the segment's numDocs only");
     } finally {
       FileUtils.deleteDirectory(scratch);
+    }
+  }
+
+  @Test
+  public void testAddRethrowsTransientAnalyzerFailure()
+      throws Exception {
+    List<String> columns = List.of("foo");
+    MultiColumnTextIndexConfig config = new MultiColumnTextIndexConfig(columns,
+        Map.of(FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS, FailingAnalyzer.class.getName()), null);
+    File indexDir = Files.createTempDirectory("MultiColumnLuceneTextIndexCreatorTest_").toFile();
+    try (MultiColumnLuceneTextIndexCreator creator = new MultiColumnLuceneTextIndexCreator(columns,
+        new BooleanArrayList(new boolean[]{true}), indexDir, true, false, null, null, config)) {
+      creator.add(List.of("alpha"));
+      RuntimeException e = Assert.expectThrows(RuntimeException.class, () -> creator.add(List.of("unreadable")));
+      Assert.assertTrue(ExceptionUtils.indexOfType(e, IOException.class) >= 0);
+      e = Assert.expectThrows(RuntimeException.class, () -> creator.add(List.of("unclosable")));
+      Assert.assertTrue(ExceptionUtils.indexOfType(e, IOException.class) >= 0);
+      try (DirectoryReader reader = DirectoryReader.open(creator.getIndexWriter())) {
+        Assert.assertEquals(reader.numDocs(), 3);
+      }
+    } finally {
+      FileUtils.deleteDirectory(indexDir);
     }
   }
 

@@ -29,7 +29,7 @@ public class PredownloadTestUtil {
   public static final String SECOND_SEGMENT_NAME = "secondSegmentName";
   public static final String THIRD_SEGMENT_NAME = "thirdSegmentName";
   public static final String TABLE_NAME = "tableName";
-  public static final String DOWNLOAD_URL = "downloadUrl";
+  public static final String DOWNLOAD_URL = "viewfs://ns-default/prod/segment.tar.gz";
   public static final String CRYPTER_NAME = "crypterName";
   public static final long CRC = 123;
   public static final String TIER = "tier_test";
