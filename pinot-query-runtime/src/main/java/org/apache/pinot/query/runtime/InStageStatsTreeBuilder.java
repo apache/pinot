@@ -267,7 +267,8 @@ public class InStageStatsTreeBuilder implements PlanNodeVisitor<ObjectNode, InSt
 
   @Override
   public ObjectNode visitAggregate(AggregateNode node, Context context) {
-    return recursiveCase(node, MultiStageOperator.Type.AGGREGATE, context);
+    ObjectNode json = recursiveCase(node, MultiStageOperator.Type.AGGREGATE, context);
+    return MultiStageStatsTreeBuilder.addDistinctCountPlan(json, node.getAggCalls());
   }
 
   @Override
@@ -379,7 +380,8 @@ public class InStageStatsTreeBuilder implements PlanNodeVisitor<ObjectNode, InSt
 
   @Override
   public ObjectNode visitMvAggregate(MvAggregateNode node, Context context) {
-    return recursiveCase(node, MultiStageOperator.Type.AGGREGATE, context);
+    ObjectNode json = recursiveCase(node, MultiStageOperator.Type.AGGREGATE, context);
+    return MultiStageStatsTreeBuilder.addDistinctCountPlan(json, node.getAggCalls());
   }
 
   public static class Context {

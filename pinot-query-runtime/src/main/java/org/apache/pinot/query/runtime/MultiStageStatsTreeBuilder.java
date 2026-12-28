@@ -26,12 +26,16 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
+import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
+import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.StageStatsTreeNode;
+import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.spi.utils.JsonUtils;
 
 
@@ -95,8 +99,8 @@ public class MultiStageStatsTreeBuilder {
   }
 
   /// Renders a stage's explicit stats tree. The shape (and any plugin operator types) come straight from the decoded
-  /// tree; the stage's PlanNode tree is consulted only to resolve which plan nodes are [MailboxReceiveNode]s so
-  /// the sender stage's tree can be nested under them, mirroring the legacy renderer's cross-stage nesting.
+  /// tree. The stage plan supplies the planned distinct-count method and identifies [MailboxReceiveNode]s
+  /// for cross-stage nesting, mirroring the legacy renderer.
   private ObjectNode jsonFromStatsTree(StageStatsTreeNode statsTree, int stage) {
     Map<Integer, PlanNode> planNodesById = new HashMap<>();
     PlanNode fragmentRoot = _planNodes.get(stage);
@@ -147,13 +151,15 @@ public class MultiStageStatsTreeBuilder {
         children.add(jsonFromStatsTreeNode(child, planNodesById, parallelism));
       }
     }
-    // Cross-stage nesting: a node whose plan node is a mailbox receive gets the sender stage's tree as a child.
-    // Type-agnostic on purpose — plugin-defined receive operators carry a different descriptor than the built-in
-    // MAILBOX_RECEIVE but map to the same MailboxReceiveNode.
+    // Use plan nodes here because plugin operators may have their own descriptors and fuse several nodes.
     for (Integer planNodeId : node.getPlanNodeIds()) {
       PlanNode planNode = planNodesById.get(planNodeId);
       if (planNode instanceof MailboxReceiveNode) {
         children.add(jsonStatsByStage(((MailboxReceiveNode) planNode).getSenderStageId()));
+      } else if (planNode instanceof AggregateNode aggregate) {
+        addDistinctCountPlan(json, aggregate.getAggCalls());
+      } else if (planNode instanceof MvAggregateNode aggregate) {
+        addDistinctCountPlan(json, aggregate.getAggCalls());
       }
     }
     if (!children.isEmpty()) {
@@ -185,6 +191,26 @@ public class MultiStageStatsTreeBuilder {
       }
     }
 
+    return json;
+  }
+
+  /// A broker rewrite can leave the SQL and output column name unchanged. Report whether the plan uses
+  /// SmartHLL or SmartHLLPlus independently of `approximatedResult`, since either may finish with an exact set.
+  /// A smart call takes precedence across all calls and fused plan nodes. Omit the field for unrelated aggregates.
+  static ObjectNode addDistinctCountPlan(ObjectNode json, List<RexExpression.FunctionCall> calls) {
+    for (RexExpression.FunctionCall call : calls) {
+      switch (AggregationFunctionType.getNormalizedAggregationFunctionName(call.getFunctionName())) {
+        case "DISTINCTCOUNTSMARTHLL", "DISTINCTCOUNTSMARTHLLPLUS":
+          return json.put("smartHllPlanned", true);
+        case "DISTINCTCOUNT", "DISTINCTCOUNTMV":
+          if (!json.has("smartHllPlanned")) {
+            json.put("smartHllPlanned", false);
+          }
+          break;
+        default:
+          break;
+      }
+    }
     return json;
   }
 

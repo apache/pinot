@@ -26,18 +26,28 @@ import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.response.broker.BrokerResponseNativeV2;
 import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.planner.PlanFragment;
+import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
+import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
+import org.apache.pinot.query.planner.plannode.MvAggregateNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.ValueNode;
+import org.apache.pinot.query.runtime.operator.AggregateOperator;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.OperatorTypeDescriptor;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.StageStatsTreeNode;
 import org.testng.Assert;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 
 
 /// Tests the explicit-tree `stageStats` rendering mode of [MultiStageStatsTreeBuilder], in particular
@@ -46,7 +56,7 @@ import org.testng.annotations.Test;
 public class MultiStageStatsTreeBuilderTest {
 
   private static final DataSchema SCHEMA =
-      new DataSchema(new String[]{"col"}, new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.INT});
+      new DataSchema(new String[]{"col"}, new ColumnDataType[]{ColumnDataType.INT});
 
   /// A plugin-only stat enum, intentionally unrelated to any built-in operator's StatKey.
   public enum TestPluginStat implements StatMap.Key {
@@ -111,6 +121,65 @@ public class MultiStageStatsTreeBuilderTest {
     stats.merge(TestPluginStat.EMITTED_ROWS, emittedRows);
     stats.merge(TestPluginStat.CUSTOM_COUNTER, customCounter);
     return stats;
+  }
+
+  private static RexExpression.FunctionCall call(String name) {
+    return new RexExpression.FunctionCall(ColumnDataType.LONG, name, List.of(new RexExpression.InputRef(0)));
+  }
+
+  private static AggregateNode aggregate(String name, List<PlanNode> inputs) {
+    return new AggregateNode(0, SCHEMA, PlanNode.NodeHint.EMPTY, inputs, List.of(call(name)), List.of(-1), List.of(),
+        AggregateNode.AggType.FINAL, false, null, 0);
+  }
+
+  @DataProvider
+  public Object[][] distinctCountPlans() {
+    return new Object[][]{
+        {"DISTINCTCOUNTSMARTHLL", true}, {"DISTINCTCOUNTSMARTHLLPLUS", true},
+        {"DISTINCTCOUNT", false}, {"DISTINCTCOUNTMV", false}, {"COUNT", null}
+    };
+  }
+
+  /// A SmartHLL plan can finish with an exact set. Neither renderer should infer conversion from the plan.
+  @Test(dataProvider = "distinctCountPlans")
+  public void testDistinctCountPlanIsSeparateFromExecution(String name, Boolean expected) {
+    MvAggregateNode mv = new MvAggregateNode(0, SCHEMA, PlanNode.NodeHint.EMPTY, List.of(), List.of(call(name)),
+        List.of(-1), List.of(0), AggregateNode.AggType.LEAF, false, null, 0, List.of(0));
+    for (PlanNode root : List.of(aggregate(name, List.of()), mv)) {
+      Map<Integer, DispatchablePlanFragment> plan = fragments(Map.of(0, root));
+      StageStatsTreeNode tree = new StageStatsTreeNode(pluginType(302, "TEST_PLUGIN_AGGREGATE"), List.of(0),
+          pluginStats(1, 0), List.of());
+      MultiStageOperator.Type type = MultiStageOperator.Type.AGGREGATE;
+      MultiStageQueryStats.StageStats.Closed flat =
+          new MultiStageQueryStats.StageStats.Closed(List.of(type), List.of(statsOf(type)));
+      for (ObjectNode json : List.of(
+          new MultiStageStatsTreeBuilder(plan, List.of(), Map.of(0, tree)).jsonStatsByStage(0),
+          new MultiStageStatsTreeBuilder(plan, List.of(flat)).jsonStatsByStage(0))) {
+        assertFalse(json.has("approximatedResult"));
+        if (expected == null) {
+          assertFalse(json.has("smartHllPlanned"));
+        } else {
+          assertTrue(json.path("smartHllPlanned").isBoolean(), json.toString());
+          assertEquals(json.get("smartHllPlanned").asBoolean(), expected.booleanValue());
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testFusedDistinctCountsKeepSmartPlanAndExecutionFlag() {
+    for (String name : List.of("distinct_count_smart_hll", "distinct_count_smart_hll_plus")) {
+      PlanNode root = aggregate("DISTINCTCOUNT", List.of(aggregate(name, List.of())));
+      Map<Integer, DispatchablePlanFragment> plan = fragments(Map.of(0, root));
+      for (List<Integer> ids : List.of(List.of(0, 1), List.of(1, 0))) {
+        StatMap<AggregateOperator.StatKey> stats = new StatMap<>(AggregateOperator.StatKey.class);
+        stats.merge(AggregateOperator.StatKey.APPROXIMATED_RESULT, true);
+        StageStatsTreeNode tree = new StageStatsTreeNode(MultiStageOperator.Type.AGGREGATE, ids, stats, List.of());
+        ObjectNode json = new MultiStageStatsTreeBuilder(plan, List.of(), Map.of(0, tree)).jsonStatsByStage(0);
+        assertTrue(json.path("smartHllPlanned").asBoolean(), name + " " + json);
+        assertTrue(json.path("approximatedResult").asBoolean());
+      }
+    }
   }
 
   /// A stage tree made exclusively of plugin types must render fully (no node dropped, custom stat fields present)
