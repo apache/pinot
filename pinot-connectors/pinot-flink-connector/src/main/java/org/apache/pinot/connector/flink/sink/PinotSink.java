@@ -40,6 +40,7 @@ import org.apache.pinot.connector.flink.common.PinotGenericRowConverter;
 import org.apache.pinot.plugin.segmentuploader.SegmentUploaderDefault;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.config.table.ingestion.BatchIngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.Schema;
@@ -177,6 +178,9 @@ public class PinotSink<T> implements Sink<T> {
   ///
   /// Prefer passing the token to the sink constructor. Never store it in the table config saved on the controller: that
   /// config is kept in ZooKeeper and returned by the table APIs.
+  ///
+  /// Throws [IllegalArgumentException] if the batch config token is redacted, which is what the controller returns
+  /// when the table config is read.
   static AuthProvider createAuthProvider(TableConfig tableConfig, @Nullable String authToken) {
     return AuthProviderUtils.makeAuthProvider(
         StringUtils.isNotBlank(authToken) ? authToken : getBatchConfigAuthToken(tableConfig));
@@ -192,7 +196,14 @@ public class PinotSink<T> implements Sink<T> {
     if (batchConfigMaps == null || batchConfigMaps.isEmpty()) {
       return null;
     }
-    return batchConfigMaps.get(0).get(BatchConfigProperties.AUTH_TOKEN);
+    String authToken = batchConfigMaps.get(0).get(BatchConfigProperties.AUTH_TOKEN);
+    if (TableConfigRedactionUtils.isRedactedProperty(BatchConfigProperties.AUTH_TOKEN, authToken)) {
+      throw new IllegalArgumentException(String.format(
+          "%s in the batch config of table %s is redacted: the controller masks credentials when a table config is "
+              + "read. Pass the token to the PinotSink constructor instead.", BatchConfigProperties.AUTH_TOKEN,
+          tableConfig.getTableName()));
+    }
+    return authToken;
   }
 
   @Override
