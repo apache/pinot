@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.LongAccumulator;
 import org.apache.pinot.common.datatable.DataTable;
 import org.apache.pinot.common.datatable.DataTable.MetadataKey;
 import org.apache.pinot.common.datatable.DataTableFactory;
+import org.apache.pinot.common.datatable.DataTableSizeLimitException;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
@@ -49,11 +50,13 @@ import org.apache.pinot.spi.utils.CommonConstants.Query.Request.MetadataKeys;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests response limits and the bridge between the deprecated `byte[]` API of [QueryScheduler] and its
@@ -116,14 +119,7 @@ public class QuerySchedulerResponseApiTest {
     DataTable table = builder.build();
     BaseResultsBlock results = mock(BaseResultsBlock.class);
     when(results.getDataTable()).thenReturn(table);
-    TestScheduler scheduler = new TestScheduler() {
-      @Override
-      public ListenableFuture<DataBuffer> submitResponse(ServerQueryRequest request) {
-        try (var executor = MoreExecutors.newDirectExecutorService()) {
-          return Futures.immediateFuture(processQueryAndSerializeResponse(request, executor));
-        }
-      }
-    };
+    TestScheduler scheduler = directScheduler();
     try {
       InstanceResponseBlock block = new InstanceResponseBlock(results);
       when(scheduler._queryExecutor.execute(any(), any())).thenReturn(block);
@@ -174,6 +170,60 @@ public class QuerySchedulerResponseApiTest {
     } finally {
       scheduler.getResourceManager().stop();
     }
+  }
+
+  @Test
+  public void testBudgetForDataTableImplementingOnlyToBytes()
+      throws Exception {
+    DataTable legacy = mock(DataTable.class, CALLS_REAL_METHODS);
+    when(legacy.toBytes()).thenReturn(RESPONSE_BYTES);
+    DataBuffer exact = legacy.toDataBuffer(RESPONSE_BYTES.length);
+    byte[] bytes = new byte[Math.toIntExact(exact.size())];
+    exact.copyTo(0, bytes);
+    assertEquals(bytes, RESPONSE_BYTES);
+
+    DataTableSizeLimitException rejected =
+        expectThrows(DataTableSizeLimitException.class, () -> legacy.toDataBuffer(RESPONSE_BYTES.length - 1));
+    assertEquals(rejected.getSizeBytes(), RESPONSE_BYTES.length);
+    assertTrue(rejected.getMessage().contains("stage=response"));
+  }
+
+  @Test
+  public void testFinalBudgetCheckOnSerializationError()
+      throws Exception {
+    // The fallback error is built after the original serializer fails. It must still obey the final size check.
+    BaseResultsBlock results = mock(BaseResultsBlock.class);
+    String detail = "x".repeat(256);
+    when(results.getDataTable()).thenThrow(QueryErrorCode.QUERY_EXECUTION.asException(detail));
+    TestScheduler scheduler = directScheduler();
+    try {
+      InstanceResponseBlock block = new InstanceResponseBlock(results);
+      when(scheduler._queryExecutor.execute(any(), any())).thenReturn(block);
+      DataBuffer original = scheduler.submitResponse(request(Map.of())).get();
+      assertEquals(decode(original).getExceptions().get(QueryErrorCode.QUERY_EXECUTION.getId()), detail);
+      long limit = original.size() - 1;
+      DataBuffer bounded = scheduler.submitResponse(request(
+          Map.of(QueryOptionKey.MAX_SERVER_RESPONSE_SIZE_BYTES, Long.toString(limit)))).get();
+      assertTrue(bounded.size() <= limit);
+      DataTable error = decode(bounded);
+      assertEquals(error.getNumberOfRows(), 0);
+      assertEquals(error.getMetadata().get(MetadataKey.REQUEST_ID.getName()), "2804");
+      String message = error.getExceptions().get(QueryErrorCode.QUERY_CANCELLATION.getId());
+      assertTrue(message.contains("stage=response, bytes=" + original.size() + ", limit=" + limit));
+    } finally {
+      scheduler.getResourceManager().stop();
+    }
+  }
+
+  private static TestScheduler directScheduler() {
+    return new TestScheduler() {
+      @Override
+      public ListenableFuture<DataBuffer> submitResponse(ServerQueryRequest request) {
+        try (var executor = MoreExecutors.newDirectExecutorService()) {
+          return Futures.immediateFuture(processQueryAndSerializeResponse(request, executor));
+        }
+      }
+    };
   }
 
   private static ServerQueryRequest request(Map<String, String> options) {
