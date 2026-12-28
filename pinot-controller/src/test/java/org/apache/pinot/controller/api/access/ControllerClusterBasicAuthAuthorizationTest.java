@@ -19,6 +19,7 @@
 package org.apache.pinot.controller.api.access;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import javax.ws.rs.core.HttpHeaders;
@@ -300,6 +301,12 @@ public class ControllerClusterBasicAuthAuthorizationTest extends ControllerTest 
     String periodicTaskUrl = _controllerBaseApiUrl + "/periodictask/run?taskname=missing&tableName=";
     assertGetStatus(periodicTaskUrl + ALLOWED_TABLE, updateHeaders, 404);
     assertGetStatus(periodicTaskUrl + DISALLOWED_TABLE, updateHeaders, 403);
+
+    String disableQuery = "/state?type=OFFLINE&state=disable";
+    assertPutStatus(tableConfigUrl + ALLOWED_TABLE + disableQuery, invalidHeaders, 401);
+    assertPutStatus(tableConfigUrl + ALLOWED_TABLE + disableQuery, readHeaders, 403);
+    assertPutStatus(tableConfigUrl + DISALLOWED_TABLE + disableQuery, updateHeaders, 403);
+    assertPutStatus(tableConfigUrl + ALLOWED_TABLE + disableQuery, updateHeaders, 404);
   }
 
   private void addZkUser(String username, String password, List<String> tables,
@@ -325,6 +332,11 @@ public class ControllerClusterBasicAuthAuthorizationTest extends ControllerTest 
       throws IOException {
     Pair<Integer, String> response = sendGetRequestWithStatusCode(url, headers);
     assertEquals(response.getLeft().intValue(), expectedStatus);
+  }
+
+  private static void assertPutStatus(String url, Map<String, String> headers, int expectedStatus)
+      throws IOException {
+    assertEquals(getHttpClient().sendPutRequest(URI.create(url), null, headers).getStatusCode(), expectedStatus);
   }
 
   private static void assertHttpError(int expectedStatus, IoRequest request) {

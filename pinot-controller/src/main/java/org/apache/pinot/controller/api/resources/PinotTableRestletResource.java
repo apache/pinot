@@ -140,6 +140,7 @@ import org.apache.pinot.spi.controller.ControllerJobType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.ConfigValidationException;
+import org.apache.pinot.spi.exception.DatabaseConflictException;
 import org.apache.pinot.spi.stream.LongMsgOffset;
 import org.apache.pinot.spi.stream.PartitionGroupMetadata;
 import org.apache.pinot.spi.stream.StreamConfig;
@@ -1393,6 +1394,7 @@ public class PinotTableRestletResource {
   @PUT
   @Path("/tables/{tableName}/state")
   @Authenticate(AccessType.UPDATE)
+  @ManualAuthorization // performed after parsing the state
   @Produces(MediaType.APPLICATION_JSON)
   @Consumes(MediaType.TEXT_PLAIN)
   @ApiOperation(value = "Enable/disable a table", notes = "Enable/disable a table")
@@ -1406,17 +1408,27 @@ public class PinotTableRestletResource {
       @ApiParam(value = "Table name", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "realtime|offline", required = true) @QueryParam("type") String tableTypeStr,
       @ApiParam(value = "enable|disable", required = true) @QueryParam("state") String state,
-      @Context HttpHeaders headers) {
-    tableName = DatabaseUtils.translateTableName(tableName, headers);
+      @Context HttpHeaders headers, @Context Request request) {
+    try {
+      tableName = DatabaseUtils.translateTableName(tableName, headers);
+    } catch (DatabaseConflictException | IllegalArgumentException e) {
+      throw new ControllerApplicationException(LOGGER, "Invalid table name: " + e.getMessage(),
+          Response.Status.BAD_REQUEST, e);
+    }
     String tableNameWithType = constructTableNameWithType(tableName, tableTypeStr);
     StateType stateType;
+    String action;
     if (StateType.ENABLE.name().equalsIgnoreCase(state)) {
       stateType = StateType.ENABLE;
+      action = Actions.Table.ENABLE_TABLE;
     } else if (StateType.DISABLE.name().equalsIgnoreCase(state)) {
       stateType = StateType.DISABLE;
+      action = Actions.Table.DISABLE_TABLE;
     } else {
       throw new ControllerApplicationException(LOGGER, "Unknown state '" + state + "'", Response.Status.BAD_REQUEST);
     }
+    ResourceUtils.checkPermissionAndAccess(TableNameBuilder.extractRawTableName(tableName), request, headers,
+        AccessType.UPDATE, action, _accessControlFactory, LOGGER);
     if (!_pinotHelixResourceManager.hasTable(tableNameWithType)) {
       throw new ControllerApplicationException(LOGGER, "Table '" + tableName + "' does not exist",
           Response.Status.NOT_FOUND);
