@@ -154,6 +154,20 @@ public class DateTimeConverterTest {
       long[] expected = {2489L, 2488L, 2487L};
       entries.add(new Object[]{"1:MILLISECONDS:EPOCH", "1:WEEKS:EPOCH", "1:MILLISECONDS", "CET", input, expected});
     }
+    {
+      // Test 2 hours buckets on the day when the clock moves from 02:00 to 03:00 in New York
+      long[] input = {
+          1741501800000L /* 20250309T01:30:00 Eastern */, 1741505400000L /* 20250309T03:30:00 Eastern */,
+          1741509000000L /* 20250309T04:30:00 Eastern */
+      };
+      long[] expected = {
+          1741496400000L /* 20250309T00:00:00 Eastern */, 1741503600000L /* 20250309T03:00:00 Eastern */,
+          1741507200000L /* 20250309T04:00:00 Eastern */
+      };
+      entries.add(new Object[]{
+          "1:MILLISECONDS:EPOCH", "1:MILLISECONDS:EPOCH", "2:HOURS", "America/New_York", input, expected
+      });
+    }
 
     /*************** Epoch to SDF ***************/
     {
@@ -284,6 +298,18 @@ public class DateTimeConverterTest {
           "1:DAYS", "CET", input, expected
       });
     }
+    {
+      // Test 2 hours buckets on the day when the clock moves from 02:00 to 03:00 in New York
+      long[] input = {
+          1741501800000L /* 20250309T01:30:00 Eastern */, 1741505400000L /* 20250309T03:30:00 Eastern */,
+          1741509000000L /* 20250309T04:30:00 Eastern */
+      };
+      String[] expected = {"2025-03-09 00:00", "2025-03-09 03:00", "2025-03-09 04:00"};
+      entries.add(new Object[]{
+          "1:MILLISECONDS:EPOCH", "1:MINUTES:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm tz(America/New_York)", "2:HOURS",
+          "America/New_York", input, expected
+      });
+    }
 
     /*************** SDF to Epoch ***************/
     {
@@ -367,6 +393,24 @@ public class DateTimeConverterTest {
       long[] expected = {1502067600000L, 1482880800000L, 1502066750000L, 1502107201000L};
       entries.add(new Object[]{
           "1:DAYS:SIMPLE_DATE_FORMAT:M/d/yyyy h:mm:ss a", "1:MILLISECONDS:EPOCH", "1:MILLISECONDS", "CET", input,
+          expected
+      });
+    }
+
+    {
+      // Test conversion from simple date format to hours since epoch
+      String[] input = {"20170920" /* 20170920T00:00:00 */, "20170601" /* 20170601T00:00:00 */};
+      long[] expected = {418296L /* 20170920T00:00:00 */, 415632L /* 20170601T00:00:00 */};
+      entries.add(new Object[]{
+          "1:DAYS:SIMPLE_DATE_FORMAT:yyyyMMdd", "1:HOURS:EPOCH", "1:DAYS", "UTC", input, expected
+      });
+    }
+    {
+      // Test conversion from simple date format to units of 30 minutes since epoch
+      String[] input = {"2017092013" /* 20170920T13:00:00 */, "2017092000" /* 20170920T00:00:00 */};
+      long[] expected = {836605L /* 20170920T12:00:00 Kolkata */, 836581L /* 20170920T00:00:00 Kolkata */};
+      entries.add(new Object[]{
+          "1:DAYS:SIMPLE_DATE_FORMAT:yyyyMMddHH tz(Asia/Kolkata)", "30:MINUTES:EPOCH", "6:HOURS", "Asia/Kolkata", input,
           expected
       });
     }
@@ -626,6 +670,15 @@ public class DateTimeConverterTest {
       entries.add(new Object[]{
           "1:MILLISECONDS:EPOCH", "1:MILLISECONDS:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm:ss.SSS tz(America/Los_Angeles)",
           "1:DAYS", input, expected
+      });
+    }
+    {
+      // Test 2 hours buckets on the day when the clock moves from 02:00 to 03:00 in New York
+      long[] input = {1741505400000L /* 20250309T03:30:00 Eastern */};
+      String[] expected = {"2025-03-09 03:00"};
+      entries.add(new Object[]{
+          "1:MILLISECONDS:EPOCH", "1:MINUTES:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm tz(America/New_York)", "2:HOURS",
+          input, expected
       });
     }
 

@@ -24,6 +24,7 @@ import org.joda.time.DateTimeFieldType;
 import org.joda.time.DateTimeZone;
 import org.joda.time.DurationField;
 import org.joda.time.DurationFieldType;
+import org.joda.time.MutableDateTime;
 import org.joda.time.chrono.ISOChronology;
 import org.joda.time.field.DividedDateTimeField;
 import org.joda.time.field.OffsetDateTimeField;
@@ -68,6 +69,37 @@ public class DateTimeUtils {
 
   public static ISOChronology getChronology(TimeZoneKey timeZoneKey) {
     return DateTimeZoneIndex.getChronology(timeZoneKey);
+  }
+
+  /// Rounds the time down to the start of its bucket in the time zone of `dateTime`. A bucket covers `size` consecutive
+  /// values of the field, counted from the smallest value of the field.
+  ///
+  /// When the clock is set forward, the local time at which a bucket would start can be skipped. The bucket then starts
+  /// at the first instant after the change. E.g. when the clock moves from 02:00 to 03:00, the 2 hours bucket of 03:30
+  /// starts at 03:00.
+  public static void roundFloor(MutableDateTime dateTime, DateTimeFieldType fieldType, int size) {
+    DateTimeZone zone = dateTime.getZone();
+    // Round the local time, where all the values of the field exist
+    DateTimeField field = fieldType.getField(dateTime.getChronology().withUTC());
+    long millis = dateTime.getMillis();
+    int offset = zone.getOffset(millis);
+    long localMillis = millis + offset;
+    long localStart = field.roundFloor(localMillis);
+    if (size > 1) {
+      int value = field.get(localStart);
+      localStart = field.set(localStart, value - (value - field.getMinimumValue()) % size);
+    }
+
+    long start = localStart - offset;
+    if (zone.getOffset(start) != offset) {
+      // The offset has changed since the start of the bucket
+      start = zone.convertLocalToUTC(localStart, false, millis);
+      if (start + zone.getOffset(start) != localStart) {
+        // The local start time is skipped. The converted time is after the change, so its offset leads back before it.
+        start = zone.nextTransition(localStart - zone.getOffset(start));
+      }
+    }
+    dateTime.setMillis(start);
   }
 
   public static final class DateTimeZoneIndex {

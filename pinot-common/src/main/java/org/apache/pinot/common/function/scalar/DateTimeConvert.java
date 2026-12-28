@@ -22,12 +22,14 @@ import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
+import org.apache.pinot.common.function.DateTimeUtils;
 import org.apache.pinot.common.function.FunctionUtils;
 import org.apache.pinot.spi.annotations.ScalarFunction;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.DateTimeGranularitySpec;
 import org.apache.pinot.spi.utils.PinotDataType;
+import org.joda.time.DateTimeFieldType;
 import org.joda.time.DateTimeZone;
 import org.joda.time.MutableDateTime;
 import org.joda.time.format.DateTimeFormatter;
@@ -137,23 +139,19 @@ public class DateTimeConvert {
 
     switch (_granularitySpec.getTimeUnit()) {
       case MILLISECONDS:
-        _dateTime.setMillisOfSecond((_dateTime.getMillisOfSecond() / size) * size);
+        DateTimeUtils.roundFloor(_dateTime, DateTimeFieldType.millisOfSecond(), size);
         break;
       case SECONDS:
-        _dateTime.setSecondOfMinute((_dateTime.getSecondOfMinute() / size) * size);
-        _dateTime.secondOfMinute().roundFloor();
+        DateTimeUtils.roundFloor(_dateTime, DateTimeFieldType.secondOfMinute(), size);
         break;
       case MINUTES:
-        _dateTime.setMinuteOfHour((_dateTime.getMinuteOfHour() / size) * size);
-        _dateTime.minuteOfHour().roundFloor();
+        DateTimeUtils.roundFloor(_dateTime, DateTimeFieldType.minuteOfHour(), size);
         break;
       case HOURS:
-        _dateTime.setHourOfDay((_dateTime.getHourOfDay() / size) * size);
-        _dateTime.hourOfDay().roundFloor();
+        DateTimeUtils.roundFloor(_dateTime, DateTimeFieldType.hourOfDay(), size);
         break;
       case DAYS:
-        _dateTime.setDayOfMonth(((_dateTime.getDayOfMonth() - 1) / size) * size + 1);
-        _dateTime.dayOfMonth().roundFloor();
+        DateTimeUtils.roundFloor(_dateTime, DateTimeFieldType.dayOfMonth(), size);
         break;
       default:
         break;
