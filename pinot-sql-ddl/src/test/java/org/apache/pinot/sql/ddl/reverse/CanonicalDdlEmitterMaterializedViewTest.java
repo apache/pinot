@@ -30,7 +30,7 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.fail;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// Golden-output unit tests for [CanonicalDdlEmitter] on Materialized View configs.
@@ -58,12 +58,11 @@ public class CanonicalDdlEmitterMaterializedViewTest {
     mvTask.put(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY, "1d");
     TableConfig config = mvConfig("mv", mvTask);
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config);
-
-    assertThat(emitted.startsWith("CREATE MATERIALIZED VIEW mv (")).as(emitted).isTrue();
-    assertThat(emitted.contains("REFRESH")).as("no schedule knob must NOT emit a REFRESH clause; got:\n" + emitted)
-        .isFalse();
-    assertThat(emitted.contains("AS SELECT ts, carrier FROM src;")).as(emitted).isTrue();
+    assertThat(CanonicalDdlEmitter.emit(schema, config))
+        .startsWith("CREATE MATERIALIZED VIEW mv (")
+        .contains("AS SELECT ts, carrier FROM src;")
+        .as("no schedule knob must NOT emit a REFRESH clause")
+        .doesNotContain("REFRESH");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -82,17 +81,13 @@ public class CanonicalDdlEmitterMaterializedViewTest {
     mvTask.put("schedule", "0 0 0 * * ?");
     TableConfig config = mvConfig("mv", mvTask);
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config);
-
-    assertThat(emitted.contains("REFRESH EVERY '1d'\n"))
-        .as("REFRESH EVERY clause must use the recovered period; got:\n" + emitted)
-        .isTrue();
-    // The flatten + dedupe path must remove `schedule` from PROPERTIES — leaving it would
-    // make the re-parse refuse the DDL (RESERVED_BY_CLAUSE_KEYS).
-    assertThat(emitted.contains("'schedule'"))
-        .as("schedule key must be consumed by REFRESH EVERY, not also surface in PROPERTIES; got:\n"
-            + emitted)
-        .isFalse();
+    assertThat(CanonicalDdlEmitter.emit(schema, config))
+        .as("REFRESH EVERY clause must use the recovered period")
+        .contains("REFRESH EVERY '1d'\n")
+        // The flatten + dedupe path must remove `schedule` from PROPERTIES — leaving it would
+        // make the re-parse refuse the DDL (RESERVED_BY_CLAUSE_KEYS).
+        .as("schedule key must be consumed by REFRESH EVERY, not also surface in PROPERTIES")
+        .doesNotContain("'schedule'");
   }
 
   /// Q1=A contract: any cron that `cronToPeriod` does not recognise must hard-fail rather
@@ -109,16 +104,10 @@ public class CanonicalDdlEmitterMaterializedViewTest {
     mvTask.put("schedule", "0 30 9 * * MON-FRI");
     TableConfig config = mvConfig("mv", mvTask);
 
-    try {
-      CanonicalDdlEmitter.emit(schema, config);
-      fail("Expected non-standard cron to be rejected on SHOW CREATE MATERIALIZED VIEW");
-    } catch (IllegalArgumentException expected) {
-      assertThat(expected.getMessage().contains("0 30 9 * * MON-FRI")).as(expected.getMessage()).isTrue();
-      assertThat(expected.getMessage().contains("REFRESH EVERY"))
-          .as("error must point the user at the supported form (REFRESH EVERY); got: "
-              + expected.getMessage())
-          .isTrue();
-    }
+    // The error must name the offending cron and point the user at the supported form.
+    assertThatThrownBy(() -> CanonicalDdlEmitter.emit(schema, config))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContainingAll("0 30 9 * * MON-FRI", "REFRESH EVERY");
   }
 
   /// `isMaterializedView()` is just a flag read on `_materializedView`; it does NOT validate
@@ -140,23 +129,14 @@ public class CanonicalDdlEmitterMaterializedViewTest {
         .setTimeColumnName("ts")
         .build();
 
-    try {
-      CanonicalDdlEmitter.emit(schema, config);
-      fail("Expected IllegalArgumentException when MV TableConfig has null taskConfig");
-    } catch (IllegalArgumentException expected) {
-      // The message must (1) be operator-actionable — naming the missing layer so they know
-      // which znode field to repair, (2) include the table name so a noisy log can be grepped,
-      // and (3) explicitly mention the isMaterializedView flag so the operator understands
-      // why this code path was reached at all.
-      assertThat(expected.getMessage().contains("taskConfig block is null")).as(expected.getMessage()).isTrue();
-      assertThat(expected.getMessage().contains("mv_no_task")).as(expected.getMessage()).isTrue();
-      assertThat(expected.getMessage().contains("isMaterializedView=true")).as(expected.getMessage()).isTrue();
-    } catch (NullPointerException npe) {
-      // Pin the regression vector reviewer flagged: a future refactor that drops the upstream
-      // null-guard must fail this test with a clear message rather than slip through.
-      fail("Regression: NPE leaked through the emitter — must surface as 400/IllegalArgumentException, not 500. "
-          + "Cause: " + npe);
-    }
+    // The message must (1) be operator-actionable — naming the missing layer so they know
+    // which znode field to repair, (2) include the table name so a noisy log can be grepped,
+    // and (3) explicitly mention the isMaterializedView flag so the operator understands
+    // why this code path was reached at all.
+    assertThatThrownBy(() -> CanonicalDdlEmitter.emit(schema, config),
+        "A missing task config must surface as an actionable 400/IllegalArgumentException, not a leaked NPE")
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContainingAll("taskConfig block is null", "mv_no_task", "isMaterializedView=true");
   }
 
   /// Sibling of [#missingTaskConfigRejected]: the task block exists (and may even carry other
@@ -182,24 +162,15 @@ public class CanonicalDdlEmitterMaterializedViewTest {
         .setTaskConfig(new TableTaskConfig(tasks))
         .build();
 
-    try {
-      CanonicalDdlEmitter.emit(schema, config);
-      fail("Expected IllegalArgumentException when MV TableConfig has no MaterializedViewTask block");
-    } catch (IllegalArgumentException expected) {
-      assertThat(expected.getMessage().contains("no '" + MaterializedViewTask.TASK_TYPE + "' entry"))
-          .as(expected.getMessage())
-          .isTrue();
-      assertThat(expected.getMessage().contains("mv_no_mv_block")).as(expected.getMessage()).isTrue();
-      // Distinct message from the null-taskConfig case — the operator must be able to tell
-      // these two repair paths apart from the log line alone.
-      assertThat(expected.getMessage().contains("taskConfig block is null"))
-          .as("Layer-specific messaging must distinguish `taskConfig is null` from `MV entry "
-              + "missing inside taskConfig`; got: " + expected.getMessage())
-          .isFalse();
-    } catch (NullPointerException npe) {
-      fail("Regression: NPE leaked through the emitter — must surface as 400/IllegalArgumentException, not 500. "
-          + "Cause: " + npe);
-    }
+    assertThatThrownBy(() -> CanonicalDdlEmitter.emit(schema, config),
+        "A missing MV task block must surface as an actionable 400/IllegalArgumentException, not a leaked NPE")
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContainingAll("no '" + MaterializedViewTask.TASK_TYPE + "' entry", "mv_no_mv_block")
+        // Distinct message from the null-taskConfig case — the operator must be able to tell
+        // these two repair paths apart from the log line alone.
+        .as("Layer-specific messaging must distinguish `taskConfig is null` from `MV entry missing inside "
+            + "taskConfig`")
+        .hasMessageNotContaining("taskConfig block is null");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -222,17 +193,12 @@ public class CanonicalDdlEmitterMaterializedViewTest {
     mvTask.put(MaterializedViewTask.MAX_NUM_RECORDS_PER_SEGMENT_KEY, "5000000");
     TableConfig config = mvConfig("mv", mvTask);
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config);
-
-    assertThat(emitted.contains("'bucketTimePeriod' = '1d'")).as(emitted).isTrue();
-    assertThat(emitted.contains("'bufferTimePeriod' = '2h'")).as(emitted).isTrue();
-    assertThat(emitted.contains("'maxNumRecordsPerSegment' = '5000000'")).as(emitted).isTrue();
-    assertThat(emitted.contains("'task.MaterializedViewTask.bucketTimePeriod'"))
-        .as("canonical knob must be flattened, not double-emitted under task.* prefix; got:\n"
-            + emitted)
-        .isFalse();
-    assertThat(emitted.contains("'task.MaterializedViewTask.bufferTimePeriod'")).as(emitted).isFalse();
-    assertThat(emitted.contains("'task.MaterializedViewTask.maxNumRecordsPerSegment'")).as(emitted).isFalse();
+    assertThat(CanonicalDdlEmitter.emit(schema, config))
+        .contains("'bucketTimePeriod' = '1d'", "'bufferTimePeriod' = '2h'", "'maxNumRecordsPerSegment' = '5000000'")
+        .as("canonical knobs must be flattened, not double-emitted under task.* prefix")
+        .doesNotContain("'task.MaterializedViewTask.bucketTimePeriod'",
+            "'task.MaterializedViewTask.bufferTimePeriod'",
+            "'task.MaterializedViewTask.maxNumRecordsPerSegment'");
   }
 
   /// Experimental / future MV task knobs (anything not recognized by
@@ -249,16 +215,11 @@ public class CanonicalDdlEmitterMaterializedViewTest {
     mvTask.put("experimentalKnob", "value42");
     TableConfig config = mvConfig("mv", mvTask);
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config);
-
-    assertThat(emitted.contains("'task.MaterializedViewTask.experimentalKnob' = 'value42'"))
-        .as("non-canonical MV task knob must keep its task.* prefix so re-parse routes it back; "
-            + "got:\n" + emitted)
-        .isTrue();
-    assertThat(emitted.contains("'experimentalKnob' = "))
-        .as("non-canonical knob must NOT be flattened; that would re-parse as an unknown bare "
-            + "property; got:\n" + emitted)
-        .isFalse();
+    assertThat(CanonicalDdlEmitter.emit(schema, config))
+        .as("non-canonical MV task knob must keep its task.* prefix so re-parse routes it back")
+        .contains("'task.MaterializedViewTask.experimentalKnob' = 'value42'")
+        .as("non-canonical knob must NOT be flattened; that would re-parse as an unknown bare property")
+        .doesNotContain("'experimentalKnob' = ");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -276,13 +237,10 @@ public class CanonicalDdlEmitterMaterializedViewTest {
     mvTask.put(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY, "1d");
     TableConfig config = mvConfig("mv", mvTask);
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config);
-
-    assertThat(emitted.contains("'definedSQL'"))
-        .as("definedSQL must only appear inside the AS clause; got:\n" + emitted)
-        .isFalse();
-    assertThat(emitted.contains("'task.MaterializedViewTask.definedSQL'")).as(emitted).isFalse();
-    assertThat(emitted.endsWith("AS SELECT ts, carrier FROM src;\n")).as(emitted).isTrue();
+    assertThat(CanonicalDdlEmitter.emit(schema, config))
+        .endsWith("AS SELECT ts, carrier FROM src;\n")
+        .as("definedSQL must only appear inside the AS clause")
+        .doesNotContain("'definedSQL'", "'task.MaterializedViewTask.definedSQL'");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -297,9 +255,8 @@ public class CanonicalDdlEmitterMaterializedViewTest {
     mvTask.put(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY, "1d");
     TableConfig config = mvConfig("analytics.mv", mvTask);
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config, "analytics");
-
-    assertThat(emitted.startsWith("CREATE MATERIALIZED VIEW analytics.mv (")).as(emitted).isTrue();
+    assertThat(CanonicalDdlEmitter.emit(schema, config, "analytics"))
+        .startsWith("CREATE MATERIALIZED VIEW analytics.mv (");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -323,13 +280,11 @@ public class CanonicalDdlEmitterMaterializedViewTest {
         .setTaskConfig(new TableTaskConfig(tasks))
         .build();
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config);
-
-    assertThat(emitted.startsWith("CREATE TABLE events ("))
+    assertThat(CanonicalDdlEmitter.emit(schema, config))
         .as("with isMaterializedView=false (default) the dispatch must stay on CREATE TABLE "
-            + "regardless of other task blocks; got:\n" + emitted)
-        .isTrue();
-    assertThat(emitted.contains("MATERIALIZED VIEW")).as(emitted).isFalse();
+            + "regardless of other task blocks")
+        .startsWith("CREATE TABLE events (")
+        .doesNotContain("MATERIALIZED VIEW");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -374,22 +329,12 @@ public class CanonicalDdlEmitterMaterializedViewTest {
             MaterializedViewTask.TASK_TYPE, mvTask)))
         .build();
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config);
-
-    assertThat(emitted.contains("'bucketTimePeriod' = '1d'"))
-        .as("bucketTimePeriod value must survive TreeMap delete rebalance; got:\n" + emitted)
-        .isTrue();
-    assertThat(emitted.contains("'maxNumRecordsPerSegment' = '10000'"))
-        .as("maxNumRecordsPerSegment must keep its real value '10000', not a sibling's; got:\n"
-            + emitted)
-        .isTrue();
-    assertThat(emitted.contains("'timeColumnName' = 'dayMillis'"))
-        .as("timeColumnName must still be emitted normally; got:\n" + emitted)
-        .isTrue();
-    assertThat(emitted.contains("'maxNumRecordsPerSegment' = 'dayMillis'"))
+    assertThat(CanonicalDdlEmitter.emit(schema, config))
+        .as("every knob must keep its own value across the TreeMap delete rebalance")
+        .contains("'bucketTimePeriod' = '1d'", "'maxNumRecordsPerSegment' = '10000'", "'timeColumnName' = 'dayMillis'")
         .as("REGRESSION: TreeMap.Entry mutation after it.remove() bled timeColumnName's value "
-            + "into the canonical knob; got:\n" + emitted)
-        .isFalse();
+            + "into the canonical knob")
+        .doesNotContain("'maxNumRecordsPerSegment' = 'dayMillis'");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -409,14 +354,10 @@ public class CanonicalDdlEmitterMaterializedViewTest {
     mvTask.put(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY, "1d");
     TableConfig config = mvConfig("mv", mvTask);
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config);
-
-    assertThat(emitted.contains(";;\n"))
-        .as("trailing `;` in stored definedSQL must be normalised to exactly one; got:\n" + emitted)
-        .isFalse();
-    assertThat(emitted.endsWith("AS select ts, carrier from src group by ts, carrier;\n"))
-        .as("canonical DDL must end with a single `;\\n`; got:\n" + emitted)
-        .isTrue();
+    assertThat(CanonicalDdlEmitter.emit(schema, config))
+        .as("trailing `;` in stored definedSQL must be normalised to exactly one")
+        .doesNotContain(";;\n")
+        .endsWith("AS select ts, carrier from src group by ts, carrier;\n");
   }
 
   /// Defensive variant: multiple trailing `;` and whitespace must all be stripped, then
@@ -430,9 +371,7 @@ public class CanonicalDdlEmitterMaterializedViewTest {
     mvTask.put(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY, "1d");
     TableConfig config = mvConfig("mv", mvTask);
 
-    String emitted = CanonicalDdlEmitter.emit(schema, config);
-
-    assertThat(emitted.endsWith("AS select ts, carrier from src;\n")).as("got:\n" + emitted).isTrue();
+    assertThat(CanonicalDdlEmitter.emit(schema, config)).endsWith("AS select ts, carrier from src;\n");
   }
 
   /// Round-trip determinism for the MV path: two `emit` calls on the same (schema, config)

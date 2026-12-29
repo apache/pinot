@@ -46,7 +46,7 @@ import org.apache.pinot.sql.ddl.reverse.CanonicalDdlEmitter;
 import org.testng.annotations.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.fail;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// Round-trip suite: original (Schema, TableConfig) → canonical DDL → re-parse → re-compile →
@@ -136,23 +136,18 @@ public class RoundTripTest {
         + "TABLE_TYPE = OFFLINE;\n";
     CompiledCreateTable first = (CompiledCreateTable) DdlCompiler.compile(ddl);
     String firstEmit = CanonicalDdlEmitter.emit(first.getSchema(), first.getTableConfig());
-    assertThat(firstEmit.contains("flag BOOLEAN NOT NULL DEFAULT TRUE DIMENSION"))
-        .as("Initial emit must preserve BOOLEAN NOT NULL DEFAULT TRUE; got:\n" + firstEmit)
-        .isTrue();
-    // DEFAULT FALSE is the natural default for BOOLEAN dimensions (stored as Integer 0), so the
-    // emitter elides the DEFAULT clause. The column itself still appears.
-    assertThat(firstEmit.contains("inactive BOOLEAN DIMENSION"))
-        .as("BOOLEAN column at natural default FALSE must emit without a DEFAULT clause; got:\n"
-            + firstEmit)
-        .isTrue();
-    assertThat(firstEmit.contains("inactive BOOLEAN DEFAULT FALSE"))
-        .as("BOOLEAN natural default FALSE must not be emitted; got:\n" + firstEmit)
-        .isFalse();
+    assertThat(firstEmit)
+        .as("Initial emit must preserve BOOLEAN NOT NULL DEFAULT TRUE")
+        .contains("flag BOOLEAN NOT NULL DEFAULT TRUE DIMENSION")
+        // DEFAULT FALSE is the natural default for BOOLEAN dimensions (stored as Integer 0), so the
+        // emitter elides the DEFAULT clause. The column itself still appears.
+        .as("BOOLEAN column at natural default FALSE must emit without a DEFAULT clause")
+        .contains("inactive BOOLEAN DIMENSION")
+        .doesNotContain("inactive BOOLEAN DEFAULT FALSE");
     // Idempotency: emit -> parse -> emit must produce the same canonical text.
     CompiledCreateTable second = (CompiledCreateTable) DdlCompiler.compile(firstEmit);
     String secondEmit = CanonicalDdlEmitter.emit(second.getSchema(), second.getTableConfig());
-    assertThat(secondEmit).as("BOOLEAN DEFAULT canonical DDL must be idempotent across re-emit:\n" + firstEmit)
-        .isEqualTo(firstEmit);
+    assertThat(secondEmit).as("BOOLEAN DEFAULT canonical DDL must be idempotent across re-emit").isEqualTo(firstEmit);
   }
 
   @Test
@@ -389,10 +384,8 @@ public class RoundTripTest {
         .setTimeColumnName("ts")
         .build();
     String ddl = CanonicalDdlEmitter.emit(schema, config);
-    assertThat(ddl).isNotNull();
     // The emitted granularity must reflect the actual timeUnitSize (15), not a hardcoded 1.
-    assertThat(ddl.contains("15:MINUTES")).as("Expected granularity '15:MINUTES' in DDL but got:\n" + ddl).isTrue();
-    assertThat(ddl.contains("1:MINUTES")).as("Unexpected hardcoded '1:MINUTES' in DDL:\n" + ddl).isFalse();
+    assertThat(ddl).contains("15:MINUTES").doesNotContain("1:MINUTES");
     // The emitted DDL must also be parseable/compileable without error.
     CompiledCreateTable compiled = (CompiledCreateTable) DdlCompiler.compile(ddl);
     assertThat(compiled).as("Re-parsed DDL should compile").isNotNull();
@@ -428,9 +421,7 @@ public class RoundTripTest {
     config.getValidationConfig().setReplicasPerPartition("3");
     // Assert the emitted DDL text carries the property before doing the full semantic round-trip.
     String ddl = CanonicalDdlEmitter.emit(schema, config);
-    assertThat(ddl.contains("replicasPerPartition"))
-        .as("Expected 'replicasPerPartition' in emitted DDL but got:\n" + ddl)
-        .isTrue();
+    assertThat(ddl).contains("replicasPerPartition");
     assertRoundTrip(schema, config);
   }
 
@@ -591,15 +582,10 @@ public class RoundTripTest {
 
   private static void assertUnsupportedShowCreate(Schema schema, TableConfig config,
       String expectedField) {
-    try {
-      CanonicalDdlEmitter.emit(schema, config);
-      fail("Expected SHOW CREATE TABLE emission to reject unsupported field " + expectedField);
-    } catch (IllegalArgumentException expected) {
-      assertThat(expected.getMessage().contains(expectedField))
-          .as("Expected unsupported-field error to mention " + expectedField + " but got: "
-              + expected.getMessage())
-          .isTrue();
-    }
+    assertThatThrownBy(() -> CanonicalDdlEmitter.emit(schema, config),
+        "SHOW CREATE TABLE emission must reject unsupported field %s", expectedField)
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining(expectedField);
   }
 
   /// Asserts that emit -> parse -> compile produces a semantically equivalent (schema, config).
@@ -612,7 +598,7 @@ public class RoundTripTest {
 
     // Idempotency: emit-parse-emit should yield the same canonical text.
     String secondEmit = CanonicalDdlEmitter.emit(round.getSchema(), round.getTableConfig());
-    assertThat(secondEmit).as("Canonical DDL must be idempotent across round-trip:\n" + ddl).isEqualTo(ddl);
+    assertThat(secondEmit).as("Canonical DDL must be idempotent across round-trip").isEqualTo(ddl);
   }
 
   private static void assertMaterializedViewRoundTrip(String ddl) {
@@ -637,9 +623,7 @@ public class RoundTripTest {
 
     String firstEmit =
         CanonicalDdlEmitter.emit(first.getSchema(), first.getTableConfig(), databaseName);
-    assertThat(firstEmit.startsWith("CREATE MATERIALIZED VIEW "))
-        .as("MV dispatch must produce a `CREATE MATERIALIZED VIEW` statement; got:\n" + firstEmit)
-        .isTrue();
+    assertThat(firstEmit).startsWith("CREATE MATERIALIZED VIEW ");
 
     CompiledCreateMaterializedView second =
         (CompiledCreateMaterializedView) DdlCompiler.compile(firstEmit);
@@ -650,8 +634,7 @@ public class RoundTripTest {
 
     String secondEmit =
         CanonicalDdlEmitter.emit(second.getSchema(), second.getTableConfig(), databaseName);
-    assertThat(secondEmit).as("Canonical MV DDL must be idempotent across round-trip:\n" + firstEmit)
-        .isEqualTo(firstEmit);
+    assertThat(secondEmit).as("Canonical MV DDL must be idempotent across round-trip").isEqualTo(firstEmit);
   }
 
   private static void assertSchemaEquivalent(Schema a, Schema b, String ddl) {

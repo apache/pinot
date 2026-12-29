@@ -33,8 +33,7 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
-import static org.assertj.core.api.Assertions.fail;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -132,12 +131,9 @@ public class MaterializedViewDdlAnalyzerIntegrationTest {
     assertThat(result.getSourceTableName())
         .as("Source-table resolution must yield the raw name parsed from the SELECT FROM clause.")
         .isEqualTo(SOURCE_TABLE_RAW);
-    assertThat(result.getSelectFields().contains("ts")
-            && result.getSelectFields().contains("city")
-            && result.getSelectFields().contains("cnt"))
-        .as("Select-field list must round-trip every column the MV schema declares; got: "
-            + result.getSelectFields())
-        .isTrue();
+    assertThat(result.getSelectFields())
+        .as("Select-field list must round-trip every column the MV schema declares.")
+        .contains("ts", "city", "cnt");
   }
 
   /// Analyzer-reject path: an MV schema declares a time column (`ts`) that the SELECT
@@ -181,14 +177,11 @@ public class MaterializedViewDdlAnalyzerIntegrationTest {
         .getConfigsForTaskType(MaterializedViewTask.TASK_TYPE);
     String definedSql = taskConfigs.get(MaterializedViewTask.DEFINED_SQL_KEY);
 
-    IllegalStateException e = assertThatExceptionOfType(IllegalStateException.class)
-        .isThrownBy(() -> MaterializedViewAnalyzer.analyze(definedSql, viewConfig, viewSchema, taskConfigs,
-            _stubContext))
-        .actual();
-    if (!e.getMessage().contains("is not produced by any SELECT expression")) {
-      fail("Expected the analyzer's `validateSchemaCoveredBySelect` phrasing ('is not "
-          + "produced by any SELECT expression') to survive the compile-then-analyze hop "
-          + "unwrapped, got: " + e.getMessage());
-    }
+    assertThatThrownBy(
+        () -> MaterializedViewAnalyzer.analyze(definedSql, viewConfig, viewSchema, taskConfigs, _stubContext))
+        .isInstanceOf(IllegalStateException.class)
+        .as("The analyzer's `validateSchemaCoveredBySelect` phrasing must survive the compile-then-analyze "
+            + "hop unwrapped")
+        .hasMessageContaining("is not produced by any SELECT expression");
   }
 }

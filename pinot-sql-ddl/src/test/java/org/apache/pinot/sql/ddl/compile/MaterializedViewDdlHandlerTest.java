@@ -28,7 +28,7 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// Tests the [MaterializedViewDdlHandler] extension point: a registered handler can accept a JOIN in
@@ -54,15 +54,14 @@ public class MaterializedViewDdlHandlerTest {
 
   @Test
   public void defaultsToSingleSourceHandler() {
-    assertThat(DdlCompiler.getMaterializedViewDdlHandler() instanceof DefaultMaterializedViewDdlHandler).isTrue();
+    assertThat(DdlCompiler.getMaterializedViewDdlHandler()).isInstanceOf(DefaultMaterializedViewDdlHandler.class);
   }
 
   @Test
   public void defaultHandlerRejectsJoin() {
-    DdlCompilationException e =
-        assertThatExceptionOfType(DdlCompilationException.class).isThrownBy(() -> DdlCompiler.compile(JOIN_DDL))
-            .actual();
-    assertThat(e.getMessage().contains("JOIN")).as(e.getMessage()).isTrue();
+    assertThatThrownBy(() -> DdlCompiler.compile(JOIN_DDL))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining("JOIN");
   }
 
   @Test
@@ -76,15 +75,16 @@ public class MaterializedViewDdlHandlerTest {
 
     Map<String, Map<String, String>> taskTypes = tableConfig.getTaskConfig().getTaskTypeConfigsMap();
     /// Stamped under the handler's task type; the built-in single-stage type is absent.
-    assertThat(taskTypes.containsKey(MultiSourceTestHandler.TASK_TYPE)).isTrue();
-    assertThat(taskTypes.containsKey(MaterializedViewTask.TASK_TYPE)).isFalse();
+    assertThat(taskTypes)
+        .containsKey(MultiSourceTestHandler.TASK_TYPE)
+        .doesNotContainKey(MaterializedViewTask.TASK_TYPE);
 
-    Map<String, String> mvTaskConfig = taskTypes.get(MultiSourceTestHandler.TASK_TYPE);
-    assertThat(mvTaskConfig.get(MaterializedViewTask.DEFINED_SQL_KEY))
-        .isEqualTo("SELECT f.ts, d.country, SUM(f.amount) AS amount_sum"
-            + " FROM fact f JOIN dim d ON f.id = d.id GROUP BY f.ts, d.country");
-    /// bucketTimePeriod routed under the custom task type, and the consistency check passed against it.
-    assertThat(mvTaskConfig.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY)).isEqualTo("1d");
+    assertThat(taskTypes.get(MultiSourceTestHandler.TASK_TYPE))
+        .containsEntry(MaterializedViewTask.DEFINED_SQL_KEY,
+            "SELECT f.ts, d.country, SUM(f.amount) AS amount_sum"
+                + " FROM fact f JOIN dim d ON f.id = d.id GROUP BY f.ts, d.country")
+        /// bucketTimePeriod routed under the custom task type, and the consistency check passed against it.
+        .containsEntry(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY, "1d");
   }
 
   @Test
@@ -105,10 +105,11 @@ public class MaterializedViewDdlHandlerTest {
             + " FROM fact f JOIN dim d ON f.id = d.id GROUP BY f.ts");
     Map<String, String> mvTaskConfig = ((CompiledCreateMaterializedView) compiled).getTableConfig()
         .getTaskConfig().getTaskTypeConfigsMap().get(MultiSourceTestHandler.TASK_TYPE);
-    assertThat(mvTaskConfig.get("customKnob")).isEqualTo("v");
-    /// Synthetic / bare-form keys remain present alongside the prefixed knob.
-    assertThat(mvTaskConfig.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY)).isEqualTo("1d");
-    assertThat(mvTaskConfig.containsKey(MaterializedViewTask.DEFINED_SQL_KEY)).isTrue();
+    assertThat(mvTaskConfig)
+        .containsEntry("customKnob", "v")
+        /// Synthetic / bare-form keys remain present alongside the prefixed knob.
+        .containsEntry(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY, "1d")
+        .containsKey(MaterializedViewTask.DEFINED_SQL_KEY);
   }
 
   @Test
@@ -116,14 +117,13 @@ public class MaterializedViewDdlHandlerTest {
     DdlCompiler.setMaterializedViewDdlHandler(new MultiSourceTestHandler());
 
     /// Even when the handler permits a JOIN, schema inference (no column list) is single-source-only.
-    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
-        .isThrownBy(() -> DdlCompiler.compile(
-            "CREATE MATERIALIZED VIEW mv"
-                + " REFRESH EVERY 1 DAY"
-                + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
-                + " AS SELECT f.ts, d.country FROM fact f JOIN dim d ON f.id = d.id"))
-        .actual();
-    assertThat(e.getMessage().contains("explicit column list")).as(e.getMessage()).isTrue();
+    assertThatThrownBy(() -> DdlCompiler.compile(
+        "CREATE MATERIALIZED VIEW mv"
+            + " REFRESH EVERY 1 DAY"
+            + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
+            + " AS SELECT f.ts, d.country FROM fact f JOIN dim d ON f.id = d.id"))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining("explicit column list");
   }
 
   @Test
@@ -139,10 +139,9 @@ public class MaterializedViewDdlHandlerTest {
         return null;
       }
     });
-    DdlCompilationException e =
-        assertThatExceptionOfType(DdlCompilationException.class).isThrownBy(() -> DdlCompiler.compile(JOIN_DDL))
-            .actual();
-    assertThat(e.getMessage().contains("null task type")).as(e.getMessage()).isTrue();
+    assertThatThrownBy(() -> DdlCompiler.compile(JOIN_DDL))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining("null task type");
   }
 
   @Test
@@ -160,10 +159,9 @@ public class MaterializedViewDdlHandlerTest {
         return "ReturnedButNotStampedTask";
       }
     });
-    DdlCompilationException e =
-        assertThatExceptionOfType(DdlCompilationException.class).isThrownBy(() -> DdlCompiler.compile(JOIN_DDL))
-            .actual();
-    assertThat(e.getMessage().contains("did not stamp a task config")).as(e.getMessage()).isTrue();
+    assertThatThrownBy(() -> DdlCompiler.compile(JOIN_DDL))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining("did not stamp a task config");
   }
 
   /// Test handler that permits multi-source (JOIN) definitions and routes the MV task config under a

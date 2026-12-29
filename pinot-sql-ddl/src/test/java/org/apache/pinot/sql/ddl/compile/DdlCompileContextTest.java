@@ -21,7 +21,7 @@ package org.apache.pinot.sql.ddl.compile;
 import org.testng.annotations.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// Behavioural tests for the new stateful [DdlCompiler#compile(String, DdlCompileContext)] entry point and its
@@ -42,12 +42,9 @@ public class DdlCompileContextTest {
 
   @Test
   public void newEntryRejectsNullContext() {
-    DdlCompilationException ex = assertThatExceptionOfType(DdlCompilationException.class)
-        .isThrownBy(() -> DdlCompiler.compile("DROP TABLE foo", null))
-        .actual();
-    assertThat(ex.getMessage())
-        .contains("DdlCompileContext must not be null")
-        .contains("DdlCompileContext.STATELESS");
+    assertThatThrownBy(() -> DdlCompiler.compile("DROP TABLE foo", null))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContainingAll("DdlCompileContext must not be null", "DdlCompileContext.STATELESS");
   }
 
   @Test
@@ -73,7 +70,7 @@ public class DdlCompileContextTest {
   @Test
   public void newEntryRejectsEmptySql() {
     // The original entry point's failure modes must stay reachable through the new entry.
-    assertThatExceptionOfType(DdlCompilationException.class)
-        .isThrownBy(() -> DdlCompiler.compile("", DdlCompileContext.STATELESS));
+    assertThatThrownBy(() -> DdlCompiler.compile("", DdlCompileContext.STATELESS))
+        .isInstanceOf(DdlCompilationException.class);
   }
 }
