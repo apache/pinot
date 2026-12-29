@@ -18,12 +18,26 @@
  */
 package org.apache.pinot.controller;
 
+import java.io.InputStream;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.ws.rs.GET;
+import javax.ws.rs.Path;
+import javax.ws.rs.container.AsyncResponse;
+import javax.ws.rs.container.Suspended;
 import org.apache.helix.HelixManager;
 import org.apache.helix.model.ClusterConfig;
 import org.apache.helix.model.InstanceConfig;
@@ -32,7 +46,9 @@ import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.helix.ExtraInstanceConfig;
 import org.apache.pinot.common.utils.config.IngestionGroovyConfigListener;
 import org.apache.pinot.common.utils.helix.HelixHelper;
+import org.apache.pinot.controller.api.ControllerAdminApiApplication;
 import org.apache.pinot.controller.helix.ControllerTest;
+import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.core.periodictask.PeriodicTaskScheduler;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -44,6 +60,8 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.metrics.PinotMetricsRegistry;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.glassfish.jersey.server.ManagedAsync;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.controller.ControllerConf.CONTROLLER_HOST;
@@ -52,6 +70,7 @@ import static org.apache.pinot.controller.ControllerConf.CONTROLLER_VIP_HOST;
 import static org.apache.pinot.controller.ControllerConf.CONTROLLER_VIP_PORT;
 import static org.apache.pinot.controller.ControllerConf.DISABLE_GROOVY;
 import static org.apache.pinot.spi.utils.CommonConstants.Controller.CONFIG_OF_INSTANCE_ID;
+import static org.apache.pinot.spi.utils.CommonConstants.Groovy.GROOVY_INGESTION_STATIC_ANALYZER_CONFIG;
 import static org.apache.pinot.spi.utils.CommonConstants.Groovy.INGESTION_GROOVY_DISABLED;
 import static org.apache.pinot.spi.utils.CommonConstants.Helix.CONTROLLER_INSTANCE;
 import static org.mockito.Mockito.mock;
@@ -242,14 +261,150 @@ public class ControllerStarterStatelessTest extends ControllerTest {
       ControllerStarter starter = startController(ControllerConf.ControllerMode.DUAL);
       PeriodicTaskScheduler scheduler = starter._periodicTaskScheduler;
       starter._periodicTaskScheduler = null;
-      starter.stop();
-      assertTrue(isIngestionGroovyRejected());
-      starter._periodicTaskScheduler = scheduler;
-      starter.stop();
+      try {
+        starter.stop();
+        assertTrue(isIngestionGroovyRejected());
+      } finally {
+        starter._periodicTaskScheduler = scheduler;
+        starter.stop();
+      }
       assertFalse(isIngestionGroovyRejected());
     } finally {
       resetIngestionGroovyAndStopZk();
     }
+  }
+
+  @DataProvider
+  public Object[][] runningRequests() {
+    return new Object[][]{{"request", false}, {"async", false}, {"async", true}};
+  }
+
+  @Test(dataProvider = "runningRequests")
+  public void testStopKeepsIngestionGroovySettingUntilRequestFinishes(String path, boolean interruptStop)
+      throws Exception {
+    _configOverride.clear();
+    startZk();
+    CompilingResource resource = new CompilingResource();
+    try {
+      ControllerStarter starter = initController(new ControllerStarter() {
+        @Override
+        protected ControllerAdminApiApplication createControllerAdminApp() {
+          ControllerAdminApiApplication adminApp = super.createControllerAdminApp();
+          adminApp.register(resource);
+          return adminApp;
+        }
+      }, Map.of());
+      starter.start();
+      String url = "http://localhost:" + starter.getConfig().getControllerPort() + "/ingestionGroovyTest/";
+      runInDaemonThread(() -> {
+        // The shutdown closes the connection before the request finishes.
+        try (InputStream response = URI.create(url + path).toURL().openStream()) {
+          response.readAllBytes();
+        }
+        return null;
+      });
+      assertTrue(resource._started.await(30, TimeUnit.SECONDS));
+
+      AtomicReference<Thread> stopThread = new AtomicReference<>();
+      CompletableFuture<Boolean> stop = runInDaemonThread(() -> {
+        stopThread.set(Thread.currentThread());
+        starter.stop();
+        return Thread.currentThread().isInterrupted();
+      });
+      expectThrows(TimeoutException.class, () -> stop.get(3, TimeUnit.SECONDS));
+      assertTrue(isIngestionGroovyRejected());
+      if (interruptStop) {
+        stopThread.get().interrupt();
+      } else {
+        resource._resume.countDown();
+      }
+      assertEquals(stop.get(30, TimeUnit.SECONDS), Boolean.valueOf(interruptStop));
+      assertFalse(starter._helixParticipantManager.isConnected());
+      assertTrue(starter._executorService.isShutdown());
+      assertEquals(isIngestionGroovyRejected(), interruptStop);
+      if (!interruptStop) {
+        assertEquals(List.copyOf(resource._rejected), List.of(true));
+      }
+    } finally {
+      resource._resume.countDown();
+      resetIngestionGroovyAndStopZk();
+    }
+  }
+
+  @Path("/ingestionGroovyTest")
+  public static class CompilingResource {
+    private final CountDownLatch _started = new CountDownLatch(1);
+    private final CountDownLatch _resume = new CountDownLatch(1);
+    private final Queue<Boolean> _rejected = new ConcurrentLinkedQueue<>();
+
+    @GET
+    @Path("/request")
+    @ManualAuthorization
+    public String compileInRequestThread()
+        throws InterruptedException {
+      return compile();
+    }
+
+    @GET
+    @ManagedAsync
+    @Path("/async")
+    @ManualAuthorization
+    public void compileInAsyncThread(@Suspended AsyncResponse response)
+        throws InterruptedException {
+      response.resume(compile());
+    }
+
+    private String compile()
+        throws InterruptedException {
+      _started.countDown();
+      _resume.await();
+      _rejected.add(isIngestionGroovyRejected());
+      return "done";
+    }
+  }
+
+  @Test
+  public void testFailedStartStopsApiBeforeReleasingIngestionGroovySetting()
+      throws Exception {
+    _configOverride.clear();
+    startZk();
+    try {
+      for (boolean requestsFinish : new boolean[]{true, false}) {
+        ControllerStarter starter = initController(new ControllerStarter() {
+          @Override
+          protected ControllerAdminApiApplication createControllerAdminApp() {
+            return new ControllerAdminApiApplication(_config) {
+              @Override
+              public boolean awaitRequests(long timeout, TimeUnit unit)
+                  throws InterruptedException {
+                return super.awaitRequests(timeout, unit) && requestsFinish;
+              }
+            };
+          }
+        }, Map.of(GROOVY_INGESTION_STATIC_ANALYZER_CONFIG, "not a config"));
+        expectThrows(Exception.class, starter::start);
+        assertFalse(starter._adminApp.getHttpServer().isStarted());
+        assertEquals(isIngestionGroovyRejected(), !requestsFinish);
+        starter.stop();
+        assertEquals(isIngestionGroovyRejected(), !requestsFinish);
+      }
+    } finally {
+      resetIngestionGroovyAndStopZk();
+    }
+  }
+
+  private static <T> CompletableFuture<T> runInDaemonThread(Callable<T> task) {
+    CompletableFuture<T> future = new CompletableFuture<>();
+    Thread thread = new Thread(() -> {
+      try {
+        future.complete(task.call());
+      } catch (Throwable t) {
+        future.completeExceptionally(t);
+      }
+    });
+    thread.setDaemon(true);
+    thread.start();
+    return future;
   }
 
   private ControllerStarter startController(ControllerConf.ControllerMode mode)
@@ -261,9 +416,13 @@ public class ControllerStarterStatelessTest extends ControllerTest {
 
   private ControllerStarter initController(ControllerConf.ControllerMode mode)
       throws Exception {
+    return initController(new ControllerStarter(), Map.of(ControllerConf.CONTROLLER_MODE, mode.name()));
+  }
+
+  private ControllerStarter initController(ControllerStarter starter, Map<String, Object> configOverrides)
+      throws Exception {
     Map<String, Object> config = getDefaultControllerConfiguration();
-    config.put(ControllerConf.CONTROLLER_MODE, mode.name());
-    ControllerStarter starter = new ControllerStarter();
+    config.putAll(configOverrides);
     starter.init(new PinotConfiguration(config));
     _groovyPolicyStarters.add(starter);
     return starter;

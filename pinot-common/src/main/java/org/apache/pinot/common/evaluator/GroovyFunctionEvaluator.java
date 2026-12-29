@@ -24,9 +24,9 @@ import com.google.common.base.Splitter;
 import groovy.lang.Binding;
 import groovy.lang.GroovyShell;
 import groovy.lang.Script;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.pinot.spi.data.readers.GenericRow;
@@ -61,9 +61,11 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   private static final String ARGUMENTS_GROUP_NAME = "arguments";
   private static final String SCRIPT_GROUP_NAME = "script";
   private static final String ARGUMENTS_SEPARATOR = ",";
-  private static final Set<Object> CONTROLLERS_DISABLING_INGESTION_GROOVY = ConcurrentHashMap.newKeySet();
-  private static GroovyStaticAnalyzerConfig _groovyStaticAnalyzerConfig;
+  private static final Object INGESTION_GROOVY_LOCK = new Object();
+  private static final Set<Object> CONTROLLERS_DISABLING_INGESTION_GROOVY = new HashSet<>();
+  private static boolean _ingestionGroovyDisabledByServerOrMinion;
   private static volatile boolean _ingestionGroovyDisabled;
+  private static GroovyStaticAnalyzerConfig _groovyStaticAnalyzerConfig;
 
   private final List<String> _arguments;
   private final int _numArguments;
@@ -83,7 +85,7 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   }
 
   private GroovyFunctionEvaluator(String closure, boolean forQuery) {
-    Preconditions.checkState(forQuery || !isIngestionGroovyDisabled(), "Groovy ingestion compilation is disabled");
+    Preconditions.checkState(forQuery || !_ingestionGroovyDisabled, "Groovy ingestion compilation is disabled");
     _expression = closure;
     Matcher matcher = GROOVY_FUNCTION_PATTERN.matcher(closure);
     Preconditions.checkState(matcher.matches(), "Invalid transform expression: %s", closure);
@@ -118,7 +120,10 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   ///
   /// Query Groovy continues to follow the query admission and static-analysis controls.
   public static void setIngestionGroovyDisabled(boolean disabled) {
-    _ingestionGroovyDisabled = disabled;
+    synchronized (INGESTION_GROOVY_LOCK) {
+      _ingestionGroovyDisabledByServerOrMinion = disabled;
+      updateIngestionGroovyDisabled();
+    }
   }
 
   /// Same as [#setIngestionGroovyDisabled], for one running controller. It is kept apart because the controller also
@@ -126,21 +131,25 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   /// Groovy is disabled if any of their settings disables it, whichever is applied last. A controller must pass
   /// `false` when it stops.
   public static void setControllerIngestionGroovyDisabled(Object controller, boolean disabled) {
-    if (disabled) {
-      CONTROLLERS_DISABLING_INGESTION_GROOVY.add(controller);
-    } else {
-      CONTROLLERS_DISABLING_INGESTION_GROOVY.remove(controller);
+    synchronized (INGESTION_GROOVY_LOCK) {
+      if (disabled) {
+        CONTROLLERS_DISABLING_INGESTION_GROOVY.add(controller);
+      } else {
+        CONTROLLERS_DISABLING_INGESTION_GROOVY.remove(controller);
+      }
+      updateIngestionGroovyDisabled();
     }
   }
 
-  private static boolean isIngestionGroovyDisabled() {
-    return _ingestionGroovyDisabled || !CONTROLLERS_DISABLING_INGESTION_GROOVY.isEmpty();
+  private static void updateIngestionGroovyDisabled() {
+    _ingestionGroovyDisabled =
+        _ingestionGroovyDisabledByServerOrMinion || !CONTROLLERS_DISABLING_INGESTION_GROOVY.isEmpty();
   }
 
   /// Parses an ingestion Groovy script and checks if it is valid.
   /// @param script Groovy script to be parsed.
   public static void parseGroovyScript(String script) {
-    Preconditions.checkState(!isIngestionGroovyDisabled(), "Groovy ingestion compilation is disabled");
+    Preconditions.checkState(!_ingestionGroovyDisabled, "Groovy ingestion compilation is disabled");
     parseScript(script);
   }
 

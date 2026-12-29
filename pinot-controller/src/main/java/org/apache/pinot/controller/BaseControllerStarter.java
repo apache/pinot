@@ -243,6 +243,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   protected RebalancePreChecker _rebalancePreChecker;
   protected TableRebalanceManager _tableRebalanceManager;
   protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
+  private final Object _ingestionGroovyPolicyLock = new Object();
   private boolean _ingestionGroovyPolicyActive;
   @Nullable
   private ContinuousJfrStarter _continuousJfrStarter;
@@ -499,9 +500,27 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     try {
       startController();
     } catch (Throwable t) {
-      setIngestionGroovyPolicyActive(false);
+      try {
+        stopAdminApp();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      } catch (Exception e) {
+        t.addSuppressed(e);
+      }
       throw t;
     }
+  }
+
+  private void stopAdminApp()
+      throws InterruptedException {
+    if (_adminApp != null) {
+      _adminApp.stop();
+      if (!_adminApp.awaitRequests(10L, TimeUnit.SECONDS)) {
+        LOGGER.warn("Admin API requests are still running, keeping the ingestion Groovy setting of this controller");
+        return;
+      }
+    }
+    setIngestionGroovyPolicyActive(false);
   }
 
   private void startController()
@@ -1061,16 +1080,21 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     }
   }
 
-  private synchronized void applyIngestionGroovyPolicy(boolean disabled) {
-    TableConfigUtils.setDisableGroovy(disabled);
-    _config.setClusterIngestionGroovyDisabled(disabled);
-    GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(this, _ingestionGroovyPolicyActive && disabled);
+  private void applyIngestionGroovyPolicy(boolean disabled) {
+    synchronized (_ingestionGroovyPolicyLock) {
+      TableConfigUtils.setDisableGroovy(disabled);
+      GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(this, _ingestionGroovyPolicyActive && disabled);
+      _config.setClusterIngestionGroovyDisabled(disabled);
+    }
   }
 
   @VisibleForTesting
-  synchronized void setIngestionGroovyPolicyActive(boolean active) {
-    _ingestionGroovyPolicyActive = active;
-    GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(this, active && _config.isDisableIngestionGroovy());
+  void setIngestionGroovyPolicyActive(boolean active) {
+    synchronized (_ingestionGroovyPolicyLock) {
+      _ingestionGroovyPolicyActive = active;
+      GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(this,
+          active && _config.isDisableIngestionGroovy());
+    }
   }
 
   @VisibleForTesting
@@ -1235,13 +1259,14 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     if (_continuousJfrStarter != null) {
       _continuousJfrStarter.close();
     }
+    boolean interrupted = false;
     switch (_controllerMode) {
       case DUAL:
-        stopPinotController();
+        interrupted = stopPinotController();
         stopHelixController();
         break;
       case PINOT_ONLY:
-        stopPinotController();
+        interrupted = stopPinotController();
         break;
       case HELIX_ONLY:
         stopHelixController();
@@ -1259,6 +1284,9 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     TableConfigValidatorRegistry.reset();
     InstanceConfigValidatorRegistry.reset();
     LOGGER.info("Finish shutting down Pinot controller for {}", _helixParticipantInstanceId);
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
   }
 
   private void stopHelixController() {
@@ -1266,7 +1294,10 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     _helixControllerManager.disconnect();
   }
 
-  private void stopPinotController() {
+  /// Returns whether the thread was interrupted while it waited for admin API requests. The interrupt is cleared, so
+  /// that it does not disturb the rest of the shutdown, and the caller restores it at the end.
+  private boolean stopPinotController() {
+    boolean interrupted = false;
     try {
       // Stopping periodic tasks has to be done before stopping HelixResourceManager.
       // Stop controller periodic task.
@@ -1289,8 +1320,13 @@ public abstract class BaseControllerStarter implements ServiceStartable {
       PinotFSFactory.shutdown();
 
       LOGGER.info("Stopping Jersey admin API");
-      _adminApp.stop();
-      setIngestionGroovyPolicyActive(false);
+      try {
+        stopAdminApp();
+      } catch (InterruptedException e) {
+        LOGGER.warn("Interrupted while waiting for admin API requests, keeping the ingestion Groovy setting of this "
+            + "controller");
+        interrupted = true;
+      }
 
       if (_materializedViewConsistencyManager != null) {
         LOGGER.info("Stopping MV consistency manager");
@@ -1314,6 +1350,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     } catch (final Exception e) {
       LOGGER.error("Caught exception while shutting down", e);
     }
+    return interrupted;
   }
 
   public PinotMetricsRegistry getMetricsRegistry() {
