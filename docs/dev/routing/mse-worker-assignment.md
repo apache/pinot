@@ -147,7 +147,8 @@ A hint without `partition_function` uses `Murmur`.
 
 The hint `tableOptions(is_replicated='true')` marks a table that every server holds in full (for example, a dimension table).
 The leaf stage gets no workers of its own.
-The parent stage gives it the workers of a local exchange peer, or its own workers.
+The parent stage gives it the workers of a local exchange peer, of the stages that send it values (see below), or its
+own workers.
 If the parent is a leaf stage that the table filters (a dynamic broadcast semi-join), or has a single worker, it gives its own workers.
 Each worker then scans the whole table locally.
 When the leaf stage is the probe side of a dynamic broadcast semi-join that reads its values through a local exchange
@@ -157,7 +158,19 @@ So do the workers of a replicated leaf stage that reads its values that way from
 If the parent or the local exchange peer runs on instances that cannot scan segments,
 `getCandidateServersForReplicatedLeaf` returns other instances.
 The leaf stage then keeps the workers of the peer, on those instances.
-Without a peer, a join reading through a local exchange gives each of its workers a leaf stage worker of its own,
+Without a peer, a leaf stage whose workers hold different rows takes the workers of the stages that send it the values,
+and their partitioning.
+Worker `k` of each of those stages then sends its values to worker `k` of the leaf stage,
+in whatever order `getCandidateServersForReplicatedLeaf` returns the instances.
+A replicated leaf stage that sends the values takes the workers of the stage it filters,
+so the stages that send it values count as well.
+The leaf stage takes these workers only when `getCandidateServersForReplicatedLeaf` returns more than one instance for
+the parent, and the stages share one known partitioning: they agree on their partition function and partitions, or on
+their servers when they have no partition function.
+Otherwise it gets its workers as below.
+On a single instance, it then has a single worker, which gets the values of every worker of those stages and scans the
+table once.
+A join reading through a local exchange gives each of its workers a leaf stage worker of its own,
 unless the workers of the leaf stage hold different rows.
 Otherwise the leaf stage gets one worker per returned instance.
 The stage takes its workers from its parent, so it can have only one parent. `EquivalentStagesReplacer` never shares
@@ -258,7 +271,8 @@ Process locality is not a requirement:
 
 A leaf stage without partitions has one worker per server, so its worker ids stand for servers, not for partitions.
 So do the worker ids of a stage that takes its workers from it, and those of a replicated leaf stage without a local
-exchange peer.
+exchange peer, unless it takes the workers of the stages that send it the values: its worker ids then stand for what
+theirs stand for, partitions or servers (see [Replicated leaf](#replicated-leaf)).
 A dynamic broadcast semi-join can send its values `local` from or to such a stage, when the join hint asks for it.
 Worker *k* then sends to worker *k* only if both stages have the same workers on the same servers.
 For a replicated leaf stage that `getCandidateServersForReplicatedLeaf` moves to other instances, these are the servers
