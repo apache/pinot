@@ -583,6 +583,9 @@ public abstract class BaseLogicalTableIntegrationTest extends BaseClusterIntegra
     try {
       applyQueryConfigAndAwait(logicalTableConfig, new QueryConfig(null, false, null, null, null, null),
           () -> succeeds(query), "Text filter with Groovy kept failing after the logical table allowed it");
+      assertEquals(postQuery(query).get("resultTable").get("rows"),
+          postQuery("SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum) FROM " + getLogicalTableName()).get("resultTable")
+              .get("rows"));
     } finally {
       logicalTableConfig.setQueryConfig(queryConfig);
       updateLogicalTableConfig(logicalTableConfig);
@@ -594,7 +597,13 @@ public abstract class BaseLogicalTableIntegrationTest extends BaseClusterIntegra
 
   private boolean failsWithGroovyInTextFilter(String query)
       throws Exception {
-    return postQuery(query).get("exceptions").toString().contains("Groovy is not allowed in the text filters");
+    JsonNode exceptions = postQuery(query).get("exceptions");
+    for (JsonNode exception : exceptions) {
+      if (exception.get("errorCode").asInt() != QueryErrorCode.QUERY_VALIDATION.getId()) {
+        return false;
+      }
+    }
+    return exceptions.toString().contains("Groovy is not allowed in the text filters");
   }
 
   @Test

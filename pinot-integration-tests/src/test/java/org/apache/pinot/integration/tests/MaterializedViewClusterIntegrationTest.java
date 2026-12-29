@@ -569,11 +569,12 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
       setDisableGroovy(MATERIALIZED_VIEW_SKETCH_TABLE_NAME, false);
       setDisableGroovy(SOURCE_TABLE_NAME, null);
       TestUtils.waitForCondition(() -> {
-        JsonNode response = postQuery(query);
+        // The gRPC client drops the rows of a response with an exception
+        JsonNode response = queryBrokerHttpEndpoint(query);
         JsonNode exceptions = response.get("exceptions");
         return exceptions.size() == 1
             && exceptions.get(0).get("errorCode").asInt() == QueryErrorCode.QUERY_VALIDATION.getId()
-            && !response.has("resultTable");
+            && !response.has("resultTable") && getMaterializedViewQueried(response) == null;
       }, 100L, 60_000L, "Query was not refused although the base table does not allow Groovy", null);
     } finally {
       try {

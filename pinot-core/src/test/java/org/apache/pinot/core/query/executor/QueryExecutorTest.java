@@ -646,6 +646,23 @@ public class QueryExecutorTest {
         + groovy.replace("'", "''") + " = 42', '$1') FROM " + OFFLINE_TABLE_NAME), OFFLINE_TABLE_NAME);
   }
 
+  @Test
+  public void testGroovyInOneOfSeveralTextFilters() {
+    String unmatched = groovyCall("GROOVY").replace("'", "''") + " = 41";
+    String query = "SELECT DISTINCT_COUNT_THETA_SKETCH(orderAmount, '', '" + unmatched
+        + "', 'orderItemCount >= 0', 'SET_INTERSECT($1, $2)') FROM " + OFFLINE_TABLE_NAME;
+    assertGroovyTextFilterRefused(execute(query), OFFLINE_TABLE_NAME);
+    setDisableGroovy(false);
+    try {
+      InstanceResponseBlock allowed = execute(query);
+      assertEquals(allowed.getExceptions(), Map.of());
+      assertEquals(thetaEstimate(allowed, 1), 0.0);
+      assertTrue(thetaEstimate(allowed, 2) > 0);
+    } finally {
+      setDisableGroovy(null);
+    }
+  }
+
   /// A server that has not set up the table has no table config to read and no segment to query.
   @Test
   public void testGroovyTextFilterOnTableNotOnServer() {
@@ -664,6 +681,9 @@ public class QueryExecutorTest {
     InstanceResponseBlock visibleGroovy =
         execute("SELECT SUM(" + groovyCall("GROOVY") + ") FROM " + OFFLINE_TABLE_NAME + " WHERE orderItemCount > 0");
     assertEquals(visibleGroovy.getExceptions(), Map.of());
+    InstanceResponseBlock groovyColumn = execute("SELECT DISTINCT_COUNT_THETA_SKETCH(" + groovyCall("GROOVY")
+        + ", '', 'orderItemCount > 0', '$1') FROM " + OFFLINE_TABLE_NAME);
+    assertEquals(groovyColumn.getExceptions(), Map.of());
 
     InstanceResponseBlock plainFilter =
         execute(thetaSketchQuery("DISTINCT_COUNT_THETA_SKETCH", "orderItemCount > 0", OFFLINE_TABLE_NAME));
@@ -710,8 +730,12 @@ public class QueryExecutorTest {
   }
 
   private static double thetaEstimate(InstanceResponseBlock response) {
+    return thetaEstimate(response, 1);
+  }
+
+  private static double thetaEstimate(InstanceResponseBlock response, int textFilter) {
     List<?> accumulators = (List<?>) ((AggregationResultsBlock) response.getResultsBlock()).getResults().get(0);
-    return ((ThetaSketchAccumulator) accumulators.get(1)).getResult().getEstimate();
+    return ((ThetaSketchAccumulator) accumulators.get(textFilter)).getResult().getEstimate();
   }
 
   private static void assertGroovyTextFilterRefused(InstanceResponseBlock response, String tableName) {
