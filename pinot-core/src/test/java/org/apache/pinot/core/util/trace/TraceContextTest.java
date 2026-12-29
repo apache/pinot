@@ -18,6 +18,9 @@
  */
 package org.apache.pinot.core.util.trace;
 
+import com.fasterxml.jackson.core.StreamWriteConstraints;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Queue;
@@ -26,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
 
@@ -118,6 +122,68 @@ public class TraceContextTest {
     assertEquals(traceIds.size(), NUM_CHILDREN_PER_REQUEST + 1);
     TraceContext.unregister();
     assertNull(TraceContext.getTraceEntry());
+  }
+
+  @Test
+  public void testLogDuringSerialization()
+      throws Exception {
+    TraceContext.Trace trace = new TraceContext.Trace(null);
+    try (ExecutorService worker = Executors.newSingleThreadExecutor()) {
+      trace.log("first", new Object() {
+        public String getValue()
+            throws Exception {
+          // Ensure the worker finishes appending while the first entry is being serialized.
+          worker.submit(() -> trace.log("second", 2)).get(10, TimeUnit.SECONDS);
+          return "one";
+        }
+      });
+
+      JsonNode snapshot = trace.toJson().get("0");
+      assertEquals(snapshot.size(), 1);
+      assertEquals(snapshot.get(0).get("first").get("value").asText(), "one");
+      assertEquals(trace.toJson().get("0").get(1).get("second").asInt(), 2);
+    }
+  }
+
+  @Test
+  public void testUnserializableLogEntry()
+      throws Exception {
+    TraceContext.register();
+    try {
+      TraceContext.logInfo("bad", new Object() {
+        public String getValue() {
+          throw new IllegalStateException("Cannot serialize");
+        }
+      });
+      TraceContext.logInfo(null, 1);
+      TraceContext.logInfo("good", 42);
+      JsonNode logs = JsonUtils.stringToJsonNode(TraceContext.getTraceInfo()).get(0).get("0");
+      assertEquals(logs.size(), 3);
+      assertEquals(logs.get(0).get("bad").asText(), "<serialization failed>");
+      assertEquals(logs.get(1).get("traceError").asText(), "<serialization failed>");
+      assertEquals(logs.get(2).get("good").asInt(), 42);
+    } finally {
+      TraceContext.unregister();
+    }
+  }
+
+  @Test
+  public void testTraceExceedsWriteDepth()
+      throws Exception {
+    TraceContext.register();
+    try {
+      ArrayNode value = JsonUtils.newArrayNode();
+      ArrayNode child = value;
+      int maxDepth = StreamWriteConstraints.defaults().getMaxNestingDepth();
+      for (int i = 0; i < maxDepth - 2; i++) {
+        child = child.addArray();
+      }
+      TraceContext.logInfo("nested", value);
+      JsonNode logs = JsonUtils.stringToJsonNode(TraceContext.getTraceInfo()).get(0).get("0");
+      assertEquals(logs.get(0).get("traceError").asText(), "<serialization failed>");
+    } finally {
+      TraceContext.unregister();
+    }
   }
 
   private static String getTraceString(String key, Object value) {
