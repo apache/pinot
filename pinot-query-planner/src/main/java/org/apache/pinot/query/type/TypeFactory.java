@@ -20,6 +20,8 @@ package org.apache.pinot.query.type;
 
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -30,8 +32,12 @@ import java.util.function.Predicate;
 import javax.annotation.Nullable;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeField;
+import org.apache.calcite.rel.type.RelDataTypeFieldImpl;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
+import org.apache.pinot.common.catalog.QueryNameRecordType;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.spi.data.ComplexFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
@@ -75,6 +81,26 @@ public class TypeFactory extends JavaTypeFactoryImpl {
       }
     }
     return builder.build();
+  }
+
+  /// Returns the row type of a table whose schema resolves aliases: one field per column not excluded, named after its
+  /// display name and sorted by it, as `SELECT *` lists them in the single-stage engine. See [QueryNameRecordType].
+  public RelDataType createRelDataTypeFromSchema(Schema schema, ColumnNameResolver resolver,
+      Predicate<String> shouldExclude) {
+    List<FieldSpec> fieldSpecs = new ArrayList<>();
+    for (FieldSpec fieldSpec : schema.getAllFieldSpecs()) {
+      if (!shouldExclude.test(resolver.getDisplayName(fieldSpec.getName()))) {
+        fieldSpecs.add(fieldSpec);
+      }
+    }
+    fieldSpecs.sort(Comparator.comparing(fieldSpec -> resolver.getDisplayName(fieldSpec.getName())));
+    boolean enableNullHandling = schema.isEnableColumnBasedNullHandling();
+    List<RelDataTypeField> fields = new ArrayList<>(fieldSpecs.size());
+    for (FieldSpec fieldSpec : fieldSpecs) {
+      fields.add(new RelDataTypeFieldImpl(resolver.getDisplayName(fieldSpec.getName()), fields.size(),
+          toRelDataType(fieldSpec, enableNullHandling)));
+    }
+    return new QueryNameRecordType(schema.getSchemaName(), resolver, fields);
   }
 
   private RelDataType toRelDataType(FieldSpec fieldSpec, boolean enableNullHandling) {

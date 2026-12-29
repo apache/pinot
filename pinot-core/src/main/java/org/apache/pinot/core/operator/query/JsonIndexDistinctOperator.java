@@ -56,7 +56,6 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
-import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
 /// Distinct operator for `jsonExtractIndex(column, path, type[, defaultValue[, filterJsonExpression]])`.
@@ -106,10 +105,12 @@ public class JsonIndexDistinctOperator extends BaseOperator<DistinctResultsBlock
   private long _numEntriesScannedInFilter = 0;
   private int _numEntriesExaminedPostFilter = 0;
 
+  /// Creates a JsonIndexDistinctOperator over the first `numDocs` documents of the segment, which are the documents
+  /// the filter operator was planned on.
   public JsonIndexDistinctOperator(IndexSegment indexSegment, QueryContext queryContext,
-      BaseFilterOperator filterOperator) {
+      BaseFilterOperator filterOperator, int numDocs) {
     _indexSegment = indexSegment;
-    _totalDocs = indexSegment.getSegmentMetadata().getTotalDocs();
+    _totalDocs = numDocs;
     _queryContext = queryContext;
     _filterOperator = filterOperator;
     List<ExpressionContext> expressions = queryContext.getSelectExpressions();
@@ -253,11 +254,6 @@ public class JsonIndexDistinctOperator extends BaseOperator<DistinctResultsBlock
     // Evaluate the filter first so we can skip the (potentially expensive) index map when no docs match.
     BaseFilterOperator.FilteredDocIds filteredDocIds = _filterOperator.getFilteredDocIds();
     ImmutableRoaringBitmap docIds = filteredDocIds.getDocIds();
-    // Match-all means that every value in the JSON index is present, except on a consuming segment, where the index can
-    // hold values of docs indexed after the filter was planned.
-    if (docIds == null && _indexSegment.getSegmentMetadata().isMutableSegment()) {
-      docIds = MutableRoaringBitmap.bitmapOfRange(0, _filterOperator.getNumMatchingDocs());
-    }
     _numDocsScanned = docIds != null ? docIds.getCardinality() : _totalDocs;
     _numEntriesScannedInFilter = filteredDocIds.getNumEntriesScannedInFilter();
     if (_numDocsScanned == 0) {
@@ -267,7 +263,7 @@ public class JsonIndexDistinctOperator extends BaseOperator<DistinctResultsBlock
     // The 5-arg form's filter literal is pushed into the JSON index; WHERE-clause filters remain row-level and are
     // applied after converting flattened doc IDs to real doc IDs.
     Map<String, RoaringBitmap> valueToMatchingDocs =
-        _jsonIndexReader.getMatchingFlattenedDocsMap(_jsonPathString, _filterJsonExpression);
+        _jsonIndexReader.getMatchingFlattenedDocsMap(_jsonPathString, _filterJsonExpression, _totalDocs);
     _jsonIndexReader.convertFlattenedDocIdsToDocIds(valueToMatchingDocs);
     return buildDistinctResultsBlock(valueToMatchingDocs, docIds != null ? docIds.toRoaringBitmap() : null);
   }

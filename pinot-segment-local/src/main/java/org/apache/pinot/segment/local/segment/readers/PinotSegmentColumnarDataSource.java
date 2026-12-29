@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.segment.readers;
 
 import java.io.IOException;
+import java.util.Set;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.spi.data.readers.ColumnReaderFactory;
 import org.apache.pinot.spi.data.readers.ColumnarDataSource;
@@ -46,8 +47,8 @@ public class PinotSegmentColumnarDataSource implements ColumnarDataSource {
   }
 
   @Override
-  public ColumnReaderFactory createColumnReaderFactory() {
-    return new PinotSegmentColumnReaderFactory(_indexSegment, true, false);
+  public ColumnReaderFactory createColumnReaderFactory(Set<String> columns, boolean randomAccess) {
+    return new PinotSegmentColumnReaderFactory(_indexSegment, columns, true);
   }
 
   @Override

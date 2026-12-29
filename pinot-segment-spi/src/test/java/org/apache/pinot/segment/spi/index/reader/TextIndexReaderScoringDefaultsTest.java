@@ -34,13 +34,14 @@ public class TextIndexReaderScoringDefaultsTest {
   @Test
   public void testSingleColumnReaderWithoutScoring() {
     TextIndexReader reader = new NonScoringTextIndexReader();
-    assertMessage(expectThrows(UnsupportedOperationException.class, () -> reader.getDocScores("usb", null)),
+    assertMessage(expectThrows(UnsupportedOperationException.class, () -> reader.getDocScores("usb", null, 1)),
         "Relevance scoring is not supported by text index reader: NonScoringTextIndexReader");
-    // Without global statistics the 3-argument variant delegates to the 2-argument one
-    assertMessage(expectThrows(UnsupportedOperationException.class, () -> reader.getDocScores("usb", null, null)),
+    // Without global statistics the variant that takes them delegates to the one that does not
+    assertMessage(
+        expectThrows(UnsupportedOperationException.class, () -> reader.getDocScores("usb", null, null, 1)),
         "Relevance scoring is not supported by text index reader: NonScoringTextIndexReader");
     assertMessage(expectThrows(UnsupportedOperationException.class,
-            () -> reader.getDocScores("usb", null, new TextScoreStats())),
+            () -> reader.getDocScores("usb", null, new TextScoreStats(), 1)),
         "Relevance scoring with global statistics is not supported by text index reader: NonScoringTextIndexReader");
     assertMessage(expectThrows(UnsupportedOperationException.class, () -> reader.getTextScoreStats("usb", null)),
         "Text score statistics are not supported by text index reader: NonScoringTextIndexReader");
@@ -51,13 +52,13 @@ public class TextIndexReaderScoringDefaultsTest {
     MultiColumnTextIndexReader reader = new NonScoringMultiColumnTextIndexReader();
     String readerName = "NonScoringMultiColumnTextIndexReader";
     assertMessage(expectThrows(UnsupportedOperationException.class,
-            () -> reader.getDocScores("title", "usb", (String) null)),
+            () -> reader.getDocScores("title", "usb", (String) null, 1)),
         "Relevance scoring is not supported by text index reader: " + readerName);
     assertMessage(expectThrows(UnsupportedOperationException.class,
-            () -> reader.getDocScores("title", "usb", (String) null, null)),
+            () -> reader.getDocScores("title", "usb", null, null, 1)),
         "Relevance scoring is not supported by text index reader: " + readerName);
     assertMessage(expectThrows(UnsupportedOperationException.class,
-            () -> reader.getDocScores("title", "usb", null, new TextScoreStats())),
+            () -> reader.getDocScores("title", "usb", null, new TextScoreStats(), 1)),
         "Relevance scoring with global statistics is not supported by text index reader: " + readerName);
     assertMessage(expectThrows(UnsupportedOperationException.class,
             () -> reader.getTextScoreStats("title", "usb", null)),
@@ -67,10 +68,10 @@ public class TextIndexReaderScoringDefaultsTest {
   @Test
   public void testMultiColumnReaderRequiresColumn() {
     MultiColumnTextIndexReader reader = new NonScoringMultiColumnTextIndexReader();
-    assertMessage(expectThrows(UnsupportedOperationException.class, () -> reader.getDocScores("usb", null)),
+    assertMessage(expectThrows(UnsupportedOperationException.class, () -> reader.getDocScores("usb", null, 1)),
         "Multi-column text index requires column name to score!");
     assertMessage(expectThrows(UnsupportedOperationException.class,
-            () -> reader.getDocScores("usb", null, new TextScoreStats())),
+            () -> reader.getDocScores("usb", null, new TextScoreStats(), 1)),
         "Multi-column text index requires column name to score!");
     assertMessage(expectThrows(UnsupportedOperationException.class, () -> reader.getTextScoreStats("usb", null)),
         "Multi-column text index requires column name to collect statistics!");
@@ -87,7 +88,7 @@ public class TextIndexReaderScoringDefaultsTest {
     }
 
     @Override
-    public MutableRoaringBitmap getDocIds(String searchQuery) {
+    public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
       return new MutableRoaringBitmap();
     }
 
@@ -99,7 +100,8 @@ public class TextIndexReaderScoringDefaultsTest {
   private static class NonScoringMultiColumnTextIndexReader extends NonScoringTextIndexReader
       implements MultiColumnTextIndexReader {
     @Override
-    public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString) {
+    public MutableRoaringBitmap getDocIds(String column, String searchQuery, @Nullable String optionsString,
+        int numDocs) {
       return new MutableRoaringBitmap();
     }
   }

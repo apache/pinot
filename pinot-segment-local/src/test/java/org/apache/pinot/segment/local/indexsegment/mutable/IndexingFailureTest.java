@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
-import org.apache.lucene.analysis.core.KeywordAnalyzer;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
@@ -60,6 +60,7 @@ import org.apache.pinot.segment.local.upsert.RecordInfo;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManagerFactory;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
+import org.apache.pinot.segment.local.utils.LuceneIndexTestUtils.FailingAnalyzer;
 import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
@@ -128,9 +129,11 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   private static final StreamMessageMetadata METADATA = mock(StreamMessageMetadata.class);
   private static final File TEMP_DIR = new File(FileUtils.getTempDirectory(), "IndexingFailureTest");
   private static final MultiColumnTextIndexConfig TEXT_INDEX_CONFIG = new MultiColumnTextIndexConfig(List.of(TEXT_COL),
-      Map.of(FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS, KeywordAnalyzer.class.getName()), null);
-  // KeywordAnalyzer indexes the value as one term, which exceeds the maximum term length of Lucene
+      Map.of(FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS, FailingAnalyzer.class.getName()), null);
+  // FailingAnalyzer indexes the value as one term, which exceeds the maximum term length of Lucene
   private static final String REJECTED_TEXT = "a".repeat(40_000);
+  // FailingAnalyzer reads the text after '|' as an integer payload, so this fails with a NumberFormatException
+  private static final String UNANALYZABLE_TEXT = "bad|x";
 
   private MutableSegmentImpl _mutableSegment;
   private ServerMetrics _serverMetrics;
@@ -171,11 +174,11 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     goodRow.putValue(JSON_COL, "{\"valid\": \"json\"}");
     _mutableSegment.index(goodRow, METADATA);
     assertEquals(_mutableSegment.getNumDocsIndexed(), 1);
-    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0),
+    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0, 1),
         ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(0),
+    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(0, 1),
         ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'"),
+    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'", 1),
         ImmutableRoaringBitmap.bitmapOf(0));
     verify(_serverMetrics, never()).addMeteredTableValue(matches("indexingError$"), eq(ServerMeter.INDEXING_FAILURES),
         anyLong());
@@ -187,9 +190,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     badRow.putValue(JSON_COL, "{\"truncatedJson...");
     _mutableSegment.index(badRow, METADATA);
     assertEquals(_mutableSegment.getNumDocsIndexed(), 2);
-    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0),
+    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0, 2),
         ImmutableRoaringBitmap.bitmapOf(0, 1));
-    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(1),
+    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(1, 2),
         ImmutableRoaringBitmap.bitmapOf(1));
     verify(_serverMetrics, times(1)).addMeteredTableValue(matches("-JSON-indexingError"),
         eq(ServerMeter.INDEXING_FAILURES), eq(1L));
@@ -201,11 +204,11 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     anotherGoodRow.putValue(JSON_COL, "{\"valid\": \"json\"}");
     _mutableSegment.index(anotherGoodRow, METADATA);
     assertEquals(_mutableSegment.getNumDocsIndexed(), 3);
-    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(1),
+    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(1, 3),
         ImmutableRoaringBitmap.bitmapOf(2));
-    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(2),
+    assertEquals(_mutableSegment.getDataSource(STRING_COL).getInvertedIndex().getDocIds(2, 3),
         ImmutableRoaringBitmap.bitmapOf(2));
-    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'"),
+    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'", 3),
         ImmutableRoaringBitmap.bitmapOf(0, 2));
     verify(_serverMetrics, never()).addMeteredTableValue(matches("indexingError$"), eq(ServerMeter.INDEXING_FAILURES),
         anyLong());
@@ -218,9 +221,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     nullStringRow.putValue(JSON_COL, "{\"valid\": \"json\"}");
     _mutableSegment.index(nullStringRow, METADATA);
     assertEquals(_mutableSegment.getNumDocsIndexed(), 4);
-    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0),
+    assertEquals(_mutableSegment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0, 4),
         ImmutableRoaringBitmap.bitmapOf(0, 1, 3));
-    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'"),
+    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'", 4),
         ImmutableRoaringBitmap.bitmapOf(0, 2, 3));
     assertTrue(_mutableSegment.getDataSource(STRING_COL).getNullValueVector().isNull(3));
     GenericRow nullResult = _mutableSegment.getRecord(3, new GenericRow());
@@ -407,9 +410,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       GenericRow result = segment.getRecord(1, new GenericRow());
       assertEquals(result.getValue(INT_COL), 8);
       assertEquals(result.getValue(STRING_COL), "ok");
-      assertEquals(segment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0),
+      assertEquals(segment.getDataSource(INT_COL).getInvertedIndex().getDocIds(0, 2),
           ImmutableRoaringBitmap.bitmapOf(0));
-      assertEquals(segment.getDataSource(INT_COL).getInvertedIndex().getDocIds(1),
+      assertEquals(segment.getDataSource(INT_COL).getInvertedIndex().getDocIds(1, 2),
           ImmutableRoaringBitmap.bitmapOf(1));
     } finally {
       segment.destroy();
@@ -703,7 +706,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       assertEquals(sealed.getSegmentMetadata().getTotalDocs(), numDocs);
       try (QueryThreadContext ignore = QueryThreadContext.openForSseTest()) {
         ImmutableRoaringBitmap matching =
-            sealed.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'");
+            sealed.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("valid = 'json'", numDocs);
         assertEquals(matching.getCardinality(), 1);
         assertTrue(matching.contains(0));
       }
@@ -1987,14 +1990,15 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   /// Mutable inverted indexes return a generic doc-id container; realtime tests need the roaring bitmap.
   @SuppressWarnings("unchecked")
   private static ImmutableRoaringBitmap invertedDocIds(DataSource dataSource, int dictId) {
-    return (ImmutableRoaringBitmap) dataSource.getInvertedIndex().getDocIds(dictId);
+    return (ImmutableRoaringBitmap) dataSource.getInvertedIndex()
+        .getDocIds(dictId, dataSource.getDataSourceMetadata().getNumDocs());
   }
 
   private static boolean waitForTextMatch(MutableSegmentImpl segment, String column, String query)
       throws InterruptedException {
     long deadlineMs = System.currentTimeMillis() + 2000;
     while (System.currentTimeMillis() < deadlineMs) {
-      if (segment.getMultiColumnTextIndex().getDocIds(column, query).contains(0)) {
+      if (segment.getMultiColumnTextIndex().getDocIds(column, query, segment.getNumDocsIndexed()).contains(0)) {
         return true;
       }
       Thread.sleep(20);
@@ -2002,8 +2006,9 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     return false;
   }
 
-  /// Lucene rejects a document with a term longer than it allows, and the text index then holds a document without text
-  /// in its place. So the row is published in both modes, and the doc ids of the rows after it stay aligned.
+  /// Lucene rejects a document for a term longer than it allows or a non-transient analyzer failure, and the text
+  /// index then holds a document without text in its place. So the row is published in both modes, and the doc ids of
+  /// the rows after it stay aligned.
   @Test(dataProvider = "booleanValues")
   public void testMultiColumnTextIndexingFailures(boolean continueOnError)
       throws Exception {
@@ -2020,14 +2025,17 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         createMultiColumnTextSegment(schema, tableConfig, segmentName, continueOnError);
     try {
       indexText(mutableSegment, "first");
-      indexRejectedText(mutableSegment, continueOnError);
+      indexRejectedText(mutableSegment, REJECTED_TEXT, continueOnError);
       indexText(mutableSegment, "third");
-      assertEquals(mutableSegment.getNumDocsIndexed(), 3);
-      verify(_serverMetrics, times(1)).addMeteredTableValue(matches("-MULTI_COLUMN_TEXT-indexingError$"),
+      indexRejectedText(mutableSegment, UNANALYZABLE_TEXT, continueOnError);
+      indexText(mutableSegment, "fifth");
+      assertEquals(mutableSegment.getNumDocsIndexed(), 5);
+      verify(_serverMetrics, times(2)).addMeteredTableValue(matches("-MULTI_COLUMN_TEXT-indexingError$"),
           eq(ServerMeter.INDEXING_FAILURES), eq(1L));
 
       MultiColumnTextIndexReader textIndex = mutableSegment.getDataSource(TEXT_COL).getMultiColumnTextIndex();
       ((MultiColumnRealtimeLuceneTextIndex) textIndex).getSearcherManager().maybeRefreshBlocking();
+      assertEquals(textIndex.getSearchableDocCount(), 5);
       assertTextMatches(textIndex);
 
       File outputDir = new File(TEMP_DIR, "output");
@@ -2036,7 +2044,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       ImmutableSegment immutableSegment =
           ImmutableSegmentLoader.load(new File(outputDir, segmentName), new IndexLoadingConfig(tableConfig, schema));
       try {
-        assertEquals(immutableSegment.getSegmentMetadata().getTotalDocs(), 3);
+        assertEquals(immutableSegment.getSegmentMetadata().getTotalDocs(), 5);
         assertTextMatches(immutableSegment.getDataSource(TEXT_COL).getMultiColumnTextIndex());
       } finally {
         immutableSegment.destroy();
@@ -2059,15 +2067,18 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
       MutableSegmentImpl mutableSegment = createTextSegment(schema, tableConfig, segmentName, continueOnError);
       try {
         indexText(mutableSegment, "first");
-        indexRejectedText(mutableSegment, continueOnError);
+        indexRejectedText(mutableSegment, REJECTED_TEXT, continueOnError);
         indexText(mutableSegment, "third");
-        assertEquals(mutableSegment.getNumDocsIndexed(), 3);
-        verify(_serverMetrics, times(1)).addMeteredTableValue(matches("-TEXT-indexingError$"),
+        indexRejectedText(mutableSegment, UNANALYZABLE_TEXT, continueOnError);
+        indexText(mutableSegment, "fifth");
+        assertEquals(mutableSegment.getNumDocsIndexed(), 5);
+        verify(_serverMetrics, times(2)).addMeteredTableValue(matches("-TEXT-indexingError$"),
             eq(ServerMeter.INDEXING_FAILURES), eq(1L));
         reset(_serverMetrics);
 
         TextIndexReader textIndex = mutableSegment.getDataSource(TEXT_COL).getTextIndex();
         ((RealtimeLuceneTextIndex) textIndex).getSearcherManager().maybeRefreshBlocking();
+        assertEquals(textIndex.getSearchableDocCount(), 5);
         assertTextMatches(textIndex);
 
         // Reusing the mutable index takes the segment name from this directory name, which the server sets the same way
@@ -2077,15 +2088,51 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
         ImmutableSegment immutableSegment =
             ImmutableSegmentLoader.load(new File(outputDir, segmentName), new IndexLoadingConfig(tableConfig, schema));
         try {
-          assertEquals(immutableSegment.getSegmentMetadata().getTotalDocs(), 3);
+          assertEquals(immutableSegment.getSegmentMetadata().getTotalDocs(), 5);
           assertTextMatches(immutableSegment.getDataSource(TEXT_COL).getTextIndex());
           assertEquals(immutableSegment.getRecord(1, new GenericRow()).getValue(TEXT_COL), REJECTED_TEXT);
+          assertEquals(immutableSegment.getRecord(3, new GenericRow()).getValue(TEXT_COL), UNANALYZABLE_TEXT);
         } finally {
           immutableSegment.destroy();
         }
       } finally {
         mutableSegment.destroy();
         FileUtils.deleteQuietly(TEMP_DIR);
+      }
+    }
+  }
+
+  /// Only a non-transient rejection is safe to seal. A transient analyzer failure (such as an I/O error) is rethrown
+  /// by an immutable build, so the consuming segment leaves the row unpublished and becomes terminal.
+  @Test(dataProvider = "booleanValues")
+  public void testTransientTextAnalyzerFailureIsTerminal(boolean continueOnError)
+      throws Exception {
+    Schema schema = textSchema();
+    TableConfig singleColConfig = textTableConfig(false);
+    TableConfig multiColConfig = new TableConfigBuilder(TableType.REALTIME)
+        .setTableName(TABLE_NAME)
+        .setMultiColumnTextIndexConfig(TEXT_INDEX_CONFIG)
+        .build();
+    for (String badValue : new String[]{"unreadable", "unclosable"}) {
+      for (boolean multiColumn : new boolean[]{false, true}) {
+        String segmentName = TABLE_NAME + "__0__0__20240601T1818Z";
+        MutableSegmentImpl mutableSegment = multiColumn
+            ? createMultiColumnTextSegment(schema, multiColConfig, segmentName, continueOnError)
+            : createTextSegment(schema, singleColConfig, segmentName, continueOnError);
+        try {
+          indexText(mutableSegment, "first");
+          RuntimeException e = expectThrows(RuntimeException.class, () -> indexText(mutableSegment, badValue));
+          assertFalse(e instanceof RejectedTextDocumentException);
+          if (!continueOnError) {
+            assertTrue(ExceptionUtils.indexOfType(e, IOException.class) >= 0);
+          }
+          assertEquals(mutableSegment.getLastIndexingOutcome(), IndexingOutcome.REJECTED);
+          assertTrue(mutableSegment.hasUnrecoverableIndexingFailure());
+          assertEquals(mutableSegment.getNumDocsIndexed(), 1);
+        } finally {
+          mutableSegment.destroy();
+          FileUtils.deleteQuietly(TEMP_DIR);
+        }
       }
     }
   }
@@ -2111,14 +2158,19 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   }
 
   private static void assertTextMatches(TextIndexReader textIndex) {
-    assertEquals(textIndex.getDocIds("first"), ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(textIndex.getDocIds("third"), ImmutableRoaringBitmap.bitmapOf(2));
+    assertEquals(textIndex.getDocIds("first", 5), ImmutableRoaringBitmap.bitmapOf(0));
+    assertEquals(textIndex.getDocIds("third", 5), ImmutableRoaringBitmap.bitmapOf(2));
+    assertEquals(textIndex.getNumMatchingDocs("third", null, 5), 1);
+    assertEquals(textIndex.getDocIds("fifth", 5), ImmutableRoaringBitmap.bitmapOf(4));
+    assertEquals(textIndex.getNumMatchingDocs("fifth", null, 5), 1);
   }
 
   private static void assertTextMatches(MultiColumnTextIndexReader textIndex) {
-    assertEquals(textIndex.getDocIds(TEXT_COL, "first", (String) null), ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(textIndex.getDocIds(TEXT_COL, "third", (String) null), ImmutableRoaringBitmap.bitmapOf(2));
-    assertEquals(textIndex.getNumMatchingDocs(TEXT_COL, "third", (String) null), 1);
+    assertEquals(textIndex.getDocIds(TEXT_COL, "first", (String) null, 5), ImmutableRoaringBitmap.bitmapOf(0));
+    assertEquals(textIndex.getDocIds(TEXT_COL, "third", (String) null, 5), ImmutableRoaringBitmap.bitmapOf(2));
+    assertEquals(textIndex.getNumMatchingDocs(TEXT_COL, "third", (String) null, 5), 1);
+    assertEquals(textIndex.getDocIds(TEXT_COL, "fifth", (String) null, 5), ImmutableRoaringBitmap.bitmapOf(4));
+    assertEquals(textIndex.getNumMatchingDocs(TEXT_COL, "fifth", (String) null, 5), 1);
   }
 
   @Test
@@ -2132,7 +2184,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
 
     _mutableSegment.index(row, METADATA);
 
-    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("cached = 'value'"),
+    assertEquals(_mutableSegment.getDataSource(JSON_COL).getJsonIndex().getMatchingDocIds("cached = 'value'", 1),
         ImmutableRoaringBitmap.bitmapOf(0));
     verify(_serverMetrics, never()).addMeteredTableValue(matches("indexingError$"), eq(ServerMeter.INDEXING_FAILURES),
         anyLong());
@@ -2151,8 +2203,8 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
     _mutableSegment.index(row, METADATA);
 
     JsonIndexReader jsonIndex = _mutableSegment.getDataSource(JSON_COL).getJsonIndex();
-    assertEquals(jsonIndex.getMatchingDocIds("forward = 'value'"), ImmutableRoaringBitmap.bitmapOf(0));
-    assertEquals(jsonIndex.getMatchingDocIds("cached = '0.5'"), ImmutableRoaringBitmap.bitmapOf());
+    assertEquals(jsonIndex.getMatchingDocIds("forward = 'value'", 1), ImmutableRoaringBitmap.bitmapOf(0));
+    assertEquals(jsonIndex.getMatchingDocIds("cached = '0.5'", 1), ImmutableRoaringBitmap.bitmapOf());
     verify(_serverMetrics, never()).addMeteredTableValue(matches("indexingError$"), eq(ServerMeter.INDEXING_FAILURES),
         anyLong());
   }
@@ -2166,7 +2218,7 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
   private static TableConfig textTableConfig(boolean reuseMutableIndex) {
     FieldConfig textFieldConfig = new FieldConfig.Builder(TEXT_COL).withEncodingType(FieldConfig.EncodingType.RAW)
         .withIndexTypes(List.of(FieldConfig.IndexType.TEXT))
-        .withProperties(Map.of(FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS, KeywordAnalyzer.class.getName(),
+        .withProperties(Map.of(FieldConfig.TEXT_INDEX_LUCENE_ANALYZER_CLASS, FailingAnalyzer.class.getName(),
             FieldConfig.TEXT_INDEX_LUCENE_REUSE_MUTABLE_INDEX, String.valueOf(reuseMutableIndex)))
         .build();
     return new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
@@ -2207,12 +2259,12 @@ public class IndexingFailureTest implements PinotBuffersAfterMethodCheckRule {
 
   /// Indexes a value that Lucene rejects and checks that its row is published. With `continueOnError` disabled, the
   /// failure is rethrown after that.
-  private static void indexRejectedText(MutableSegmentImpl mutableSegment, boolean continueOnError)
+  private static void indexRejectedText(MutableSegmentImpl mutableSegment, String value, boolean continueOnError)
       throws IOException {
     if (continueOnError) {
-      indexText(mutableSegment, REJECTED_TEXT);
+      indexText(mutableSegment, value);
     } else {
-      expectThrows(RejectedTextDocumentException.class, () -> indexText(mutableSegment, REJECTED_TEXT));
+      expectThrows(RejectedTextDocumentException.class, () -> indexText(mutableSegment, value));
     }
     assertEquals(mutableSegment.getLastIndexingOutcome(), IndexingOutcome.PUBLISHED);
     assertFalse(mutableSegment.hasUnrecoverableIndexingFailure());

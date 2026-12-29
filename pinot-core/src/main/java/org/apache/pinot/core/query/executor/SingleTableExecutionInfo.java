@@ -222,7 +222,11 @@ public class SingleTableExecutionInfo implements TableExecutionInfo {
 
   @Override
   public int getNumSegmentsAcquired() {
-    return _segmentDataManagers.size();
+    int numSegmentsAcquired = 0;
+    for (SegmentDataManager segmentDataManager : _segmentDataManagers) {
+      numSegmentsAcquired += segmentDataManager.getNumReportableSegments();
+    }
+    return numSegmentsAcquired;
   }
 
   @Override

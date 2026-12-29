@@ -487,12 +487,12 @@ public class HelixInstanceDataManager implements InstanceDataManager {
 
   @Override
   public void reloadSegment(String tableNameWithType, String segmentName, boolean forceDownload, boolean onlyIfNeeded,
-      String reloadJobId)
+      boolean repair, String reloadJobId)
       throws Exception {
     LOGGER.info("Reloading segment: {} in table: {}", segmentName, tableNameWithType);
     TableDataManager tableDataManager = _tableDataManagerMap.get(tableNameWithType);
     if (tableDataManager != null) {
-      tableDataManager.reloadSegment(segmentName, forceDownload, onlyIfNeeded, reloadJobId);
+      tableDataManager.reloadSegment(segmentName, forceDownload, onlyIfNeeded, repair, reloadJobId);
     } else {
       LOGGER.warn("Failed to find data manager for table: {}, skipping reloading segment: {}", tableNameWithType,
           segmentName);
@@ -501,12 +501,12 @@ public class HelixInstanceDataManager implements InstanceDataManager {
 
   @Override
   public void reloadAllSegments(String tableNameWithType, boolean forceDownload, boolean onlyIfNeeded,
-      String reloadJobId)
+      boolean repair, String reloadJobId)
       throws Exception {
     LOGGER.info("Reloading all segments in table: {}", tableNameWithType);
     TableDataManager tableDataManager = _tableDataManagerMap.get(tableNameWithType);
     if (tableDataManager != null) {
-      tableDataManager.reloadAllSegments(forceDownload, onlyIfNeeded, reloadJobId);
+      tableDataManager.reloadAllSegments(forceDownload, onlyIfNeeded, repair, reloadJobId);
     } else {
       LOGGER.warn("Failed to find data manager for table: {}, skipping reloading all segments", tableNameWithType);
     }
@@ -514,12 +514,12 @@ public class HelixInstanceDataManager implements InstanceDataManager {
 
   @Override
   public void reloadSegments(String tableNameWithType, List<String> segmentNames, boolean forceDownload,
-      boolean onlyIfNeeded, String reloadJobId)
+      boolean onlyIfNeeded, boolean repair, String reloadJobId)
       throws Exception {
     LOGGER.info("Reloading segments: {} in table: {}", segmentNames, tableNameWithType);
     TableDataManager tableDataManager = _tableDataManagerMap.get(tableNameWithType);
     if (tableDataManager != null) {
-      tableDataManager.reloadSegments(segmentNames, forceDownload, onlyIfNeeded, reloadJobId);
+      tableDataManager.reloadSegments(segmentNames, forceDownload, onlyIfNeeded, repair, reloadJobId);
     } else {
       LOGGER.warn("Failed to find data manager for table: {}, skipping reloading segments: {}", tableNameWithType,
           segmentNames);

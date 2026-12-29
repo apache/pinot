@@ -21,6 +21,8 @@ package org.apache.pinot.query.mailbox;
 import com.google.common.collect.Maps;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.UnsafeByteOperations;
+import io.grpc.ConnectivityState;
+import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
 import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
@@ -460,8 +462,15 @@ public class GrpcSendingMailbox implements SendingMailbox {
     Metadata metadata = new Metadata();
     metadata.put(ChannelUtils.MAILBOX_ID_METADATA_KEY, _id);
     ReceiverIdentity.addTargetInstanceIdHash(metadata, _receiverInstanceIdHash);
-    return (ClientCallStreamObserver<MailboxContent>) PinotMailboxGrpc.newStub(
-            _channelManager.getChannel(_hostname, _port))
+    ManagedChannel channel = _channelManager.getChannel(_hostname, _port);
+    // A channel without a connection connects again to the IP address it resolved when it lost the last one. The
+    // receiver may have restarted at a new IP address on the same hostname and port, like a Kubernetes pod with a
+    // fixed port, so refresh the channel to resolve the hostname again before this stream.
+    ConnectivityState state = channel.getState(false);
+    if (state == ConnectivityState.IDLE || state == ConnectivityState.TRANSIENT_FAILURE) {
+      _channelManager.refreshChannel(_hostname, _port);
+    }
+    return (ClientCallStreamObserver<MailboxContent>) PinotMailboxGrpc.newStub(channel)
         .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(metadata))
         .withDeadlineAfter(_deadlineMs - System.currentTimeMillis(), TimeUnit.MILLISECONDS)
         .open(responseObserver);

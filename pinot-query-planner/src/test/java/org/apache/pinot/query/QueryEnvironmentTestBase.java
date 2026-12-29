@@ -30,7 +30,6 @@ import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.tuple.Pair;
-import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.core.routing.MockRoutingManagerFactory;
 import org.apache.pinot.core.routing.RoutingManager;
 import org.apache.pinot.core.routing.TablePartitionReplicatedServersInfo;
@@ -311,7 +310,7 @@ public class QueryEnvironmentTestBase {
       Map<String, Schema> schemaMap, Map<String, List<String>> segmentMap1, Map<String, List<String>> segmentMap2,
       @Nullable Map<String, Pair<String, List<List<String>>>> partitionedSegmentsMap) {
     return getQueryEnvironment(reducerPort, port1, port2, schemaMap, segmentMap1, segmentMap2, partitionedSegmentsMap,
-        UnaryOperator.identity());
+        UnaryOperator.identity(), false);
   }
 
   /// Same as [#getQueryEnvironment(int, int, int, Map, Map, Map, Map)], with a decorator for the routing manager, for
@@ -320,6 +319,25 @@ public class QueryEnvironmentTestBase {
       Map<String, Schema> schemaMap, Map<String, List<String>> segmentMap1, Map<String, List<String>> segmentMap2,
       @Nullable Map<String, Pair<String, List<List<String>>>> partitionedSegmentsMap,
       UnaryOperator<RoutingManager> routingManagerDecorator) {
+    return getQueryEnvironment(reducerPort, port1, port2, schemaMap, segmentMap1, segmentMap2, partitionedSegmentsMap,
+        routingManagerDecorator, false);
+  }
+
+  /// @param caseSensitive whether column names match exactly, as on a cluster with `enable.case.insensitive=false`
+  public static QueryEnvironment getQueryEnvironment(int reducerPort, int port1, int port2,
+      Map<String, Schema> schemaMap, Map<String, List<String>> segmentMap1, Map<String, List<String>> segmentMap2,
+      @Nullable Map<String, Pair<String, List<List<String>>>> partitionedSegmentsMap, boolean caseSensitive) {
+    return getQueryEnvironment(reducerPort, port1, port2, schemaMap, segmentMap1, segmentMap2, partitionedSegmentsMap,
+        UnaryOperator.identity(), caseSensitive);
+  }
+
+  /// @param routingManagerDecorator decorates the routing manager, for example to change the capabilities that the
+  ///                                servers advertise
+  /// @param caseSensitive whether column names match exactly, as on a cluster with `enable.case.insensitive=false`
+  public static QueryEnvironment getQueryEnvironment(int reducerPort, int port1, int port2,
+      Map<String, Schema> schemaMap, Map<String, List<String>> segmentMap1, Map<String, List<String>> segmentMap2,
+      @Nullable Map<String, Pair<String, List<List<String>>>> partitionedSegmentsMap,
+      UnaryOperator<RoutingManager> routingManagerDecorator, boolean caseSensitive) {
     MockRoutingManagerFactory factory = new MockRoutingManagerFactory(port1, port2);
     for (Map.Entry<String, Schema> entry : schemaMap.entrySet()) {
       factory.registerTable(entry.getValue(), entry.getKey());
@@ -356,9 +374,18 @@ public class QueryEnvironmentTestBase {
       }
     }
     RoutingManager routingManager = routingManagerDecorator.apply(factory.buildRoutingManager(partitionInfoMap));
-    TableCache tableCache = factory.buildTableCache();
-    return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, tableCache,
-        new WorkerManager("Broker_localhost", "localhost", reducerPort, routingManager));
+    WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", reducerPort, routingManager);
+    if (!caseSensitive) {
+      return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, factory.buildTableCache(), workerManager);
+    }
+    return new QueryEnvironment(QueryEnvironment.configBuilder()
+        .requestId(-1L)
+        .database(CommonConstants.DEFAULT_DATABASE)
+        .tableCache(factory.buildTableCache(false))
+        .workerManager(workerManager)
+        .isNullHandlingEnabled(true)
+        .isCaseSensitive(true)
+        .build());
   }
 
   /// JSON test case definition for query planner test cases. Tables and schemas will come from those already defined

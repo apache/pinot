@@ -33,6 +33,7 @@ import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.Function;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.utils.request.RequestUtils;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.parser.CalciteRexExpressionParser;
 import org.apache.pinot.sql.FilterKind;
 
@@ -93,7 +94,7 @@ public class LeafStageToPinotQuery {
     PinotQuery pinotQuery = new PinotQuery();
     pinotQuery.setDataSource(new DataSource());
     pinotQuery.getDataSource().setTableName(tableName);
-    pinotQuery.setSelectList(tableScan.getRowType().getFieldNames().stream().map(
+    pinotQuery.setSelectList(PinotTable.getPhysicalColumnNames(tableScan).stream().map(
         RequestUtils::getIdentifierExpression).collect(Collectors.toList()));
     return pinotQuery;
   }

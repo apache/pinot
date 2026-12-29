@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -49,6 +50,7 @@ import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextIndex
 import org.apache.pinot.segment.local.segment.index.readers.text.LuceneTextIndexReader;
 import org.apache.pinot.segment.local.segment.index.text.TextIndexConfigBuilder;
 import org.apache.pinot.segment.local.segment.store.TextIndexUtils;
+import org.apache.pinot.segment.local.utils.LuceneIndexTestUtils.FailingAnalyzer;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.ColumnStatistics;
 import org.apache.pinot.segment.spi.creator.IndexCreationContext;
@@ -106,7 +108,7 @@ public class LuceneTextIndexCreatorTest {
       throws IOException {
     // Use TextIndex reader to validate that reads work
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader("foo", INDEX_DIR, 5, new HashMap<>())) {
-      int[] matchedDocIds = reader.getDocIds("clean").toArray();
+      int[] matchedDocIds = reader.getDocIds("clean", 5).toArray();
       assertEquals(matchedDocIds.length, 2);
       assertEquals(matchedDocIds[0], 0);
       assertEquals(matchedDocIds[1], 4);
@@ -118,7 +120,7 @@ public class LuceneTextIndexCreatorTest {
       throws IOException {
     // Use TextIndex reader to validate that reads work
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader("foo", INDEX_DIR, 5, new HashMap<>())) {
-      int[] matchedDocIds = reader.getDocIds("hold").toArray();
+      int[] matchedDocIds = reader.getDocIds("hold", 5).toArray();
       assertEquals(matchedDocIds.length, 1);
       assertEquals(matchedDocIds[0], 3);
     }
@@ -129,7 +131,7 @@ public class LuceneTextIndexCreatorTest {
       throws IOException {
     // Use TextIndex reader to validate that reads work
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader("foo", INDEX_DIR, 5, new HashMap<>())) {
-      int[] matchedDocIds = reader.getDocIds("retain").toArray();
+      int[] matchedDocIds = reader.getDocIds("retain", 5).toArray();
       assertEquals(matchedDocIds.length, 1);
       assertEquals(matchedDocIds[0], 1);
     }
@@ -140,7 +142,7 @@ public class LuceneTextIndexCreatorTest {
       throws IOException {
     // Use TextIndex reader to validate that reads work
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader("foo", INDEX_DIR, 5, new HashMap<>())) {
-      int[] matchedDocIds = reader.getDocIds("retain|keep").toArray();
+      int[] matchedDocIds = reader.getDocIds("retain|keep", 5).toArray();
       assertEquals(matchedDocIds.length, 2);
       assertEquals(matchedDocIds[0], 1);
       assertEquals(matchedDocIds[1], 2);
@@ -175,9 +177,9 @@ public class LuceneTextIndexCreatorTest {
       }
     }
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader(column, INDEX_DIR, 4, config)) {
-      assertEquals(reader.getDocIds("alpha", null).toArray(), new int[]{1});
-      assertEquals(reader.getDocIds("gamma", null).toArray(), new int[]{3});
-      assertEquals(reader.getDocIds("*:* ", null).toArray(), new int[]{0, 1, 2, 3});
+      assertEquals(reader.getDocIds("alpha", null, 4).toArray(), new int[]{1});
+      assertEquals(reader.getDocIds("gamma", null, 4).toArray(), new int[]{3});
+      assertEquals(reader.getDocIds("*:* ", null, 4).toArray(), new int[]{0, 1, 2, 3});
     }
   }
 
@@ -250,9 +252,9 @@ public class LuceneTextIndexCreatorTest {
       try (LuceneTextIndexReader reader = combined
           ? new LuceneTextIndexReader(column, buffer, 3, config)
           : new LuceneTextIndexReader(column, INDEX_DIR, 3, config)) {
-        assertEquals(reader.getDocIds("alpha", null).toArray(), new int[]{pinotDocIds[0]});
-        assertEquals(reader.getDocIds("gamma", null).toArray(), new int[]{pinotDocIds[2]});
-        assertEquals(reader.getDocIds("*:*", null).toArray(), new int[]{0, 1, 2});
+        assertEquals(reader.getDocIds("alpha", null, 3).toArray(), new int[]{pinotDocIds[0]});
+        assertEquals(reader.getDocIds("gamma", null, 3).toArray(), new int[]{pinotDocIds[2]});
+        assertEquals(reader.getDocIds("*:*", null, 3).toArray(), new int[]{0, 1, 2});
       }
     }
   }
@@ -358,9 +360,9 @@ public class LuceneTextIndexCreatorTest {
       assertEquals(reader.getDictIds("alpha").toArray(), new int[]{0});
       assertEquals(reader.getDictIds("gamma").toArray(), new int[]{2});
       assertEquals(reader.getDictIds("*:* ").toArray(), new int[]{0, 1, 2});
-      expectThrows(UnsupportedOperationException.class, () -> reader.getDocIds("alpha", null));
-      expectThrows(UnsupportedOperationException.class, () -> reader.getNumMatchingDocs("alpha", null));
-      expectThrows(UnsupportedOperationException.class, () -> reader.getDocScores("alpha", null));
+      expectThrows(UnsupportedOperationException.class, () -> reader.getDocIds("alpha", null, numRows));
+      expectThrows(UnsupportedOperationException.class, () -> reader.getNumMatchingDocs("alpha", null, numRows));
+      expectThrows(UnsupportedOperationException.class, () -> reader.getDocScores("alpha", null, numRows));
       expectThrows(UnsupportedOperationException.class, () -> reader.getTextScoreStats("alpha", null));
     }
   }
@@ -373,7 +375,7 @@ public class LuceneTextIndexCreatorTest {
     TextIndexConfig config = new TextIndexConfigBuilder().withBuildOnDictionary(true).build();
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader("foo", INDEX_DIR, 5, config)) {
       assertFalse(reader.isBuildOnDictionary());
-      assertEquals(reader.getDocIds("clean", null).toArray(), new int[]{0, 4});
+      assertEquals(reader.getDocIds("clean", null, 5).toArray(), new int[]{0, 4});
     }
 
     File combinedFile = new File(INDEX_DIR, "legacy.text");
@@ -382,7 +384,7 @@ public class LuceneTextIndexCreatorTest {
         ByteOrder.LITTLE_ENDIAN, "legacy text index test");
         LuceneTextIndexReader reader = new LuceneTextIndexReader("foo", buffer, 5, config)) {
       assertFalse(reader.isBuildOnDictionary());
-      assertEquals(reader.getDocIds("clean", null).toArray(), new int[]{0, 4});
+      assertEquals(reader.getDocIds("clean", null, 5).toArray(), new int[]{0, 4});
     }
   }
 
@@ -407,8 +409,50 @@ public class LuceneTextIndexCreatorTest {
       }
     }
     try (LuceneTextIndexReader reader = new LuceneTextIndexReader(column, INDEX_DIR, 2, config)) {
-      assertEquals(reader.getDocIds("alpha", null).toArray(), new int[]{1});
-      assertEquals(reader.getDocIds("*:* ", null).toArray(), new int[]{0, 1});
+      assertEquals(reader.getDocIds("alpha", null, 2).toArray(), new int[]{1});
+      assertEquals(reader.getDocIds("*:* ", null, 2).toArray(), new int[]{0, 1});
+    }
+  }
+
+  @Test
+  public void testAddValueAnalyzerFailsOn()
+      throws IOException {
+    String column = "values";
+    TextIndexConfig config = new TextIndexConfigBuilder()
+        .withLuceneAnalyzerClass(FailingAnalyzer.class.getName())
+        .build();
+    try (LuceneTextIndexCreator creator =
+        new LuceneTextIndexCreator(column, INDEX_DIR, true, false, null, null, config)) {
+      creator.add("alpha");
+      creator.add("bad|x");
+      creator.add(new String[]{"beta", "bad|x"}, 2);
+      creator.add("gamma");
+      creator.seal();
+    }
+    try (LuceneTextIndexReader reader = new LuceneTextIndexReader(column, INDEX_DIR, 4, config)) {
+      assertEquals(reader.getDocIds("alpha", null, 4).toArray(), new int[]{0});
+      assertEquals(reader.getDocIds("beta", null, 4).toArray(), new int[0]);
+      assertEquals(reader.getDocIds("gamma", null, 4).toArray(), new int[]{3});
+      assertEquals(reader.getDocIds("*:*", null, 4).toArray(), new int[]{0, 1, 2, 3});
+    }
+  }
+
+  @Test
+  public void testAddRethrowsTransientAnalyzerFailure()
+      throws IOException {
+    TextIndexConfig config = new TextIndexConfigBuilder()
+        .withLuceneAnalyzerClass(FailingAnalyzer.class.getName())
+        .build();
+    try (LuceneTextIndexCreator creator =
+        new LuceneTextIndexCreator("values", INDEX_DIR, true, false, null, null, config)) {
+      creator.add("alpha");
+      RuntimeException e = expectThrows(RuntimeException.class, () -> creator.add("unreadable"));
+      assertTrue(ExceptionUtils.indexOfType(e, IOException.class) >= 0);
+      e = expectThrows(RuntimeException.class, () -> creator.add(new String[]{"beta", "unclosable"}, 2));
+      assertTrue(ExceptionUtils.indexOfType(e, IOException.class) >= 0);
+      try (DirectoryReader reader = DirectoryReader.open(creator.getIndexWriter())) {
+        assertEquals(reader.numDocs(), 3);
+      }
     }
   }
 
@@ -428,8 +472,8 @@ public class LuceneTextIndexCreatorTest {
             .get(LuceneTextIndexCreator.PINOT_DOC_ID_STORED_FIELD_NAME), "0");
       }
       try (LuceneTextIndexReader reader = new LuceneTextIndexReader(column, INDEX_DIR, 2, config)) {
-        assertEquals(reader.getDocIds("alpha", null).toArray(), new int[]{0});
-        assertEquals(reader.getDocIds("*:* ", null).toArray(), new int[]{0, 1});
+        assertEquals(reader.getDocIds("alpha", null, 2).toArray(), new int[]{0});
+        assertEquals(reader.getDocIds("*:* ", null, 2).toArray(), new int[]{0, 1});
       }
     }
   }
@@ -529,8 +573,8 @@ public class LuceneTextIndexCreatorTest {
       // 5d. End-to-end read
       try (LuceneTextIndexReader reader = new LuceneTextIndexReader(column, segmentIndexDir,
           numMutableDocs, config)) {
-        assertEquals(reader.getDocIds("doc", null).toArray(), new int[]{0, 1, 2});
-        assertEquals(reader.getDocIds("0", null).toArray(),
+        assertEquals(reader.getDocIds("doc", null, numMutableDocs).toArray(), new int[]{0, 1, 2});
+        assertEquals(reader.getDocIds("0", null, numMutableDocs).toArray(),
             new int[]{mutableToImmutableDocIdMap == null ? 0 : mutableToImmutableDocIdMap[0]});
       }
     } finally {

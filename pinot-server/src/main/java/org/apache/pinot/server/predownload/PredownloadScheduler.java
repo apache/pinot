@@ -44,6 +44,7 @@ import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
+import org.apache.pinot.core.data.manager.StoredSegmentSourcePolicy;
 import org.apache.pinot.server.conf.ServerConf;
 import org.apache.pinot.server.starter.ServerMetricsInitUtils;
 import org.apache.pinot.server.starter.helix.HelixInstanceDataManagerConfig;
@@ -69,6 +70,7 @@ public class PredownloadScheduler {
   private final PropertiesConfiguration _properties;
   private final PinotConfiguration _pinotConfig;
   private final InstanceDataManagerConfig _instanceDataManagerConfig;
+  private final StoredSegmentSourcePolicy _storedSegmentSourcePolicy;
   private final String _clusterName;
   private final String _instanceId;
   private final String _zkAddress;
@@ -96,6 +98,8 @@ public class PredownloadScheduler {
     _pinotConfig = new PinotConfiguration(properties);
     _instanceDataManagerConfig =
         new HelixInstanceDataManagerConfig(new ServerConf(_pinotConfig).getInstanceDataManagerConfig());
+    _storedSegmentSourcePolicy = new StoredSegmentSourcePolicy(_instanceDataManagerConfig,
+        () -> _predownloadZkClient.getDataAccessor());
 
     // Configure predownload parallelism
     int predownloadParallelism = _pinotConfig.getProperty(CommonConstants.Server.CONFIG_OF_PREDOWNLOAD_PARALLELISM,
@@ -367,11 +371,13 @@ public class PredownloadScheduler {
 
   private void downloadFromDeepStore(PredownloadSegmentInfo predownloadSegmentInfo)
       throws Exception {
+    URI source = _storedSegmentSourcePolicy.validate(predownloadSegmentInfo.getDownloadUrl(),
+        predownloadSegmentInfo.getTableNameWithType(), predownloadSegmentInfo.getSegmentName());
     File tempRootDir = getTmpSegmentDataDir(predownloadSegmentInfo);
     if (_instanceDataManagerConfig.isStreamSegmentDownloadUntar()
         && predownloadSegmentInfo.getCrypterName() == null) {
       try {
-        File untaredSegDir = downloadAndStreamUntarWithRateLimit(predownloadSegmentInfo, tempRootDir,
+        File untaredSegDir = downloadAndStreamUntarWithRateLimit(predownloadSegmentInfo, source, tempRootDir,
             _instanceDataManagerConfig.getStreamSegmentDownloadUntarRateLimit());
         moveSegment(predownloadSegmentInfo, untaredSegDir);
       } finally {
@@ -379,7 +385,7 @@ public class PredownloadScheduler {
       }
     } else {
       try {
-        File tarFile = downloadAndDecrypt(predownloadSegmentInfo, tempRootDir);
+        File tarFile = downloadAndDecrypt(predownloadSegmentInfo, source, tempRootDir);
         untarAndMoveSegment(predownloadSegmentInfo, tarFile, tempRootDir);
       } finally {
         FileUtils.deleteQuietly(tempRootDir);
@@ -447,42 +453,41 @@ public class PredownloadScheduler {
 
   // Reference: {#link
   // org.apache.pinot.core.data.manager.BaseTableDataManager#downloadAndStreamUntarWithRateLimit}
-  private File downloadAndStreamUntarWithRateLimit(PredownloadSegmentInfo predownloadSegmentInfo, File tempRootDir,
-      long maxStreamRateInByte)
+  private File downloadAndStreamUntarWithRateLimit(PredownloadSegmentInfo predownloadSegmentInfo, URI source,
+      File tempRootDir, long maxStreamRateInByte)
       throws Exception {
     String segmentName = predownloadSegmentInfo.getSegmentName();
     String tableNameWithType = predownloadSegmentInfo.getTableNameWithType();
     LOGGER.info("Trying to download segment {} using streamed download-untar with maxStreamRateInByte {}", segmentName,
         maxStreamRateInByte);
-    String uri = predownloadSegmentInfo.getDownloadUrl();
     try {
-      File ret =
-          SegmentFetcherFactory.fetchAndStreamUntarToLocal(uri, tempRootDir, maxStreamRateInByte, new AtomicInteger(0));
-      LOGGER.info("Download and untarred segment: {} for table: {} from: {}", segmentName, tableNameWithType, uri);
+      File ret = SegmentFetcherFactory.fetchAndStreamUntarStoredSegmentToLocal(source, tempRootDir, maxStreamRateInByte,
+          new AtomicInteger(0));
+      LOGGER.info("Downloaded and untarred segment: {} for table: {}", segmentName, tableNameWithType);
       return ret;
     } catch (AttemptsExceededException e) {
-      LOGGER.error("Attempts exceeded when stream download-untarring segment: {} for table: {} from: {} to: {}",
-          segmentName, tableNameWithType, uri, tempRootDir);
+      LOGGER.error("Attempts exceeded when stream download-untarring segment: {} for table: {} to: {}",
+          segmentName, tableNameWithType, tempRootDir);
       throw e;
     }
   }
 
   // Reference: {#link org.apache.pinot.core.data.manager.BaseTableDataManager#downloadAndDecrypt}
-  File downloadAndDecrypt(PredownloadSegmentInfo predownloadSegmentInfo, File tempRootDir)
+  private File downloadAndDecrypt(PredownloadSegmentInfo predownloadSegmentInfo, URI source, File tempRootDir)
       throws Exception {
     String segmentName = predownloadSegmentInfo.getSegmentName();
     String tableNameWithType = predownloadSegmentInfo.getTableNameWithType();
     File tarFile = new File(tempRootDir, segmentName + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
-    String uri = predownloadSegmentInfo.getDownloadUrl();
     try {
       LOGGER.info("Trying to download segment {}", segmentName);
-      SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(uri, tarFile, predownloadSegmentInfo.getCrypterName());
-      LOGGER.info("Downloaded tarred segment: {} for table: {} from: {} to: {}, file length: {}", segmentName,
-          tableNameWithType, uri, tarFile, tarFile.length());
+      SegmentFetcherFactory.fetchAndDecryptStoredSegmentToLocal(source, tarFile,
+          predownloadSegmentInfo.getCrypterName());
+      LOGGER.info("Downloaded tarred segment: {} for table: {} to: {}, file length: {}", segmentName, tableNameWithType,
+          tarFile, tarFile.length());
       return tarFile;
     } catch (AttemptsExceededException e) {
-      LOGGER.error("Attempts exceeded when downloading segment: {} for table: {} from: {} to: {}", segmentName,
-          tableNameWithType, uri, tarFile);
+      LOGGER.error("Attempts exceeded when downloading segment: {} for table: {} to: {}", segmentName,
+          tableNameWithType, tarFile);
       throw e;
     }
   }

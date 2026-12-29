@@ -1485,9 +1485,9 @@ public class MutableSegmentImpl implements MutableSegment {
   /// bloom filter indexes are rebuilt from the forward values at seal time. The JSON, H3, FST and IFST creators
   /// rebuild from the forward values too, but only skip a bad value when `continueOnError` (or, for JSON,
   /// `skipInvalidJson`) is set; otherwise sealing would fail on the same value. Text (which can reuse the mutable
-  /// index), vector and plugin indexes have no such fallback, so their failure is terminal. The exception is a text
-  /// value Lucene rejects (see [RejectedTextDocumentException]): both the mutable and the sealed index hold a document
-  /// without text in its place, so that index does not miss the document.
+  /// index), vector and plugin indexes have no such fallback, so their failure is terminal. The exception is a
+  /// non-transient text rejection (see [RejectedTextDocumentException]): both the mutable and the sealed index hold a
+  /// document without text in its place, so that index does not miss the document.
   private boolean canSealWithoutSecondaryEntry(IndexContainer indexContainer, IndexType<?, ?, ?> indexType) {
     if (indexType.equals(StandardIndexes.range()) || indexType.equals(StandardIndexes.bloomFilter())) {
       return true;
@@ -2219,7 +2219,7 @@ public class MutableSegmentImpl implements MutableSegment {
     int[] batch = new int[256];
     int docIdIndex = 0;
     for (int dictId : dictIds) {
-      MutableRoaringBitmap bitmap = invertedIndex.getDocIds(dictId);
+      MutableRoaringBitmap bitmap = invertedIndex.getDocIds(dictId, numDocsIndexed);
       BatchIterator iterator = bitmap.getBatchIterator();
       while (iterator.hasNext()) {
         int limit = iterator.nextBatch(batch);

@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.segment.local.utils.GeometrySerializer;
 import org.apache.pinot.segment.local.utils.H3Utils;
 import org.apache.pinot.segment.spi.index.mutable.MutableIndex;
@@ -77,9 +78,14 @@ public class MutableH3Index implements H3IndexReader, MutableIndex {
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(long h3Id) {
+  public MutableRoaringBitmap getDocIds(long h3Id, int numDocs) {
     ThreadSafeMutableRoaringBitmap bitmap = _bitmaps.get(h3Id);
-    return bitmap != null ? bitmap.getMutableRoaringBitmap() : new MutableRoaringBitmap();
+    if (bitmap == null) {
+      return new MutableRoaringBitmap();
+    }
+    MutableRoaringBitmap docIds = bitmap.getMutableRoaringBitmap();
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
   }
 
   @Override

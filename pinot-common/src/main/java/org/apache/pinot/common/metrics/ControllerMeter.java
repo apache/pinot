@@ -89,7 +89,7 @@ public enum ControllerMeter implements AbstractMetrics.Meter {
   // Page cache warmup metrics
   PAGE_CACHE_WARMUP_REQUESTS("pageCacheWarmupRequests", true),
   PAGE_CACHE_WARMUP_REQUEST_ERRORS("pageCacheWarmupRequestErrors", true),
-  // Upsert compact merge task metrics
+  // Segments whose replicas fail the validDocIds consensus in the generator of any upsert compaction task
   UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE("UpsertCompactMergeSegmentsSkipped", false),
   // Query workload propagation metrics
   QUERY_WORKLOAD_PROPAGATION_COUNT("count", true),

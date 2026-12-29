@@ -175,7 +175,7 @@ public class DocIdIteratorBatchTest {
   private static BitmapDocIdIterator bitmap(int... docIds) {
     MutableRoaringBitmap bitmap = new MutableRoaringBitmap();
     bitmap.add(docIds);
-    return new BitmapDocIdIterator(bitmap, 32);
+    return new BitmapDocIdIterator(bitmap);
   }
 
   private static void assertBatches(BlockDocIdIterator iterator, int maxDocs, int[] expected) {

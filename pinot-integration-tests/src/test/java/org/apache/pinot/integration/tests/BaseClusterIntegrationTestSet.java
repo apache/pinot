@@ -60,6 +60,7 @@ import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.MetricFieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Segment.Realtime.Status;
 import org.apache.pinot.spi.utils.InstanceTypeUtils;
@@ -92,6 +93,14 @@ public abstract class BaseClusterIntegrationTestSet extends BaseClusterIntegrati
   @BeforeMethod
   public void resetMultiStage() {
     setUseMultiStageQueryEngine(false);
+  }
+
+  protected boolean failsWithGroovyDisabled(String query)
+      throws Exception {
+    JsonNode exceptions = postQuery(query).get("exceptions");
+    return exceptions.size() == 1
+        && exceptions.get(0).get("errorCode").asInt() == QueryErrorCode.QUERY_VALIDATION.getId()
+        && exceptions.get(0).get("message").asText().contains("Groovy transform functions are disabled for queries");
   }
 
   /// Can be overridden to change default setting

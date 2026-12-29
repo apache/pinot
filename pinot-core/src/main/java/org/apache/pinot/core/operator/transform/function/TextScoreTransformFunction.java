@@ -62,6 +62,7 @@ public class TextScoreTransformFunction extends BaseTransformFunction {
   public static final String FUNCTION_NAME = "textScore";
 
   private TextIndexReader _textIndexReader;
+  private int _numDocs;
   /// Set only when the column is served by a multi-column text index.
   @Nullable
   private String _multiColumnName;
@@ -115,6 +116,7 @@ public class TextScoreTransformFunction extends BaseTransformFunction {
       throw new IllegalArgumentException("TEXT_SCORE requires a single-valued STRING column: " + columnName);
     }
     _textIndexReader = textIndexReader;
+    _numDocs = dataSource.getDataSourceMetadata().getNumDocs();
 
     _searchQuery = getStringLiteral(arguments.get(1), "second");
     _options = numArguments >= 3 ? getStringLiteral(arguments.get(2), "third") : null;
@@ -156,8 +158,8 @@ public class TextScoreTransformFunction extends BaseTransformFunction {
     if (_scores == null) {
       _scores = _multiColumnName != null
           ? ((MultiColumnTextIndexReader) _textIndexReader).getDocScores(_multiColumnName, _searchQuery, _options,
-          _globalStats)
-          : _textIndexReader.getDocScores(_searchQuery, _options, _globalStats);
+          _globalStats, _numDocs)
+          : _textIndexReader.getDocScores(_searchQuery, _options, _globalStats, _numDocs);
     }
     return _scores;
   }

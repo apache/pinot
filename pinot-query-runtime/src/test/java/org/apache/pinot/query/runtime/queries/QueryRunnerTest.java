@@ -812,11 +812,26 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
                 + "SELECT a.col2, b.col2, COUNT(*) FROM a JOIN b USING (col1) GROUP BY a.col2, b.col2",
             2
         },
-        // TODO: Consider pushing down hint to the leaf stage
         new Object[]{
             "SET numGroupsLimit = 2; "
                 + "SELECT /*+ aggOptions(num_groups_limit='1') */ col1, COUNT(*) FROM a GROUP BY col1",
-            2
+            1
+        },
+        new Object[]{
+            "SET numGroupsLimit = 1; "
+                + "SELECT /*+ aggOptions(num_groups_limit='5') */ col1, COUNT(*) FROM a GROUP BY col1",
+            5
+        },
+        new Object[]{
+            "SET numGroupsLimit = 1; SET errorOnNumGroupsLimit = true; "
+                + "SELECT /*+ aggOptions(num_groups_limit='100') */ col1, COUNT(*) FROM a GROUP BY col1",
+            5
+        },
+        new Object[]{
+            "SET numGroupsLimit = 1; "
+                + "SELECT /*+ aggOptions(num_groups_limit='100', error_on_num_groups_limit='true') */ "
+                + "col1, COUNT(*) FROM a GROUP BY col1",
+            5
         },
         new Object[]{
             "SET numGroupsLimit = 2; "
@@ -836,11 +851,22 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
     // Missing index
     testCases.add(new Object[]{"SELECT col1 FROM a WHERE textMatch(col1, 'f') LIMIT 10", "without text index"});
 
-    // The leaf stops at numGroupsLimit = 1 while the hint keeps the intermediate stage under its own limit, so only
-    // the leaf can detect that groups were dropped
+    // The leaf stops at 2 groups per segment and the hash exchange spreads those 2 groups across the 2 intermediate
+    // workers (1 each, staying under the limit), so only the leaf can detect that groups were dropped.
     testCases.add(new Object[]{
-        "SET numGroupsLimit = 1; SET errorOnNumGroupsLimit = true; "
-            + "SELECT /*+ aggOptions(num_groups_limit='100') */ col1, COUNT(*) FROM a GROUP BY col1",
+        "SET numGroupsLimit = 2; SET errorOnNumGroupsLimit = true; SELECT col1, COUNT(*) FROM a GROUP BY col1",
+        "NUM_GROUPS_LIMIT has been reached at: LeafOperator"
+    });
+    // The num_groups_limit hint overrides numGroupsLimit in the leaf stage too.
+    testCases.add(new Object[]{
+        "SET numGroupsLimit = 100; SET errorOnNumGroupsLimit = true; "
+            + "SELECT /*+ aggOptions(num_groups_limit='2') */ col1, COUNT(*) FROM a GROUP BY col1",
+        "The leaf stage stops at 2 groups per segment"
+    });
+    // Direct leaf aggregate (no intermediate stage) also applies the num_groups_limit hint.
+    testCases.add(new Object[]{
+        "SELECT /*+ aggOptions(is_partitioned_by_group_by_keys='true', num_groups_limit='1', "
+            + "error_on_num_groups_limit='true') */ col1, COUNT(*) FROM a GROUP BY col1",
         "NUM_GROUPS_LIMIT has been reached at: LeafOperator"
     });
     testCases.add(new Object[]{"SELECT col1, textMatch(col1, 'f') FROM a LIMIT 10", "without text index"});

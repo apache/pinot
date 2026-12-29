@@ -21,7 +21,10 @@ package org.apache.pinot.query.runtime.plan.server;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
+import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.common.request.DataSource;
 import org.apache.pinot.common.request.Expression;
@@ -104,6 +107,10 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
     List<Expression> groupByList = CalciteRexExpressionParser.convertInputRefs(groupKeys, pinotQuery);
     if (!groupByList.isEmpty()) {
       pinotQuery.setGroupByList(groupByList);
+      String numGroupsLimit = getNumGroupsLimitHint(node.getNodeHint());
+      if (numGroupsLimit != null) {
+        pinotQuery.putToQueryOptions(QueryOptionKey.NUM_GROUPS_LIMIT, numGroupsLimit);
+      }
     }
     /// GROUP BY GROUPING SETS / ROLLUP / CUBE: push the per-set row expansion down to the single-stage engine. The
     /// per-set column-index lists are over groupByList (== groupKeys), so they transfer directly. The
@@ -369,6 +376,15 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
   private boolean visit(PlanNode node, ServerPlanRequestContext context) {
     node.visit(this, context);
     return context.getLeafStageBoundaryNode() == null;
+  }
+
+  @Nullable
+  private static String getNumGroupsLimitHint(@Nullable PlanNode.NodeHint nodeHint) {
+    if (nodeHint == null) {
+      return null;
+    }
+    Map<String, String> aggregateOptions = nodeHint.getHintOptions().get(PinotHintOptions.AGGREGATE_HINT_OPTIONS);
+    return aggregateOptions != null ? aggregateOptions.get(PinotHintOptions.AggregateOptions.NUM_GROUPS_LIMIT) : null;
   }
 
   private void applyTimestampIndex(Expression expression, PinotQuery pinotQuery) {

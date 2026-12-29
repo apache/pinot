@@ -44,7 +44,10 @@ public class AllNullValueVectorReader implements NullValueVectorReader {
   }
 
   @Override
-  public ImmutableRoaringBitmap getNullBitmap() {
+  public ImmutableRoaringBitmap getNullBitmap(int numDocs) {
+    if (numDocs < _numDocs) {
+      return MutableRoaringBitmap.bitmapOfRange(0, numDocs);
+    }
     ImmutableRoaringBitmap nullBitmap = _nullBitmap;
     if (nullBitmap == null) {
       // Benign race: concurrent callers may each build an equivalent bitmap, and publication is safe because the

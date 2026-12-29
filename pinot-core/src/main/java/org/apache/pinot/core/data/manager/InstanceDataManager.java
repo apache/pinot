@@ -109,8 +109,16 @@ public interface InstanceDataManager {
   /// Same as [#reloadSegment(String, String, boolean, String)], but when `onlyIfNeeded` is true (and `forceDownload`
   /// is false) the segment is skipped if its loaded copy is already up to date. See
   /// [TableDataManager#reloadSegment(String, boolean, boolean, String)].
+  default void reloadSegment(String tableNameWithType, String segmentName, boolean forceDownload,
+      boolean onlyIfNeeded, String reloadJobId)
+      throws Exception {
+    reloadSegment(tableNameWithType, segmentName, forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Same as above, and when `repair` is true an upsert table rebuilds the segment's upsert metadata from its rows.
+  /// See [TableDataManager#reloadSegment(String, boolean, boolean, boolean, String)].
   void reloadSegment(String tableNameWithType, String segmentName, boolean forceDownload, boolean onlyIfNeeded,
-      String reloadJobId)
+      boolean repair, String reloadJobId)
       throws Exception;
 
   /// Reloads all segments of a table.
@@ -120,7 +128,15 @@ public interface InstanceDataManager {
   }
 
   /// Reloads all segments of a table, skipping up-to-date segments when `onlyIfNeeded` is true.
-  void reloadAllSegments(String tableNameWithType, boolean forceDownload, boolean onlyIfNeeded, String reloadJobId)
+  default void reloadAllSegments(String tableNameWithType, boolean forceDownload, boolean onlyIfNeeded,
+      String reloadJobId)
+      throws Exception {
+    reloadAllSegments(tableNameWithType, forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Reloads all segments of a table, rebuilding upsert metadata when `repair` is true.
+  void reloadAllSegments(String tableNameWithType, boolean forceDownload, boolean onlyIfNeeded, boolean repair,
+      String reloadJobId)
       throws Exception;
 
   /// Reload a list of segments in a table.
@@ -131,8 +147,15 @@ public interface InstanceDataManager {
   }
 
   /// Reload a list of segments in a table, skipping up-to-date segments when `onlyIfNeeded` is true.
-  void reloadSegments(String tableNameWithType, List<String> segmentNames, boolean forceDownload,
+  default void reloadSegments(String tableNameWithType, List<String> segmentNames, boolean forceDownload,
       boolean onlyIfNeeded, String reloadJobId)
+      throws Exception {
+    reloadSegments(tableNameWithType, segmentNames, forceDownload, onlyIfNeeded, false, reloadJobId);
+  }
+
+  /// Reload a list of segments in a table, rebuilding upsert metadata when `repair` is true.
+  void reloadSegments(String tableNameWithType, List<String> segmentNames, boolean forceDownload,
+      boolean onlyIfNeeded, boolean repair, String reloadJobId)
       throws Exception;
 
   /// Returns all tables served by the instance.

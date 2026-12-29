@@ -245,6 +245,7 @@
                     <outputDirectory>${project.basedir}/src/main/resources/dist/webapp</outputDirectory>
                     <includes>
                       <include>app/**/*</include>
+                      <include>test/**/*.mjs</include>
                       <include>package.json</include>
                       <include>package-lock.json</include>
                       <include>tsconfig.json</include>

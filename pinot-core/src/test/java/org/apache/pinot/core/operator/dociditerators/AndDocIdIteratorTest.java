@@ -47,8 +47,7 @@ public class AndDocIdIteratorTest {
     MutableRoaringBitmap bitmap3 = new MutableRoaringBitmap();
     bitmap3.add(docIds3);
     AndDocIdIterator andDocIdIterator = new AndDocIdIterator(new BlockDocIdIterator[]{
-        new RangelessBitmapDocIdIterator(bitmap1), new RangelessBitmapDocIdIterator(bitmap2),
-        new RangelessBitmapDocIdIterator(bitmap3)
+        new BitmapDocIdIterator(bitmap1), new BitmapDocIdIterator(bitmap2), new BitmapDocIdIterator(bitmap3)
     });
 
     assertEquals(andDocIdIterator.next(), 2);

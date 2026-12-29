@@ -1560,7 +1560,7 @@ public class RealtimeSegmentDataManagerTest {
     }
 
     void replacePredecessor(RealtimeSegmentDataManager predecessor, ImmutableSegmentDataManager replacement) {
-      replaceUpsertSegment(predecessor.getSegmentName(), predecessor, replacement, _partition);
+      replaceUpsertSegment(predecessor.getSegmentName(), predecessor, replacement, _partition, false);
     }
   }
 

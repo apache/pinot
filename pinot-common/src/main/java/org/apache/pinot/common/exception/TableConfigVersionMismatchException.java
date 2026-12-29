@@ -16,15 +16,17 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-package org.apache.pinot.core.operator.dociditerators;
-
-import org.apache.pinot.core.common.BlockDocIdIterator;
-import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
+package org.apache.pinot.common.exception;
 
 
-/// All bitmap-based filter iterators should implement this interface to allow intersection to be optimized.
-public interface BitmapBasedDocIdIterator extends BlockDocIdIterator {
+/// Thrown when a table config changes between a versioned read and update.
+public class TableConfigVersionMismatchException extends RuntimeException {
 
-  /// Returns a bitmap of the matching document ids.
-  ImmutableRoaringBitmap getDocIds();
+  public TableConfigVersionMismatchException() {
+    super("Table config changed during update");
+  }
+
+  public TableConfigVersionMismatchException(Throwable cause) {
+    super("Table config changed during update", cause);
+  }
 }

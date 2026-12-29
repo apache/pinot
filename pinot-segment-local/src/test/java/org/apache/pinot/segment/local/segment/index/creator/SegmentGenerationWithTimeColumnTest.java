@@ -32,6 +32,7 @@ import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.TimeGranularitySpec;
@@ -46,6 +47,7 @@ import org.joda.time.format.DateTimeFormatter;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 
@@ -186,6 +188,48 @@ public class SegmentGenerationWithTimeColumnTest implements PinotBuffersAfterMet
     SegmentMetadataImpl metadata = new SegmentMetadataImpl(segmentDir);
     Assert.assertEquals(metadata.getStartTime(), _minTime);
     Assert.assertEquals(metadata.getEndTime(), _maxTime);
+  }
+
+  /// The segment metadata stores the time in the unit of the format, so the format size has to be applied to the values
+  @Test(dataProvider = "epochFormatsWithSize")
+  public void testEpochSegmentGenerationWithSize(String format, TimeUnit timeUnit, int size)
+      throws Exception {
+    DateTimeFormatSpec formatSpec = new DateTimeFormatSpec(format);
+    long minValue = Long.parseLong(formatSpec.fromMillisToFormat(1498892400000L));
+    long maxValue = minValue + 10;
+    Schema schema = new Schema.SchemaBuilder().addDateTime(TIME_COL_NAME, FieldSpec.DataType.LONG, format, "1:DAYS")
+        .build();
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(_tableConfig, schema);
+    config.setOutDir(SEGMENT_DIR_NAME);
+    config.setSegmentName(SEGMENT_NAME);
+    List<GenericRow> rows = new ArrayList<>();
+    for (long value : new long[]{maxValue, minValue}) {
+      GenericRow row = new GenericRow();
+      row.putValue(TIME_COL_NAME, value);
+      rows.add(row);
+    }
+    SegmentIndexCreationDriver driver = new SegmentIndexCreationDriver(config, new GenericRowRecordReader(rows));
+    driver.build();
+
+    SegmentMetadataImpl metadata = new SegmentMetadataImpl(driver.getOutputDirectory());
+    Assert.assertEquals(metadata.getTimeUnit(), timeUnit);
+    Assert.assertEquals(metadata.getStartTime(), minValue * size);
+    Assert.assertEquals(metadata.getEndTime(), maxValue * size);
+    // Readers of the interval compare it with literals converted by the format spec
+    Assert.assertEquals(metadata.getTimeInterval().getStartMillis(),
+        formatSpec.fromFormatToMillis(Long.toString(minValue)));
+    Assert.assertEquals(metadata.getTimeInterval().getEndMillis(),
+        formatSpec.fromFormatToMillis(Long.toString(maxValue)));
+  }
+
+  @DataProvider
+  public Object[][] epochFormatsWithSize() {
+    return new Object[][]{
+        {"1:MINUTES:EPOCH", TimeUnit.MINUTES, 1},
+        {"5:MINUTES:EPOCH", TimeUnit.MINUTES, 5},
+        {"EPOCH|HOURS|2", TimeUnit.HOURS, 2},
+        {"1000:MILLISECONDS:EPOCH", TimeUnit.MILLISECONDS, 1000}
+    };
   }
 
   @Test(expectedExceptions = IllegalStateException.class)

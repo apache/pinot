@@ -206,7 +206,7 @@ public class IvfFlatVectorIndexReader
   }
 
   @Override
-  public MutableRoaringBitmap getDocIds(float[] searchQuery, int topK) {
+  public MutableRoaringBitmap getDocIds(float[] searchQuery, int topK, int numDocs) {
     Preconditions.checkArgument(searchQuery.length == _dimension,
         "Query dimension mismatch: expected %s, got %s", _dimension, searchQuery.length);
     Preconditions.checkArgument(topK > 0, "topK must be positive, got: %s", topK);
@@ -297,7 +297,7 @@ public class IvfFlatVectorIndexReader
 
   @Override
   public ImmutableRoaringBitmap getDocIdsWithinApproximateRadius(float[] searchQuery, float threshold,
-      int maxCandidates) {
+      int maxCandidates, int numDocs) {
     Preconditions.checkArgument(searchQuery.length == _dimension,
         "Query dimension mismatch: expected %s, got %s", _dimension, searchQuery.length);
     Preconditions.checkArgument(maxCandidates > 0, "maxCandidates must be positive, got: %s", maxCandidates);

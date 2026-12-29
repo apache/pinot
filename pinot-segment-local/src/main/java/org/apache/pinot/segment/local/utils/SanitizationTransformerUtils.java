@@ -99,6 +99,12 @@ public class SanitizationTransformerUtils {
     SanitizationResult getResult() {
       return _result;
     }
+
+    /// Clears the result shared by the calls to [SanitizationTransformerUtils#sanitizeValue], so it no longer
+    /// references the last value.
+    public void clearResult() {
+      _result.set(null, false);
+    }
   }
 
   /// Mutable result of sanitization containing the sanitized value and whether it was modified.
@@ -124,6 +130,10 @@ public class SanitizationTransformerUtils {
     }
   }
 
+  /// Sanitizes a single-value or multi-value STRING / JSON / BYTES value. The array of a multi-value is not modified:
+  /// when an element changes, the result has a copy of it.
+  ///
+  /// Returns the result shared by all the calls for the column, or `null` when there is nothing to sanitize.
   @Nullable
   public static SanitizationResult sanitizeValue(SanitizedColumnInfo columnInfo, Object value) {
     if (value == null) {
@@ -141,6 +151,7 @@ public class SanitizationTransformerUtils {
     } else if (value instanceof Object[]) {
       // Multi-valued String / BYTES column
       Object[] values = (Object[]) value;
+      Object[] sanitizedValues = values;
       boolean isSanitized = false;
       for (int i = 0; i < values.length; i++) {
         if (values[i] instanceof byte[]) {
@@ -148,10 +159,16 @@ public class SanitizationTransformerUtils {
         } else {
           sanitizeStringValue(columnInfo, values[i].toString(), result);
         }
-        isSanitized |= result.isSanitized();
-        values[i] = result.getValue();
+        if (result.isSanitized()) {
+          if (!isSanitized) {
+            // The array can be the default value shared by all the documents without a value
+            sanitizedValues = values.clone();
+            isSanitized = true;
+          }
+          sanitizedValues[i] = result.getValue();
+        }
       }
-      result.set(values, isSanitized);
+      result.set(sanitizedValues, isSanitized);
       return result;
     }
     return null;

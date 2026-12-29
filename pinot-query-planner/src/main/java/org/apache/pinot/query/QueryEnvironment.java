@@ -64,6 +64,7 @@ import org.apache.pinot.calcite.rel.rules.PinotJoinToDynamicBroadcastRule;
 import org.apache.pinot.calcite.rel.rules.PinotRelDistributionTraitRule;
 import org.apache.pinot.calcite.rel.rules.PinotRuleUtils;
 import org.apache.pinot.calcite.rel.rules.PinotSortExchangeCopyRule;
+import org.apache.pinot.calcite.rel.rules.ReplicatedTableValidator;
 import org.apache.pinot.calcite.rex.PinotRexExecutor;
 import org.apache.pinot.calcite.rex.SearchSealer;
 import org.apache.pinot.calcite.sql.fun.PinotOperatorTable;
@@ -75,6 +76,7 @@ import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
 import org.apache.pinot.query.catalog.PinotCatalog;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.context.PhysicalPlannerContext;
 import org.apache.pinot.query.context.PlannerContext;
 import org.apache.pinot.query.context.RuleTimingPlannerListener;
@@ -503,6 +505,7 @@ public class QueryEnvironment {
         throw new RuntimeException("Failed to convert query to relational expression:\n" + sqlNode, e);
       }
       RelNode rootNode = relRoot.rel;
+      PinotTable.rejectFunctionsWithColumnNamesInLiterals(rootNode);
       try {
         // NOTE: DO NOT use converter.decorrelate(sqlNode, rootNode) because the converted type check can fail. This is
         //       probably a bug in Calcite.
@@ -555,7 +558,14 @@ public class QueryEnvironment {
       RelOptPlanner traitPlanner = plannerContext.getRelTraitPlanner();
       traitPlanner.setRoot(optimized);
       // Everything after optimization (EXPLAIN, plan node conversion, physical planning) sees plain SEARCH calls.
-      return plannerContext.getSearchSealer().unseal(traitPlanner.findBestExp());
+      optimized = plannerContext.getSearchSealer().unseal(traitPlanner.findBestExp());
+      // Only an environment with a worker manager dispatches the plan. One without, like a controller's, compiles the
+      // query for its table names, and may not have the config of the broker that runs it. The physical optimizer
+      // ignores the is_replicated hint.
+      if (_envConfig.getWorkerManager() != null && !plannerContext.isUsePhysicalOptimizer()) {
+        ReplicatedTableValidator.validate(optimized);
+      }
+      return optimized;
     } catch (Throwable e) {
       throw QueryErrorCode.QUERY_PLANNING.asException("Error optimizing query: " + e.getMessage(), e);
     }

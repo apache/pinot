@@ -31,8 +31,8 @@ import java.util.Map;
 /// NOTE: The ordering is based on the time column values of the input segments. Within a single rollup pass the
 /// ordering is exact (pre-rounding time). Across multiple passes (multi-level merges, or re-merging with late
 /// arriving data), the ordering is based on the already-rounded time of the earlier pass, so it is approximate at
-/// the granularity of the previous round bucket. Rows with identical original time values are ordered arbitrarily
-/// (the sort is not stable), so the pick among exact ties is non-deterministic, including across task retries.
+/// the granularity of the previous round bucket. Rows with identical original time values keep the order they are read
+/// from the input segments, so the value read first is picked among exact ties.
 public class FirstWithTimeValueAggregator implements ValueAggregator {
 
   @Override

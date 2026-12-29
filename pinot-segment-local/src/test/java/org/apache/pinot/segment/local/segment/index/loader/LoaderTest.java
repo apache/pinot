@@ -248,7 +248,8 @@ public class LoaderTest {
       assertEquals(dataSource.getDictionary().get(0), FieldSpec.DEFAULT_DIMENSION_NULL_VALUE_OF_TIMESTAMP);
       NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
       assertNotNull(nullValueVector, "Missing null value vector for virtual column: " + column);
-      assertEquals(nullValueVector.getNullBitmap().getCardinality(), segmentMetadata.getTotalDocs());
+      assertEquals(nullValueVector.getNullBitmap(segmentMetadata.getTotalDocs()).getCardinality(),
+          segmentMetadata.getTotalDocs());
     }
   }
 
@@ -792,8 +793,9 @@ public class LoaderTest {
     assertEquals(TextIndexUtils.getUpdatedConfigFromPropertiesFile(propertiesFile,
         new TextIndexConfigBuilder().build())
         .getDocIdTranslatorMode(), DocIdTranslatorMode.Skip);
-    assertEquals(indexSegment.getDataSource(TEXT_INDEX_COL_NAME).getTextIndex().getDocIds("*:*", null).getCardinality(),
-        indexSegment.getSegmentMetadata().getTotalDocs());
+    int numDocs = indexSegment.getSegmentMetadata().getTotalDocs();
+    assertEquals(indexSegment.getDataSource(TEXT_INDEX_COL_NAME).getTextIndex().getDocIds("*:*", null, numDocs)
+        .getCardinality(), numDocs);
   }
 
   private void constructSegmentWithVectorIndex(SegmentVersion segmentVersion)

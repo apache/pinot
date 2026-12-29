@@ -42,12 +42,19 @@ import javax.ws.rs.Path;
 import javax.ws.rs.PathParam;
 import javax.ws.rs.Produces;
 import javax.ws.rs.QueryParam;
+import javax.ws.rs.core.Context;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.pinot.common.utils.DatabaseUtils;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.controller.ControllerConf;
+import org.apache.pinot.controller.api.access.AccessType;
+import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
+import org.apache.pinot.core.auth.Actions;
+import org.apache.pinot.core.auth.Authorize;
+import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.utils.JsonUtils;
@@ -63,6 +70,9 @@ import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_K
 /// files stored under {@code controllerConf.pageCacheWarmupDataDir}. Pinot servers
 /// read these files on startup to pre‑warm the OS page cache.</p>
 ///
+/// An explicit `default.` prefix uses the same directory as an unqualified table name.
+/// When upgrading, move files from `default.events_OFFLINE/` to `events_OFFLINE/`, for example,
+/// reconciling any duplicate file names first.
 @Api(tags = Constants.PAGE_CACHE_WARMUP_TAG, authorizations = {@Authorization(value = SWAGGER_AUTHORIZATION_KEY),
     @Authorization(value = DATABASE)})
 @SwaggerDefinition(securityDefinition = @SecurityDefinition(apiKeyAuthDefinitions = {
@@ -100,21 +110,25 @@ public class PageCacheWarmupRestletResource {
   /// @param tableName           table name (no type suffix)
   /// @param tableType           table type: {@code OFFLINE} or {@code REALTIME}
   /// @param queryFileNameParam  optional custom file name
+  /// @param headers             request headers with the database context
   /// @return 200 OK with a JSON array containing SQL query strings
   /// @throws ControllerApplicationException if validation fails or the file cannot be found
   @GET
   @Path("/pagecache/queries/{tableName}")
+  @Authenticate(AccessType.READ)
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_TABLE_CONFIG)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Fetches Warmup queries for a table", notes = "Fetches Warmup queries for a table")
   public Response getWarmupQueries(
       @ApiParam(value = "Table name", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "Table type (OFFLINE | REALTIME)", required = true) @QueryParam("tableType") String tableType,
-      @ApiParam(value = "Custom query file name (optional)") @QueryParam("queryFileName") String queryFileNameParam) {
+      @ApiParam(value = "Custom query file name (optional)") @QueryParam("queryFileName") String queryFileNameParam,
+      @Context HttpHeaders headers) {
     try {
       String queryFileName = (queryFileNameParam == null || queryFileNameParam.isEmpty())
           ? DEFAULT_QUERY_FILE_NAME
           : queryFileNameParam;
-      validateInput(tableName, tableType, queryFileNameParam);
+      tableName = validateAndResolveTableName(tableName, tableType, queryFileName, headers);
       LOGGER.info("Fetching warmup queries for tableName: {}, tableType: {}", tableName, tableType);
       File tableDir = new File(_pageCacheWarmupDataDir, tableName + "_" + tableType);
       File queryFile = new File(tableDir, queryFileName);
@@ -140,7 +154,8 @@ public class PageCacheWarmupRestletResource {
     }
   }
 
-  private void validateInput(String tableName, String tableType, String queryFileName) {
+  private static String validateAndResolveTableName(String tableName, String tableType, String queryFileName,
+      HttpHeaders headers) {
     if (tableName == null || tableName.isEmpty()) {
       throw new ControllerApplicationException(LOGGER, "Table name is required", 400);
     }
@@ -151,10 +166,12 @@ public class PageCacheWarmupRestletResource {
         && (queryFileName.contains("..") || queryFileName.contains("/") || queryFileName.contains("\\"))) {
       throw new ControllerApplicationException(LOGGER, "Invalid file name", 403);
     }
+    tableName = DatabaseUtils.translateTableName(tableName, headers);
     String tableNameWithType = tableName + "_" + tableType;
     if (tableNameWithType.contains("..") || tableNameWithType.contains("/") || tableNameWithType.contains("\\")) {
       throw new ControllerApplicationException(LOGGER, "Invalid table name with type", 403);
     }
+    return tableName;
   }
 
   /// Stores (or overwrites) the warm‑up query file for the given table and type.
@@ -170,11 +187,14 @@ public class PageCacheWarmupRestletResource {
   /// @param tableName           table name
   /// @param tableType           table type: {@code OFFLINE} or {@code REALTIME}
   /// @param queryFileNameParam  optional custom file name
+  /// @param headers             request headers with the database context
   /// @param requestString       JSON array containing SQL queries
   /// @return 200 OK with a human‑readable confirmation message
   /// @throws ControllerApplicationException if validation fails or the file cannot be written
   @POST
   @Path("/pagecache/queries/{tableName}")
+  @Authenticate(AccessType.CREATE)
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.UPDATE_TABLE_CONFIG)
   @Consumes(MediaType.APPLICATION_JSON)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Stores warmup queries for a table",
@@ -183,13 +203,12 @@ public class PageCacheWarmupRestletResource {
       @ApiParam(value = "Table name", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "Table type (OFFLINE | REALTIME)", required = true) @QueryParam("tableType") String tableType,
       @ApiParam(value = "Custom query file name (optional)") @QueryParam("queryFileName") String queryFileNameParam,
-      String requestString) {
-
+      @Context HttpHeaders headers, String requestString) {
     try {
       String queryFileName = (queryFileNameParam == null || queryFileNameParam.isEmpty())
           ? DEFAULT_QUERY_FILE_NAME
           : queryFileNameParam;
-      validateInput(tableName, tableType, queryFileName);
+      tableName = validateAndResolveTableName(tableName, tableType, queryFileName, headers);
       List<String> queries = JsonUtils.stringToObject(requestString, new TypeReference<>() { });
       if (queries == null || queries.isEmpty()) {
         throw new ControllerApplicationException(LOGGER, "Queries list cannot be empty", 400);
@@ -251,22 +270,26 @@ public class PageCacheWarmupRestletResource {
   /// @param tableName           table name
   /// @param tableType           table type: {@code OFFLINE} or {@code REALTIME}
   /// @param queryFileNameParam  optional custom file name
+  /// @param headers             request headers with the database context
   /// @return 200 OK with a confirmation message (even if the file did not exist)
   /// @throws ControllerApplicationException on unexpected I/O errors
   @DELETE
   @Path("/pagecache/queries/{tableName}")
+  @Authenticate(AccessType.DELETE)
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.UPDATE_TABLE_CONFIG)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Deletes Warmup queries for a table",
       notes = "Deletes Warmup queries for a specific table and table type")
   public Response deleteWarmupQueries(
       @ApiParam(value = "Table name", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "Table type (OFFLINE | REALTIME)", required = true) @QueryParam("tableType") String tableType,
-      @ApiParam(value = "Custom query file name (optional)") @QueryParam("queryFileName") String queryFileNameParam) {
+      @ApiParam(value = "Custom query file name (optional)") @QueryParam("queryFileName") String queryFileNameParam,
+      @Context HttpHeaders headers) {
     try {
       String queryFileName = (queryFileNameParam == null || queryFileNameParam.isEmpty())
           ? DEFAULT_QUERY_FILE_NAME
           : queryFileNameParam;
-      validateInput(tableName, tableType, queryFileName);
+      tableName = validateAndResolveTableName(tableName, tableType, queryFileName, headers);
 
       LOGGER.info("Deleting warmup queries for tableName: {}, tableType: {}", tableName, tableType);
       File tableDir = new File(_pageCacheWarmupDataDir, tableName + "_" + tableType);
@@ -281,6 +304,8 @@ public class PageCacheWarmupRestletResource {
           + " and file: %s", tableName, tableType, queryFileName);
       LOGGER.info(responseString);
       return Response.ok(responseString).build();
+    } catch (ControllerApplicationException e) {
+      throw e;
     } catch (Exception e) {
       LOGGER.error("Unexpected error occurred while deleting warmup queries for tableName: {}, tableType: {}",
           tableName, tableType, e);
