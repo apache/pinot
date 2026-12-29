@@ -650,9 +650,15 @@ public class QueryDispatcher implements PinotClusterConfigChangeListener {
         for (Worker.ExplainResponse response : responses) {
           if (response.containsMetadata(ServerResponseStatus.STATUS_ERROR)) {
             cancel(requestId, servers);
-            throw new RuntimeException(
+            String errorMsg =
                 String.format("Unable to explain query plan for request: %d on server: %s, ERROR: %s", requestId,
-                    serverInstance, response.getMetadataOrDefault(ServerResponseStatus.STATUS_ERROR, "null")));
+                    serverInstance, response.getMetadataOrDefault(ServerResponseStatus.STATUS_ERROR, "null"));
+            String errorCode = response.getMetadataMap()
+                .get(CommonConstants.Explain.Response.ServerResponseStatus.STATUS_ERROR_CODE);
+            if (errorCode != null) {
+              throw QueryErrorCode.fromErrorCode(Integer.parseInt(errorCode)).asException(errorMsg);
+            }
+            throw new RuntimeException(errorMsg);
           }
           for (Worker.StagePlan stagePlan : response.getStagePlanList()) {
             try {

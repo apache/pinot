@@ -21,11 +21,14 @@ package org.apache.pinot.integration.tests;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.pinot.broker.broker.helix.BaseBrokerStarter;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.integration.tests.SharedHybridClusterIntegrationTestSuite.HybridScenarioLease;
+import org.apache.pinot.spi.config.table.QueryConfig;
+import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.QueryErrorCode;
@@ -344,6 +347,91 @@ public class HybridClusterIntegrationTest extends SharedHybridClusterIntegration
     // dropResults=true - resultTable must be in the response (it is a query plan)
     jsonNode = postQueryWithOptions(query, "dropResults=true");
     Assert.assertTrue(jsonNode.has(resultTag));
+  }
+
+  @Test(dataProvider = "useBothQueryEngines")
+  public void testGroovyInTextFilterNeedsBothTablesOptIn(boolean useMultiStageQueryEngine)
+      throws Exception {
+    setUseMultiStageQueryEngine(useMultiStageQueryEngine);
+    String aggregation = "SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum, '', "
+        + "'GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'') = 42', '$1') FROM ";
+    String hybridQuery = aggregation + getTableName();
+    String offlineQuery = aggregation + TableNameBuilder.OFFLINE.tableNameWithType(getTableName());
+    String realtimeQuery = aggregation + TableNameBuilder.REALTIME.tableNameWithType(getTableName());
+    String expectedRows = postQuery("SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum) FROM " + getTableName())
+        .get("resultTable").get("rows").toString();
+    // Both tables allow Groovy in this cluster
+    assertEquals(postQuery(hybridQuery).get("resultTable").get("rows").toString(), expectedRows);
+
+    TableConfig realtimeTableConfig = getRealtimeTableConfig();
+    QueryConfig queryConfig = realtimeTableConfig.getQueryConfig();
+    try {
+      updateQueryConfig(realtimeTableConfig, null);
+      TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(realtimeQuery)), 100L, 60_000L,
+          "Realtime table config change did not refuse Groovy in the text filter", null);
+      assertNoError(postQuery(offlineQuery));
+      TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(hybridQuery)), 100L, 60_000L,
+          "Hybrid query was not refused although only the offline table allows Groovy", null);
+    } finally {
+      updateQueryConfig(realtimeTableConfig, queryConfig);
+    }
+    TestUtils.waitForCondition(() -> postQuery(hybridQuery).get("exceptions").isEmpty(), 100L, 60_000L,
+        "Hybrid query kept failing after both tables allowed Groovy", null);
+    assertEquals(postQuery(hybridQuery).get("resultTable").get("rows").toString(), expectedRows);
+  }
+
+  @Test
+  public void testGroovyInTextFilterWithOverrideOnOneTable()
+      throws Exception {
+    String groovySketch = "DISTINCT_COUNT_THETA_SKETCH(FlightNum, '', "
+        + "'GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'') = 42', '$1')";
+    String emptySketch = "DISTINCT_COUNT_THETA_SKETCH(FlightNum, '', 'FlightNum < 0', '$1')";
+    String query = "SELECT " + groovySketch + " FROM ";
+    String hybridQuery = query + getTableName();
+    String offlineQuery = query + TableNameBuilder.OFFLINE.tableNameWithType(getTableName());
+    String realtimeQuery = query + TableNameBuilder.REALTIME.tableNameWithType(getTableName());
+
+    TableConfig offlineTableConfig = getOfflineTableConfig();
+    TableConfig realtimeTableConfig = getRealtimeTableConfig();
+    QueryConfig offlineQueryConfig = offlineTableConfig.getQueryConfig();
+    QueryConfig realtimeQueryConfig = realtimeTableConfig.getQueryConfig();
+    try {
+      updateQueryConfig(realtimeTableConfig, null);
+      updateQueryConfig(offlineTableConfig,
+          new QueryConfig(null, null, null, Map.of(groovySketch, emptySketch), null, null));
+      TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(realtimeQuery)), 100L, 60_000L,
+          "Realtime table config change did not refuse Groovy in the text filter", null);
+      TestUtils.waitForCondition(() -> {
+        JsonNode response = postQuery(offlineQuery);
+        return response.get("exceptions").isEmpty()
+            && response.get("resultTable").get("rows").get(0).get(0).asLong() == 0;
+      }, 100L, 60_000L, "Offline table config change did not replace the text filter", null);
+      // Neither table allows Groovy, and only the offline table replaces the text filter
+      TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(hybridQuery)), 100L, 60_000L,
+          "Hybrid query was not refused although the realtime table does not allow Groovy", null);
+    } finally {
+      try {
+        updateQueryConfig(offlineTableConfig, offlineQueryConfig);
+      } finally {
+        updateQueryConfig(realtimeTableConfig, realtimeQueryConfig);
+      }
+    }
+    TestUtils.waitForCondition(() -> postQuery(hybridQuery).get("exceptions").isEmpty(), 100L, 60_000L,
+        "Hybrid query kept failing after both tables allowed Groovy", null);
+  }
+
+  private static boolean isRefusedWithoutRows(JsonNode response) {
+    JsonNode exceptions = response.get("exceptions");
+    return exceptions.size() == 1
+        && exceptions.get(0).get("errorCode").asInt() == QueryErrorCode.QUERY_VALIDATION.getId()
+        && exceptions.get(0).get("message").asText().contains("Groovy is not allowed in the text filters")
+        && !response.has("resultTable") && response.get("numRowsResultSet").asInt() == 0;
+  }
+
+  private void updateQueryConfig(TableConfig tableConfig, @Nullable QueryConfig queryConfig)
+      throws Exception {
+    tableConfig.setQueryConfig(queryConfig);
+    updateTableConfig(tableConfig);
   }
 
   @Test(dataProvider = "useBothQueryEngines")

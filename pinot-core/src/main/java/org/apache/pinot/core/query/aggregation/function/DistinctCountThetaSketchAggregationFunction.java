@@ -43,6 +43,7 @@ import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluatorProvider;
@@ -93,6 +94,7 @@ public class DistinctCountThetaSketchAggregationFunction
   private final boolean _includeDefaultSketch;
   private final List<FilterEvaluator> _filterEvaluators;
   private final ExpressionContext _postAggregationExpression;
+  private final boolean _groovyInTextFilters;
   private final UpdatableThetaSketchBuilder _updateSketchBuilder = new UpdatableThetaSketchBuilder();
   private int _nominalEntries = ThetaUtil.DEFAULT_NOMINAL_ENTRIES;
   protected final ThetaSetOperationBuilder _setOperationBuilder = new ThetaSetOperationBuilder();
@@ -128,6 +130,7 @@ public class DistinctCountThetaSketchAggregationFunction
       _includeDefaultSketch = true;
       _filterEvaluators = List.of();
       _postAggregationExpression = ExpressionContext.forIdentifier(DEFAULT_SKETCH_IDENTIFIER);
+      _groovyInTextFilters = false;
     } else {
       // Union with post-aggregation
 
@@ -139,6 +142,7 @@ public class DistinctCountThetaSketchAggregationFunction
 
       // Process the filter expressions
       _filterEvaluators = new ArrayList<>(numArguments - 3);
+      boolean groovyInTextFilters = false;
       for (int i = 2; i < numArguments - 1; i++) {
         ExpressionContext filterExpression = arguments.get(i);
         Preconditions.checkArgument(filterExpression.getType() == ExpressionContext.Type.LITERAL,
@@ -149,9 +153,10 @@ public class DistinctCountThetaSketchAggregationFunction
         Preconditions.checkArgument(!filter.isConstant(), "Filter must not be constant: %s", filter);
         // NOTE: Collect expressions before constructing the FilterInfo so that expressionIndexMap always include the
         //       expressions in the filter.
-        collectExpressions(filter, _inputExpressions, expressionIndexMap);
+        groovyInTextFilters |= collectExpressions(filter, _inputExpressions, expressionIndexMap);
         _filterEvaluators.add(getFilterEvaluator(filter, expressionIndexMap));
       }
+      _groovyInTextFilters = groovyInTextFilters;
 
       // Process the post-aggregation expression
       ExpressionContext postAggregationExpression = arguments.get(numArguments - 1);
@@ -174,6 +179,12 @@ public class DistinctCountThetaSketchAggregationFunction
   @Override
   public List<ExpressionContext> getInputExpressions() {
     return _inputExpressions;
+  }
+
+  /// Returns whether any text filter argument calls Groovy, see
+  /// [AggregationFunctionUtils#hasGroovyInTextFilters(AggregationFunction\[\])].
+  public boolean hasGroovyInTextFilters() {
+    return _groovyInTextFilters;
   }
 
   @Override
@@ -1446,19 +1457,28 @@ public class DistinctCountThetaSketchAggregationFunction
     return (ThetaSketchAccumulator) result;
   }
 
-  /// Helper method to collect expressions in the filter.
-  private static void collectExpressions(FilterContext filter, List<ExpressionContext> expressions,
+  private static boolean containsGroovy(ExpressionContext expression) {
+    FunctionContext function = expression.getFunction();
+    return function != null && (RequestUtils.isGroovyFunction(function.getFunctionName())
+        || function.getArguments().stream().anyMatch(argument -> containsGroovy(argument)));
+  }
+
+  /// Helper method to collect expressions in the filter. Returns whether any of them calls Groovy.
+  private static boolean collectExpressions(FilterContext filter, List<ExpressionContext> expressions,
       Map<ExpressionContext, Integer> expressionIndexMap) {
     List<FilterContext> children = filter.getChildren();
     if (children != null) {
+      boolean containsGroovy = false;
       for (FilterContext child : children) {
-        collectExpressions(child, expressions, expressionIndexMap);
+        containsGroovy |= collectExpressions(child, expressions, expressionIndexMap);
       }
+      return containsGroovy;
     } else {
       ExpressionContext expression = filter.getPredicate().getLhs();
       if (expressionIndexMap.putIfAbsent(expression, expressions.size()) == null) {
         expressions.add(expression);
       }
+      return containsGroovy(expression);
     }
   }
 

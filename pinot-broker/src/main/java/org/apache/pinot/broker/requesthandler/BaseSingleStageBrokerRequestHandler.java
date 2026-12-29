@@ -29,6 +29,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletionService;
@@ -93,6 +94,7 @@ import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.common.utils.request.RequestUtils.CrossTableFunction;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.reduce.BaseGapfillProcessor;
 import org.apache.pinot.core.query.reduce.GapfillProcessorFactory;
@@ -973,6 +975,17 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // calculation was successful or not.
     offlineBrokerRequest = routeInfo.getOfflineBrokerRequest();
     realtimeBrokerRequest = routeInfo.getRealtimeBrokerRequest();
+
+    if (offlineBrokerRequest != null && realtimeBrokerRequest != null) {
+      try {
+        validateHybridGroovyTextFilters(offlineBrokerRequest, offlineTableQueryConfig, realtimeBrokerRequest,
+            realtimeTableQueryConfig, Objects.equals(offlineOverrides, realtimeOverrides));
+      } catch (Exception e) {
+        requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+        _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+        return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, e.getMessage());
+      }
+    }
 
     List<QueryProcessingException> errorMsgs = new ArrayList<>();
 
@@ -2382,7 +2395,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (function == null) {
       return;
     }
-    if (function.getOperator().equals("groovy")) {
+    if (RequestUtils.isGroovyFunction(function.getOperator())) {
       if (policy._disabledReason != null) {
         throw new BadQueryRequestException(policy._disabledReason);
       }
@@ -2394,6 +2407,52 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     for (Expression operandExpression : function.getOperands()) {
       validateGroovyScript(operandExpression, policy, subqueries);
     }
+  }
+
+  /// Rejects Groovy in aggregation text filters when only one side of a hybrid query could run: only one side allows
+  /// it, or different expression overrides leave it on only one side. The servers of the other side would refuse the
+  /// query, and the response would be partial. The servers apply the setting in all other cases.
+  private static void validateHybridGroovyTextFilters(BrokerRequest offlineBrokerRequest,
+      @Nullable QueryConfig offlineQueryConfig, BrokerRequest realtimeBrokerRequest,
+      @Nullable QueryConfig realtimeQueryConfig, boolean sameExpressionOverrides) {
+    boolean offlineAllowsGroovy = allowsGroovyInTextFilters(offlineQueryConfig);
+    boolean realtimeAllowsGroovy = allowsGroovyInTextFilters(realtimeQueryConfig);
+    if (offlineAllowsGroovy == realtimeAllowsGroovy && sameExpressionOverrides) {
+      return;
+    }
+    if (!offlineAllowsGroovy) {
+      rejectGroovyInTextFilters(offlineBrokerRequest);
+    }
+    if (!realtimeAllowsGroovy) {
+      rejectGroovyInTextFilters(realtimeBrokerRequest);
+    }
+  }
+
+  /// Rejects a materialized view split when a table in it does not allow the Groovy in its text filters, because the
+  /// response would be partial. The query then runs on the base table alone.
+  private void validateSplitGroovyTextFilters(BrokerRequest... brokerRequests) {
+    for (BrokerRequest brokerRequest : brokerRequests) {
+      if (brokerRequest != null) {
+        String tableNameWithType = brokerRequest.getPinotQuery().getDataSource().getTableName();
+        TableConfig tableConfig = _tableCache.getTableConfig(tableNameWithType);
+        if (tableConfig == null || !allowsGroovyInTextFilters(tableConfig.getQueryConfig())) {
+          rejectGroovyInTextFilters(brokerRequest);
+        }
+      }
+    }
+  }
+
+  private static void rejectGroovyInTextFilters(BrokerRequest brokerRequest) {
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(brokerRequest.getPinotQuery());
+    if (AggregationFunctionUtils.hasGroovyInTextFilters(queryContext.getAggregationFunctions())) {
+      throw new BadQueryRequestException(
+          "Groovy is not allowed in the text filters of aggregations on table: " + queryContext.getTableName()
+              + " because its query config does not set 'disableGroovy' to false");
+    }
+  }
+
+  private static boolean allowsGroovyInTextFilters(@Nullable QueryConfig queryConfig) {
+    return queryConfig != null && Boolean.FALSE.equals(queryConfig.getDisableGroovy());
   }
 
   private static void groovySecureAnalysis(Function function) {
@@ -3194,6 +3253,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     BrokerRequest viewBrokerRequest = CalciteSqlCompiler.convertToBrokerRequest(viewQueryWithTimeFilter);
     authorizeRewrittenLookups.accept(
         new BrokerRequest[]{baseOfflineBrokerRequest, baseRealtimeBrokerRequest, viewBrokerRequest});
+    validateSplitGroovyTextFilters(baseOfflineBrokerRequest, baseRealtimeBrokerRequest, viewBrokerRequest);
     TableRouteInfo viewRouteInfo = routeProvider.getTableRouteInfo(viewTableNameWithType, _tableCache, routingManager);
     /// The MV table can disappear between compile (broker MV cache) and execute (route lookup)
     /// — operator dropped it, controller mid-state-transition, etc.  Treat missing-route the

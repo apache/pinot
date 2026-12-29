@@ -293,7 +293,7 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
       if (errorBlock != null) {
         terminateAndClearResultsBlocks();
         checkTerminateException();
-        throw new RuntimeException("Received error block: " + errorBlock.getErrorMessages());
+        throw errorBlock.getMainErrorCode().asException("Received error block: " + errorBlock.getErrorMessages());
       }
       if (resultsBlock == LAST_RESULTS_BLOCK) {
         _terminated = true;

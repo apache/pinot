@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -70,6 +71,7 @@ import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.accounting.ThreadAccountantUtils;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.executor.ExecutorServiceUtils;
 import org.apache.pinot.spi.executor.MetricsExecutor;
 import org.apache.pinot.spi.query.QueryExecutionContext;
@@ -405,10 +407,15 @@ public class QueryServer extends PinotQueryWorkerGrpc.PinotQueryWorkerImplBase {
             long requestId = Long.parseLong(reqMetadata.get(MetadataKeys.REQUEST_ID));
             LOGGER.error("Caught exception while submitting request: {}", requestId, error);
             String errorMsg = "Caught exception while submitting request: " + error.getMessage();
+            Worker.ExplainResponse.Builder builder = Worker.ExplainResponse.newBuilder()
+                .putMetadata(CommonConstants.Explain.Response.ServerResponseStatus.STATUS_ERROR, errorMsg);
+            Throwable cause = error instanceof CompletionException ? error.getCause() : error;
+            if (cause instanceof QueryException queryException) {
+              builder.putMetadata(CommonConstants.Explain.Response.ServerResponseStatus.STATUS_ERROR_CODE,
+                  Integer.toString(queryException.getErrorCode().getId()));
+            }
             synchronized (responseObserver) {
-              responseObserver.onNext(Worker.ExplainResponse.newBuilder()
-                  .putMetadata(CommonConstants.Explain.Response.ServerResponseStatus.STATUS_ERROR, errorMsg)
-                  .build());
+              responseObserver.onNext(builder.build());
               responseObserver.onCompleted();
             }
           } else {
