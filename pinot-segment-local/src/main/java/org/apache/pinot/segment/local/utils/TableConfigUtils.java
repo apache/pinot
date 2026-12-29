@@ -35,6 +35,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 import org.apache.commons.collections4.CollectionUtils;
@@ -211,53 +212,49 @@ public final class TableConfigUtils {
     if (!_disableGroovy) {
       return;
     }
+    UnaryOperator<String> templateResolver = ConfigUtils.newTemplateResolver();
     IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
     if (ingestionConfig != null) {
       FilterConfig filterConfig = ingestionConfig.getFilterConfig();
-      if (filterConfig != null && isGroovy(filterConfig.getFilterFunction())) {
+      if (filterConfig != null && isGroovy(filterConfig.getFilterFunction(), templateResolver)) {
         throw new IllegalStateException(
             "Groovy filter functions are disabled for table config. Found '" + filterConfig.getFilterFunction() + "'");
       }
-      rejectGroovyTransforms(ingestionConfig.getTransformConfigs(),
+      rejectGroovyTransforms(ingestionConfig.getTransformConfigs(), "transformConfigs", templateResolver,
           "Groovy transform functions are disabled for table config. Found '%s' for column '%s'");
-      if (ingestionConfig.getEnrichmentConfigs() != null) {
-        ingestionConfig.getEnrichmentConfigs().forEach(TableConfigUtils::rejectGroovyEnrichment);
+      List<EnrichmentConfig> enrichmentConfigs = ingestionConfig.getEnrichmentConfigs();
+      if (enrichmentConfigs != null) {
+        for (EnrichmentConfig enrichmentConfig : enrichmentConfigs) {
+          Preconditions.checkArgument(enrichmentConfig != null, "enrichmentConfigs must not contain a null entry");
+          String enricherType = enrichmentConfig.getEnricherType();
+          if (enricherType != null && CustomFunctionEnricherFactory.TYPE.equals(templateResolver.apply(enricherType))) {
+            CustomFunctionEnricherFactory.rejectGroovy(enrichmentConfig.getProperties(), templateResolver);
+          }
+        }
       }
     }
     UpsertConfig upsertConfig = tableConfig.getUpsertConfig();
     if (upsertConfig != null) {
-      rejectGroovyTransforms(upsertConfig.getPostPartialUpsertTransformConfigs(),
+      rejectGroovyTransforms(upsertConfig.getPostPartialUpsertTransformConfigs(), "postPartialUpsertTransformConfigs",
+          templateResolver,
           "Groovy transform functions are disabled. Found '%s' for column '%s' in postPartialUpsertTransformConfigs");
     }
   }
 
-  private static void rejectGroovyTransforms(@Nullable List<TransformConfig> transformConfigs, String errorFormat) {
+  private static void rejectGroovyTransforms(@Nullable List<TransformConfig> transformConfigs, String listName,
+      UnaryOperator<String> templateResolver, String errorFormat) {
     if (transformConfigs == null) {
       return;
     }
     for (TransformConfig transformConfig : transformConfigs) {
-      Preconditions.checkState(!isGroovy(transformConfig.getTransformFunction()), errorFormat,
+      Preconditions.checkArgument(transformConfig != null, "%s must not contain a null entry", listName);
+      Preconditions.checkState(!isGroovy(transformConfig.getTransformFunction(), templateResolver), errorFormat,
           transformConfig.getTransformFunction(), transformConfig.getColumnName());
     }
   }
 
-  private static void rejectGroovyEnrichment(EnrichmentConfig enrichmentConfig) {
-    JsonNode properties = enrichmentConfig.getProperties();
-    String enricherType = resolveTemplate(enrichmentConfig.getEnricherType());
-    if (properties == null || !CustomFunctionEnricherFactory.TYPE.equals(enricherType)) {
-      return;
-    }
-    for (JsonNode function : properties.path("fieldToFunctionMap")) {
-      Preconditions.checkArgument(!isGroovy(function.textValue()), "Groovy expression is not allowed for enrichment");
-    }
-  }
-
-  private static boolean isGroovy(@Nullable String expression) {
-    return expression != null && FunctionEvaluatorFactory.isGroovyExpression(resolveTemplate(expression));
-  }
-
-  private static String resolveTemplate(String value) {
-    return ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(new FilterConfig(value)).getFilterFunction();
+  private static boolean isGroovy(@Nullable String expression, UnaryOperator<String> templateResolver) {
+    return expression != null && FunctionEvaluatorFactory.isGroovyExpression(templateResolver.apply(expression));
   }
 
   private static void validateEffectiveTableConfig(TableConfig tableConfig, Schema schema,

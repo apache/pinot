@@ -24,6 +24,7 @@ import com.google.common.base.Throwables;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
@@ -5520,20 +5521,59 @@ public class TableConfigUtilsTest {
     }
   }
 
+  @Test
+  public void testNullTransformAndEnrichmentEntriesAreRejected() {
+    IngestionConfig transform = new IngestionConfig();
+    transform.setTransformConfigs(Collections.singletonList(null));
+    IngestionConfig enrichment = new IngestionConfig();
+    enrichment.setEnrichmentConfigs(Collections.singletonList(null));
+    IngestionConfig function = new IngestionConfig();
+    function.setEnrichmentConfigs(List.of(new EnrichmentConfig("generateColumn",
+        JsonUtils.newObjectNode().set("fieldToFunctionMap", JsonUtils.newObjectNode().putNull("total")), false)));
+    TableConfig upsert = buildPostPartialUpsertTransformTableConfig(getStreamConfigs(), "total");
+    upsert.getUpsertConfig().setPostPartialUpsertTransformConfigs(Collections.singletonList(null));
+    Map<String, TableConfig> tableConfigs = Map.of(
+        "transformConfigs", new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+            .setIngestionConfig(transform).build(),
+        "enrichmentConfigs", new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+            .setIngestionConfig(enrichment).build(),
+        "fieldToFunctionMap", new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+            .setIngestionConfig(function).build(),
+        "postPartialUpsertTransformConfigs", upsert);
+    Schema schema = groovyTableSchema();
+    TableConfigUtils.setDisableGroovy(true);
+    try {
+      tableConfigs.forEach((list, tableConfig) -> {
+        for (EnumSet<ValidationType> skipTypes : List.of(EnumSet.noneOf(ValidationType.class),
+            EnumSet.of(ValidationType.ALL))) {
+          assertThatThrownBy(() -> TableConfigUtils.validate(tableConfig, schema, skipTypes))
+              .isInstanceOf(IllegalArgumentException.class).hasMessage(list + " must not contain a null entry");
+        }
+      });
+    } finally {
+      TableConfigUtils.setDisableGroovy(false);
+    }
+  }
+
   /// The Groovy check must not bring back enricher validation that the caller asked to skip.
   @Test
   public void testDisabledGroovyKeepsOtherEnricherValidationSkippable() {
-    IngestionConfig ingestionConfig = new IngestionConfig();
-    ingestionConfig.setEnrichmentConfigs(List.of(new EnrichmentConfig("unknownEnricher", null, true)));
-    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
-        .setIngestionConfig(ingestionConfig).build();
+    Map<EnrichmentConfig, String> errors = Map.of(
+        new EnrichmentConfig("unknownEnricher", null, true), "No record enricher found for type: unknownEnricher",
+        new EnrichmentConfig("generateColumn", JsonUtils.newObjectNode().put("fieldToFunctionMap", "not a map"), true),
+        "Failed to parse custom function enricher config");
     Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
         .addSingleValueDimension("pk", DataType.STRING).build();
     TableConfigUtils.setDisableGroovy(true);
     try {
-      TableConfigUtils.validate(tableConfig, schema, EnumSet.of(ValidationType.ALL));
-      assertThatThrownBy(() -> TableConfigUtils.validate(tableConfig, schema))
-          .hasMessageContaining("No record enricher found for type: unknownEnricher");
+      errors.forEach((enrichmentConfig, error) -> {
+        IngestionConfig ingestionConfig = new IngestionConfig();
+        ingestionConfig.setEnrichmentConfigs(List.of(enrichmentConfig));
+        TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+            .setIngestionConfig(ingestionConfig).build();
+        TableConfigUtils.validate(tableConfig, schema, EnumSet.of(ValidationType.ALL));
+        assertThatThrownBy(() -> TableConfigUtils.validate(tableConfig, schema)).hasMessageContaining(error);
+      });
     } finally {
       TableConfigUtils.setDisableGroovy(false);
     }

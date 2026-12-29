@@ -20,7 +20,10 @@ package org.apache.pinot.segment.local.recordtransformer.enricher.function;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.google.auto.service.AutoService;
+import com.google.common.base.Preconditions;
 import java.io.IOException;
+import java.util.function.UnaryOperator;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.evaluator.FunctionEvaluatorFactory;
 import org.apache.pinot.spi.recordtransformer.enricher.RecordEnricher;
 import org.apache.pinot.spi.recordtransformer.enricher.RecordEnricherFactory;
@@ -48,16 +51,36 @@ public class CustomFunctionEnricherFactory implements RecordEnricherFactory {
     CustomFunctionEnricherConfig config;
     try {
       config = JsonUtils.jsonNodeToObject(enricherProps, CustomFunctionEnricherConfig.class);
-      if (!validationConfig.isGroovyDisabled()) {
-        return;
-      }
-      for (String function : config.getFieldToFunctionMap().values()) {
-        if (FunctionEvaluatorFactory.isGroovyExpression(function)) {
-          throw new IllegalArgumentException("Groovy expression is not allowed for enrichment");
-        }
-      }
     } catch (IOException e) {
       throw new IllegalArgumentException("Failed to parse custom function enricher config", e);
+    }
+    if (validationConfig.isGroovyDisabled()) {
+      rejectGroovy(config, UnaryOperator.identity());
+    }
+  }
+
+  /// Rejects Groovy and null functions, and validates nothing else. Properties without a function map pass, also when
+  /// they can't be parsed, because no enricher can be created from them.
+  public static void rejectGroovy(@Nullable JsonNode enricherProps, UnaryOperator<String> templateResolver) {
+    if (enricherProps == null) {
+      return;
+    }
+    CustomFunctionEnricherConfig config;
+    try {
+      config = JsonUtils.jsonNodeToObject(enricherProps, CustomFunctionEnricherConfig.class);
+    } catch (IOException e) {
+      return;
+    }
+    if (config != null && config.getFieldToFunctionMap() != null) {
+      rejectGroovy(config, templateResolver);
+    }
+  }
+
+  private static void rejectGroovy(CustomFunctionEnricherConfig config, UnaryOperator<String> templateResolver) {
+    for (String function : config.getFieldToFunctionMap().values()) {
+      Preconditions.checkArgument(function != null, "fieldToFunctionMap must not contain a null entry");
+      Preconditions.checkArgument(!FunctionEvaluatorFactory.isGroovyExpression(templateResolver.apply(function)),
+          "Groovy expression is not allowed for enrichment");
     }
   }
 }

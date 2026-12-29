@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 import org.apache.pinot.spi.config.table.IndexingConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.stream.OffsetCriteria;
@@ -33,6 +34,8 @@ import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -120,6 +123,31 @@ public class ConfigUtilsTest {
 
     assertEquals(resolvedConfig.getStreamConfigs().get("escaped"), "${file:fallback}");
     assertEquals(resolvedConfig.getStreamConfigs().get("unescaped"), "fallback");
+  }
+
+  @Test
+  public void testTemplateResolver() {
+    String key = "ConfigUtilsTest.templateResolver";
+    String template = "${" + key + ":fallback}";
+    UnaryOperator<String> resolver = ConfigUtils.newTemplateResolver();
+    try {
+      for (String literal : List.of("", "literal", "prefix" + template, template + "suffix", "$" + key)) {
+        assertThat(resolver.apply(literal)).isEqualTo(literal);
+      }
+      assertThat(resolver.apply("$" + template)).isEqualTo(template);
+
+      // Literals and escaped templates have not read the variables yet. The first template reads them once.
+      System.setProperty(key, "first");
+      assertThat(resolver.apply(template)).isEqualTo("first");
+      System.setProperty(key, "second");
+      assertThat(resolver.apply(template)).isEqualTo("first");
+      assertThat(ConfigUtils.newTemplateResolver().apply(template)).isEqualTo("second");
+    } finally {
+      System.clearProperty(key);
+    }
+    assertThat(ConfigUtils.newTemplateResolver().apply(template)).isEqualTo("fallback");
+    assertThatThrownBy(() -> ConfigUtils.newTemplateResolver().apply("${" + key + "}"))
+        .hasMessage("Missing environment Variable: " + key);
   }
 
   private void testIndexingWithConfig(Map<String, String> configOverride) {
