@@ -2818,6 +2818,9 @@ public class CommonConstants {
     public static class Response {
       public static class ServerResponseStatus {
         public static final String STATUS_ERROR = "ERROR";
+        /// Id of the `QueryErrorCode` that goes with [#STATUS_ERROR]. Absent when the error has no code, or when the
+        /// server runs a version that does not send it.
+        public static final String STATUS_ERROR_CODE = "ERROR_CODE";
         public static final String STATUS_OK = "OK";
       }
     }

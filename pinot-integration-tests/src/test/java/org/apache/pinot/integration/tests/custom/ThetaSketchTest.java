@@ -37,10 +37,12 @@ import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 
 
@@ -555,9 +557,18 @@ public class ThetaSketchTest extends CustomDataQueryClusterIntegrationTest {
 
   private void assertGroovyTextFilterRefused(String query)
       throws Exception {
-    String exceptions = postQuery(query).get("exceptions").toString();
-    for (String part : List.of("Groovy is not allowed in the text filters", getTableName(), "disableGroovy")) {
-      assertTrue(exceptions.contains(part), exceptions);
+    for (String sql : List.of(query, "SET explainAskingServers=true; EXPLAIN PLAN FOR " + query)) {
+      JsonNode exceptions = postQuery(sql).get("exceptions");
+      assertFalse(exceptions.isEmpty(), sql);
+      // Each server can report the error
+      for (JsonNode exception : exceptions) {
+        assertEquals(exception.get("errorCode").asInt(), QueryErrorCode.QUERY_VALIDATION.getId(),
+            exceptions.toString());
+        String message = exception.get("message").asText();
+        for (String part : List.of("Groovy is not allowed in the text filters", getTableName(), "disableGroovy")) {
+          assertTrue(message.contains(part), message);
+        }
+      }
     }
   }
 

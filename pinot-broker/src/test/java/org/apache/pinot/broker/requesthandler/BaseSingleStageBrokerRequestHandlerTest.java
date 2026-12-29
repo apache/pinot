@@ -569,12 +569,13 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
   private BaseSingleStageBrokerRequestHandler createHybridHandlerWithTimeBoundary(
       AtomicReference<TableRouteInfo> capturedRouteInfo, PinotConfiguration config) {
-    return createHybridHandlerWithTimeBoundary(capturedRouteInfo, config, null, null);
+    return createHybridHandlerWithTimeBoundary(capturedRouteInfo, config, null, null, null);
   }
 
   private BaseSingleStageBrokerRequestHandler createHybridHandlerWithTimeBoundary(
       AtomicReference<TableRouteInfo> capturedRouteInfo, PinotConfiguration config,
-      @Nullable QueryConfig offlineQueryConfig, @Nullable QueryConfig realtimeQueryConfig) {
+      @Nullable QueryConfig offlineQueryConfig, @Nullable QueryConfig realtimeQueryConfig,
+      @Nullable Map<Expression, Expression> offlineOverrides) {
     String offlineTableName = "myTable_OFFLINE";
     String realtimeTableName = "myTable_REALTIME";
 
@@ -597,6 +598,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     when(realtimeTableCfg.getQueryConfig()).thenReturn(realtimeQueryConfig);
     when(tableCache.getTableConfig(offlineTableName)).thenReturn(offlineTableCfg);
     when(tableCache.getTableConfig(realtimeTableName)).thenReturn(realtimeTableCfg);
+    when(tableCache.getExpressionOverrideMap(offlineTableName)).thenReturn(offlineOverrides);
+    when(tableCache.getExpressionOverrideMap(realtimeTableName)).thenReturn(null);
 
     BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
     when(routingManager.routingExists(offlineTableName)).thenReturn(true);
@@ -828,9 +831,47 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     BaseSingleStageBrokerRequestHandler handler =
         createHybridHandlerWithTimeBoundary(capturedRouteInfo, new PinotConfiguration(),
             new QueryConfig(null, offlineDisableGroovy, null, null, null, null),
-            new QueryConfig(null, realtimeDisableGroovy, null, null, null, null));
-    BrokerResponseNative response = handleRequest(handler,
-        "SELECT DISTINCT_COUNT_THETA_SKETCH(created_15min, '', '" + textFilter + "', '$1') FROM myTable", null);
+            new QueryConfig(null, realtimeDisableGroovy, null, null, null, null), null);
+    assertHybridTextFilterQuery(handler, capturedRouteInfo, textFilter, refusingTable);
+  }
+
+  @DataProvider
+  public Object[][] offlineTextFilterOverrides() {
+    String groovy = "GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'') = 42";
+    String plain = "created_15min > 0";
+    // 'disableGroovy' of both tables, text filter, what the offline table replaces it with, and the table that refuses
+    // the query
+    return new Object[][]{
+        {null, groovy, plain, "myTable_REALTIME"},
+        {true, groovy, plain, "myTable_REALTIME"},
+        {null, plain, groovy, "myTable_OFFLINE"},
+        {null, plain, "created_15min > 1", null},
+        {false, groovy, plain, null}
+    };
+  }
+
+  @Test(dataProvider = "offlineTextFilterOverrides")
+  public void testHybridTableWithTextFilterOverrideOnOneSide(@Nullable Boolean disableGroovy, String textFilter,
+      String offlineTextFilter, @Nullable String refusingTable)
+      throws Exception {
+    AtomicReference<TableRouteInfo> capturedRouteInfo = new AtomicReference<>();
+    QueryConfig queryConfig = new QueryConfig(null, disableGroovy, null, null, null, null);
+    BaseSingleStageBrokerRequestHandler handler =
+        createHybridHandlerWithTimeBoundary(capturedRouteInfo, new PinotConfiguration(), queryConfig, queryConfig,
+            Map.of(CalciteSqlParser.compileToExpression(thetaSketch(textFilter)),
+                CalciteSqlParser.compileToExpression(thetaSketch(offlineTextFilter))));
+    assertHybridTextFilterQuery(handler, capturedRouteInfo, textFilter, refusingTable);
+  }
+
+  private static String thetaSketch(String textFilter) {
+    return "DISTINCT_COUNT_THETA_SKETCH(created_15min, '', '" + textFilter + "', '$1')";
+  }
+
+  private static void assertHybridTextFilterQuery(BaseSingleStageBrokerRequestHandler handler,
+      AtomicReference<TableRouteInfo> capturedRouteInfo, String textFilter, @Nullable String refusingTable)
+      throws Exception {
+    BrokerResponseNative response =
+        handleRequest(handler, "SELECT " + thetaSketch(textFilter) + " FROM myTable", null);
     if (refusingTable == null) {
       assertEquals(response.getExceptions(), List.of());
       assertNotNull(capturedRouteInfo.get());

@@ -579,11 +579,17 @@ public abstract class BaseLogicalTableIntegrationTest extends BaseClusterIntegra
         + getLogicalTableName();
     assertTrue(failsWithGroovyInTextFilter(query));
 
-    applyQueryConfigAndAwait(logicalTableConfig, new QueryConfig(null, false, null, null, null, null),
-        () -> succeeds(query), "Text filter with Groovy kept failing after the logical table allowed it");
-
-    applyQueryConfigAndAwait(logicalTableConfig, null, () -> failsWithGroovyInTextFilter(query),
-        "Text filter with Groovy kept succeeding after the query config was removed");
+    QueryConfig queryConfig = logicalTableConfig.getQueryConfig();
+    try {
+      applyQueryConfigAndAwait(logicalTableConfig, new QueryConfig(null, false, null, null, null, null),
+          () -> succeeds(query), "Text filter with Groovy kept failing after the logical table allowed it");
+    } finally {
+      logicalTableConfig.setQueryConfig(queryConfig);
+      updateLogicalTableConfig(logicalTableConfig);
+    }
+    TestUtils.waitForCondition(() -> failsWithGroovyInTextFilter(query), CONFIG_PROPAGATION_CHECK_INTERVAL_MS,
+        CONFIG_PROPAGATION_TIMEOUT_MS, "Text filter with Groovy kept succeeding after the query config was restored",
+        Duration.ofMillis(CONFIG_PROPAGATION_TIMEOUT_MS / 4));
   }
 
   private boolean failsWithGroovyInTextFilter(String query)

@@ -380,8 +380,51 @@ public class HybridClusterIntegrationTest extends SharedHybridClusterIntegration
     assertEquals(postQuery(hybridQuery).get("resultTable").get("rows").toString(), expectedRows);
   }
 
+  @Test
+  public void testGroovyInTextFilterWithOverrideOnOneTable()
+      throws Exception {
+    String groovySketch = "DISTINCT_COUNT_THETA_SKETCH(FlightNum, '', "
+        + "'GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'') = 42', '$1')";
+    String emptySketch = "DISTINCT_COUNT_THETA_SKETCH(FlightNum, '', 'FlightNum < 0', '$1')";
+    String query = "SELECT " + groovySketch + " FROM ";
+    String hybridQuery = query + getTableName();
+    String offlineQuery = query + TableNameBuilder.OFFLINE.tableNameWithType(getTableName());
+    String realtimeQuery = query + TableNameBuilder.REALTIME.tableNameWithType(getTableName());
+
+    TableConfig offlineTableConfig = getOfflineTableConfig();
+    TableConfig realtimeTableConfig = getRealtimeTableConfig();
+    QueryConfig offlineQueryConfig = offlineTableConfig.getQueryConfig();
+    QueryConfig realtimeQueryConfig = realtimeTableConfig.getQueryConfig();
+    try {
+      updateQueryConfig(realtimeTableConfig, null);
+      updateQueryConfig(offlineTableConfig,
+          new QueryConfig(null, null, null, Map.of(groovySketch, emptySketch), null, null));
+      TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(realtimeQuery)), 100L, 60_000L,
+          "Realtime table config change did not refuse Groovy in the text filter", null);
+      TestUtils.waitForCondition(() -> {
+        JsonNode response = postQuery(offlineQuery);
+        return response.get("exceptions").isEmpty()
+            && response.get("resultTable").get("rows").get(0).get(0).asLong() == 0;
+      }, 100L, 60_000L, "Offline table config change did not replace the text filter", null);
+      // Neither table allows Groovy, and only the offline table replaces the text filter
+      TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(hybridQuery)), 100L, 60_000L,
+          "Hybrid query was not refused although the realtime table does not allow Groovy", null);
+    } finally {
+      try {
+        updateQueryConfig(offlineTableConfig, offlineQueryConfig);
+      } finally {
+        updateQueryConfig(realtimeTableConfig, realtimeQueryConfig);
+      }
+    }
+    TestUtils.waitForCondition(() -> postQuery(hybridQuery).get("exceptions").isEmpty(), 100L, 60_000L,
+        "Hybrid query kept failing after both tables allowed Groovy", null);
+  }
+
   private static boolean isRefusedWithoutRows(JsonNode response) {
-    return response.get("exceptions").toString().contains("Groovy is not allowed in the text filters")
+    JsonNode exceptions = response.get("exceptions");
+    return exceptions.size() == 1
+        && exceptions.get(0).get("errorCode").asInt() == QueryErrorCode.QUERY_VALIDATION.getId()
+        && exceptions.get(0).get("message").asText().contains("Groovy is not allowed in the text filters")
         && !response.has("resultTable") && response.get("numRowsResultSet").asInt() == 0;
   }
 
