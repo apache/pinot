@@ -24,8 +24,15 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Random;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixManager;
@@ -40,11 +47,13 @@ import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoa
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
+import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottler;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottlerSet;
 import org.apache.pinot.segment.local.utils.SegmentReloadSemaphore;
 import org.apache.pinot.segment.local.utils.ServerReloadJobStatusCache;
+import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
@@ -82,6 +91,8 @@ public class DimensionTableDataManagerTest {
   private static final String CSV_DATA_PATH = "data/dimBaseballTeams.csv";
   private static final String SCHEMA_PATH = "data/dimBaseballTeams_schema.json";
   private static final String TABLE_CONFIG_PATH = "data/dimBaseballTeams_config.json";
+  private static final int NUM_GENERATED_ROWS = 10_000;
+  private static final String[] GENERATED_VALUE_COLUMNS = {"sortedValue", "mvValue", "rawValue"};
   private static final SegmentOperationsThrottlerSet SEGMENT_OPERATIONS_THROTTLER = new SegmentOperationsThrottlerSet(
       new SegmentOperationsThrottler(1, 2, true),
       new SegmentOperationsThrottler(1, 2, true),
@@ -375,6 +386,24 @@ public class DimensionTableDataManagerTest {
     assertNull(tableDataManager.lookupRow(key));
   }
 
+  @Test
+  public void testLookupWithoutPreLoadAfterShutDown()
+      throws Exception {
+    TableConfig tableConfig = getTableConfig(true, false);
+    Schema schema = getSchema();
+    DimensionTableDataManager tableDataManager = makeTableDataManager(tableConfig, schema);
+    tableDataManager.addSegment(ImmutableSegmentLoader.load(_indexDir, new IndexLoadingConfig(tableConfig, schema),
+        SEGMENT_OPERATIONS_THROTTLER));
+    PrimaryKey key = new PrimaryKey(new String[]{"SF"});
+    assertEquals(tableDataManager.lookupValue(key, "teamName"), "San Francisco Giants");
+
+    tableDataManager.shutDown();
+
+    assertThrows(IllegalStateException.class, () -> tableDataManager.lookupRow(key));
+    assertThrows(IllegalStateException.class, () -> tableDataManager.lookupValue(key, "teamName"));
+    assertThrows(IllegalStateException.class, () -> tableDataManager.lookupValues(key, new String[]{"teamName"}));
+  }
+
   @DataProvider(name = "options")
   private Object[] getOptions() {
     return new Boolean[]{true, false};
@@ -395,23 +424,217 @@ public class DimensionTableDataManagerTest {
     Assert.assertNull(DimensionTableDataManager.getInstanceByTableName(tableDataManager.getTableName()));
   }
 
-  @Test
-  public void testLookupErrorOnDuplicatePrimaryKey()
+  @Test(dataProvider = "options")
+  public void testLookupErrorOnDuplicatePrimaryKey(boolean disablePreload)
       throws Exception {
-    TableConfig tableConfig = getTableConfig(false, true);
+    TableConfig tableConfig = getTableConfig(disablePreload, true);
     Schema schema = getSchema();
     DimensionTableDataManager tableDataManager = makeTableDataManager(tableConfig, schema);
 
     // try fetching data BEFORE loading segment
     assertFalse(tableDataManager.containsKey(new PrimaryKey(new String[]{"SF"})));
 
+    ImmutableSegment segment = ImmutableSegmentLoader.load(_indexDir, new IndexLoadingConfig(tableConfig, schema),
+        SEGMENT_OPERATIONS_THROTTLER);
+    RuntimeException exception = expectThrows(RuntimeException.class, () -> tableDataManager.addSegment(segment));
+    assertTrue(exception.getCause().getMessage().contains("primary key already exists"));
+
+    // The segment is held by the table data manager and by this acquire only
+    List<SegmentDataManager> segmentDataManagers = tableDataManager.acquireAllSegments();
+    assertEquals(segmentDataManagers.size(), 1);
+    SegmentDataManager segmentDataManager = segmentDataManagers.get(0);
+    assertEquals(segmentDataManager.getReferenceCount(), 2);
+    tableDataManager.releaseSegment(segmentDataManager);
+  }
+
+  @Test
+  public void testLookupWithoutPreLoadCreatesReadersOnDemand()
+      throws Exception {
+    DimensionTableDataManager tableDataManager = makeGeneratedTableDataManager(true, 2, "readersOnDemand");
+    MemoryOptimizedDimensionTable dimensionTable = (MemoryOptimizedDimensionTable) tableDataManager.getDimensionTable();
+    assertEquals(dimensionTable.getNumRecordReaders(), 0);
+
+    int idInFirstSegment = 0;
+    int idInSecondSegment = NUM_GENERATED_ROWS - 1;
+    assertGeneratedRowLookup(tableDataManager, idInFirstSegment);
+    assertEquals(dimensionTable.getNumRecordReaders(), 1);
+
+    // Lookups that do not overlap read through the same readers, whichever thread they come from
+    int numThreads = 4;
+    ExecutorService executorService = Executors.newFixedThreadPool(numThreads);
     try {
-      tableDataManager.addSegment(ImmutableSegmentLoader.load(_indexDir, new IndexLoadingConfig(tableConfig, schema),
-          SEGMENT_OPERATIONS_THROTTLER));
-      fail("Should error out when ErrorOnDuplicatePrimaryKey is configured to true");
-    } catch (Exception e) {
-      // expected;
+      for (int i = 0; i < numThreads; i++) {
+        executorService.submit(() -> assertGeneratedRowLookup(tableDataManager, idInFirstSegment)).get();
+        assertEquals(dimensionTable.getNumRecordReaders(), 1);
+      }
+      for (int i = 0; i < numThreads; i++) {
+        executorService.submit(() -> assertGeneratedRowLookup(tableDataManager, idInSecondSegment)).get();
+        assertEquals(dimensionTable.getNumRecordReaders(), 2);
+      }
+    } finally {
+      executorService.shutdownNow();
     }
+  }
+
+  @Test(dataProvider = "options")
+  public void testConcurrentLookup(boolean disablePreload)
+      throws Exception {
+    DimensionTableDataManager tableDataManager = makeGeneratedTableDataManager(disablePreload, 2,
+        "concurrentLookup_" + disablePreload);
+
+    // More threads than the sets of readers that the lookups share when the preload is disabled, so that some of them
+    // wait for a set
+    int numThreads = 2 * MemoryOptimizedDimensionTable.MAX_NUM_READER_SETS;
+    int numLookupsPerThread = 20_000;
+    ExecutorService executorService = Executors.newFixedThreadPool(numThreads);
+    try {
+      CyclicBarrier barrier = new CyclicBarrier(numThreads);
+      List<Future<?>> futures = new ArrayList<>(numThreads);
+      for (int i = 0; i < numThreads; i++) {
+        Random random = new Random(i);
+        futures.add(executorService.submit(() -> {
+          barrier.await();
+          for (int j = 0; j < numLookupsPerThread; j++) {
+            assertGeneratedRowLookup(tableDataManager, random.nextInt(NUM_GENERATED_ROWS));
+          }
+          return null;
+        }));
+      }
+      for (Future<?> future : futures) {
+        future.get();
+      }
+    } finally {
+      executorService.shutdownNow();
+    }
+  }
+
+  @Test(dataProvider = "options")
+  public void testLookupDuringSegmentReplacement(boolean disablePreload)
+      throws Exception {
+    Schema schema = getGeneratedSchema();
+    TableConfig tableConfig = getGeneratedTableConfig(disablePreload);
+    File indexDir = buildGeneratedSegment(tableConfig, schema, "segmentReplacement_" + disablePreload,
+        "generatedSegment", 0, NUM_GENERATED_ROWS);
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, schema);
+
+    DimensionTableDataManager tableDataManager = makeTableDataManager(tableConfig, schema);
+    tableDataManager.addSegment(ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
+        SEGMENT_OPERATIONS_THROTTLER));
+
+    int numThreads = 4;
+    int numReplacements = 20;
+    AtomicBoolean done = new AtomicBoolean();
+    ExecutorService executorService = Executors.newFixedThreadPool(numThreads);
+    try {
+      CyclicBarrier barrier = new CyclicBarrier(numThreads + 1);
+      List<Future<?>> futures = new ArrayList<>(numThreads);
+      for (int i = 0; i < numThreads; i++) {
+        Random random = new Random(i);
+        futures.add(executorService.submit(() -> {
+          barrier.await();
+          while (!done.get()) {
+            assertGeneratedRowLookup(tableDataManager, random.nextInt(NUM_GENERATED_ROWS));
+          }
+          return null;
+        }));
+      }
+      try {
+        barrier.await();
+        // Each replacement closes the lookup table that reads from the replaced segment, and destroys that segment
+        for (int i = 0; i < numReplacements; i++) {
+          tableDataManager.addSegment(ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
+              SEGMENT_OPERATIONS_THROTTLER));
+        }
+      } finally {
+        done.set(true);
+      }
+      for (Future<?> future : futures) {
+        future.get();
+      }
+    } finally {
+      executorService.shutdownNow();
+    }
+  }
+
+  /// Returns the schema of the generated segment. Each value column is read through a forward index reader that keeps
+  /// state between reads: a sorted index, a multi-value index and a chunk compressed raw index.
+  private static Schema getGeneratedSchema() {
+    return new Schema.SchemaBuilder()
+        .setSchemaName(RAW_TABLE_NAME)
+        .addSingleValueDimension("id", DataType.INT)
+        .addSingleValueDimension("sortedValue", DataType.INT)
+        .addMultiValueDimension("mvValue", DataType.INT)
+        .addSingleValueDimension("rawValue", DataType.STRING)
+        .setPrimaryKeyColumns(List.of("id"))
+        .build();
+  }
+
+  private static TableConfig getGeneratedTableConfig(boolean disablePreload) {
+    return new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName(RAW_TABLE_NAME)
+        .setDimensionTableConfig(new DimensionTableConfig(disablePreload, false))
+        .setNoDictionaryColumns(List.of("rawValue"))
+        .build();
+  }
+
+  /// Creates a table data manager with the `NUM_GENERATED_ROWS` rows of the ids from 0, split evenly in the order of
+  /// the ids into the given number of segments.
+  private DimensionTableDataManager makeGeneratedTableDataManager(boolean disablePreload, int numSegments,
+      String dirName)
+      throws Exception {
+    Schema schema = getGeneratedSchema();
+    TableConfig tableConfig = getGeneratedTableConfig(disablePreload);
+    IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, schema);
+    DimensionTableDataManager tableDataManager = makeTableDataManager(tableConfig, schema);
+    int numRowsPerSegment = NUM_GENERATED_ROWS / numSegments;
+    for (int i = 0; i < numSegments; i++) {
+      File indexDir = buildGeneratedSegment(tableConfig, schema, dirName + "_" + i, "generatedSegment" + i,
+          i * numRowsPerSegment, (i + 1) * numRowsPerSegment);
+      ImmutableSegment segment = ImmutableSegmentLoader.load(indexDir, indexLoadingConfig,
+          SEGMENT_OPERATIONS_THROTTLER);
+      assertTrue(segment.getDataSource("sortedValue").getDataSourceMetadata().isSorted());
+      tableDataManager.addSegment(segment);
+    }
+    return tableDataManager;
+  }
+
+  /// Builds a segment with the rows of the ids from `startId` (inclusive) to `endId` (exclusive), and returns its index
+  /// directory.
+  private static File buildGeneratedSegment(TableConfig tableConfig, Schema schema, String dirName, String segmentName,
+      int startId, int endId)
+      throws Exception {
+    List<GenericRow> rows = new ArrayList<>(endId - startId);
+    for (int id = startId; id < endId; id++) {
+      GenericRow row = new GenericRow();
+      row.putValue("id", id);
+      row.putValue("sortedValue", id / 10);
+      row.putValue("mvValue", getMvValue(id));
+      row.putValue("rawValue", "value" + id);
+      rows.add(row);
+    }
+    File outDir = new File(TEMP_DIR, dirName);
+    SegmentGeneratorConfig segmentGeneratorConfig = new SegmentGeneratorConfig(tableConfig, schema);
+    segmentGeneratorConfig.setTableName(RAW_TABLE_NAME);
+    segmentGeneratorConfig.setSegmentName(segmentName);
+    segmentGeneratorConfig.setOutDir(outDir.getPath());
+    new SegmentIndexCreationDriver(segmentGeneratorConfig, new GenericRowRecordReader(rows)).build();
+    return new File(outDir, segmentName);
+  }
+
+  private static Integer[] getMvValue(int id) {
+    Integer[] mvValue = new Integer[id % 3 + 1];
+    Arrays.setAll(mvValue, i -> id + i);
+    return mvValue;
+  }
+
+  private static void assertGeneratedRowLookup(DimensionTableDataManager tableDataManager, int id) {
+    PrimaryKey key = new PrimaryKey(new Object[]{id});
+    Object[] values = tableDataManager.lookupValues(key, GENERATED_VALUE_COLUMNS);
+    assertNotNull(values);
+    assertEquals(values[0], id / 10);
+    assertEquals(values[1], getMvValue(id));
+    assertEquals(values[2], "value" + id);
+    assertEquals(tableDataManager.lookupValue(key, "sortedValue"), id / 10);
   }
 
   protected static Schema createSchema(File schemaFile)

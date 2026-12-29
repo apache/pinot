@@ -51,18 +51,24 @@ public class PinotJoinExchangeNodeInsertRuleTest {
         {JoinRelType.LEFT_ASOF, EQUI, LOCAL, BROADCAST, false, false},
         {JoinRelType.LEFT_MARK, EQUI, LOCAL, BROADCAST, false, false},
         {JoinRelType.RIGHT, EQUI, BROADCAST, LOCAL, false, false},
-        // A SEMI join emits a left row only on the worker its key hashes to, which holds every right row with that key.
+        // A SEMI join emits a left row only on a worker that holds a right row with its key. Hashing the right side
+        // puts those right rows on one worker, and LOCAL is trusted to have them there.
         {JoinRelType.SEMI, EQUI, BROADCAST, HASH, false, false},
         {JoinRelType.SEMI, EQUI, LOCAL, HASH, true, false},
+        {JoinRelType.SEMI, EQUI, BROADCAST, LOCAL, false, false},
+        {JoinRelType.SEMI, EQUI, LOCAL, LOCAL, true, false},
         // A LOCAL scan of a replicated table gives every worker the whole table, like a broadcast.
         {JoinRelType.INNER, NON_EQUI, LOCAL, LOCAL, false, true},
         {JoinRelType.LEFT, NON_EQUI, LOCAL, LOCAL, false, true},
         {JoinRelType.INNER, EQUI, HASH, LOCAL, false, true},
         {JoinRelType.RIGHT, EQUI, LOCAL, HASH, true, false},
-        // A FULL join without equi keys runs on a single worker, which RANDOM and BROADCAST both deliver every row to.
+        // A FULL join without equi keys runs on a single worker, which gets every row from RANDOM, BROADCAST, or a
+        // LOCAL scan of a replicated table.
         {JoinRelType.FULL, NON_EQUI, RANDOM, BROADCAST, false, false},
         {JoinRelType.FULL, NON_EQUI, RANDOM, RANDOM, false, false},
         {JoinRelType.FULL, NON_EQUI, BROADCAST, BROADCAST, false, false},
+        {JoinRelType.FULL, NON_EQUI, RANDOM, LOCAL, false, true},
+        {JoinRelType.FULL, NON_EQUI, LOCAL, LOCAL, true, true},
     };
   }
 
@@ -79,10 +85,8 @@ public class PinotJoinExchangeNodeInsertRuleTest {
     return new Object[][]{
         // Each of these decides a left row from the right rows a worker holds, so the left cannot be the whole side.
         {JoinRelType.LEFT, EQUI, BROADCAST, LOCAL, false, false},
-        {JoinRelType.SEMI, EQUI, BROADCAST, LOCAL, false, false},
-        {JoinRelType.SEMI, EQUI, BROADCAST, RANDOM, false, false},
         {JoinRelType.SEMI, NON_EQUI, BROADCAST, HASH, false, false},
-        {JoinRelType.SEMI, EQUI, LOCAL, LOCAL, true, false},
+        {JoinRelType.SEMI, NON_EQUI, BROADCAST, LOCAL, false, false},
         {JoinRelType.ANTI, EQUI, BROADCAST, HASH, false, false},
         {JoinRelType.ANTI, EQUI, LOCAL, HASH, true, false},
         {JoinRelType.LEFT, EQUI, BROADCAST, HASH, false, false},
@@ -92,6 +96,9 @@ public class PinotJoinExchangeNodeInsertRuleTest {
         {JoinRelType.LEFT, EQUI, LOCAL, LOCAL, true, false},
         {JoinRelType.RIGHT, EQUI, LOCAL, BROADCAST, false, false},
         {JoinRelType.FULL, EQUI, LOCAL, BROADCAST, false, false},
+        // RANDOM may send right rows with the same key to several workers, which would each emit the left row.
+        {JoinRelType.SEMI, EQUI, BROADCAST, RANDOM, false, false},
+        {JoinRelType.SEMI, EQUI, LOCAL, RANDOM, true, false},
         // Two sides that each give every worker the whole side repeat the join result once per worker.
         {JoinRelType.INNER, EQUI, BROADCAST, BROADCAST, false, false},
         {JoinRelType.INNER, NON_EQUI, LOCAL, LOCAL, true, true},

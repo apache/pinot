@@ -630,6 +630,11 @@ public class RequestUtils {
     return StringUtils.remove(functionName, '_').toLowerCase();
   }
 
+  /// Returns whether the function name, in any spelling Pinot accepts, is [TransformFunctionType#GROOVY].
+  public static boolean isGroovyFunction(String functionName) {
+    return canonicalizeFunctionName(functionName).equals(TransformFunctionType.GROOVY.getName());
+  }
+
   private static final Map<String, String> CANONICAL_NAME_TO_SPECIAL_KEY_MAP =
       Map.copyOf(Arrays.stream(FilterKind.values())
           .collect(Collectors.toMap(f -> canonicalizeFunctionName(f.name()), Enum::name)));

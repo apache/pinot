@@ -385,6 +385,7 @@ public class PinotTableRestletResource {
         }
         // Run the complete validation stack before dry-run returns and before the schema is persisted. This also
         // prevents copying a legacy non-immutable transform into a new ingestion pipeline.
+        TableConfigValidationUtils.validateSchemaGroovy(schema, _controllerConf);
         TableConfigValidationUtils.validateTableConfig(
             realtimeTableConfig, schema, null, _pinotHelixResourceManager, _controllerConf, _pinotTaskManager);
       } catch (ConfigValidationException | IllegalArgumentException | IllegalStateException e) {
@@ -1105,7 +1106,7 @@ public class PinotTableRestletResource {
       if (schema == null) {
         throw new SchemaNotFoundException("Failed to find schema for table: " + tableNameWithType);
       }
-      TableConfigUtils.validate(tableConfig, schema, skipTypes,
+      TableConfigUtils.validateUnresolved(tableConfig, schema, skipTypes,
           getUnresolvedTableConfig(_pinotHelixResourceManager, tableNameWithType),
           _controllerConf.isAutoMigrateLegacyFieldConfigsEnabled());
       TaskConfigUtils.validateTaskConfigs(tableConfig, schema, _pinotTaskManager, skipTypes);
