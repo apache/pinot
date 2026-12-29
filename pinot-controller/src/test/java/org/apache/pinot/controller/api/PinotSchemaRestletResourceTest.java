@@ -25,12 +25,16 @@ import org.apache.pinot.client.admin.PinotAdminValidationException;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
+import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.UpsertConfig;
+import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -260,6 +264,33 @@ public class PinotSchemaRestletResourceTest {
     } finally {
       TEST_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
       TEST_INSTANCE.getHelixResourceManager().deleteSchema(schemaName);
+    }
+  }
+
+  /// The stored table config is resolved when it is read, so the schema update must not resolve it again.
+  @Test
+  public void testUpdateSchemaOfTableWithEscapedTemplate()
+      throws Exception {
+    PinotAdminClient adminClient = TEST_INSTANCE.getOrCreateAdminClient();
+    boolean originalDisableGroovy = TEST_INSTANCE.getControllerConfig().isDisableIngestionGroovy();
+    String tableName = "escapedTemplateTable";
+    Schema schema = TEST_INSTANCE.createDummySchema(tableName);
+    UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.NONE);
+    upsertConfig.setPostPartialUpsertTransformConfigs(
+        List.of(new TransformConfig("dimA", "$${unset.test.variable}")));
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(tableName).setUpsertConfig(upsertConfig).build();
+    try {
+      TEST_INSTANCE.setClusterIngestionGroovyConfig(null);
+      adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString());
+      adminClient.getTableClient().createTable(tableConfig.toJsonString(), null);
+      schema.addField(new DimensionFieldSpec("newColumn", DataType.STRING, true));
+      adminClient.getSchemaClient().updateSchema(tableName, schema.toSingleLineJsonString());
+      assertTrue(adminClient.getSchemaClient().getSchemaObject(tableName).hasColumn("newColumn"));
+    } finally {
+      TEST_INSTANCE.setClusterIngestionGroovyConfig(Boolean.toString(originalDisableGroovy));
+      TEST_INSTANCE.getHelixResourceManager().deleteOfflineTable(tableName);
+      TEST_INSTANCE.getHelixResourceManager().deleteSchema(tableName);
     }
   }
 
