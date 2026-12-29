@@ -212,7 +212,7 @@ public class BenchmarkSegmentLoadSync {
   public void reloadSegment()
       throws Exception {
     _tableDataManager.reloadSegment(SEGMENT_NAME, newIndexLoadingConfig(_reloadTableConfig), _zkMetadata,
-        _loadedSegmentMetadata, false);
+        _loadedSegmentMetadata, false, false);
   }
 
   private IndexLoadingConfig newIndexLoadingConfig(TableConfig tableConfig) {
