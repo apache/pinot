@@ -103,7 +103,6 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -5496,8 +5495,9 @@ public class TableConfigUtilsTest {
     Schema schema = groovyTableSchema();
     TableConfigUtils.setDisableGroovy(true);
     try {
-      assertThatThrownBy(() -> TableConfigUtils.validate(tableConfig, schema, skipTypes))
-          .hasMessageContaining("Groovy");
+      RuntimeException e = expectThrows(RuntimeException.class,
+          () -> TableConfigUtils.validate(tableConfig, schema, skipTypes));
+      assertTrue(e.getMessage().contains("Groovy"), e.getMessage());
     } finally {
       TableConfigUtils.setDisableGroovy(false);
     }
@@ -5546,8 +5546,9 @@ public class TableConfigUtilsTest {
       tableConfigs.forEach((list, tableConfig) -> {
         for (EnumSet<ValidationType> skipTypes : List.of(EnumSet.noneOf(ValidationType.class),
             EnumSet.of(ValidationType.ALL))) {
-          assertThatThrownBy(() -> TableConfigUtils.validate(tableConfig, schema, skipTypes))
-              .isInstanceOf(IllegalArgumentException.class).hasMessage(list + " must not contain a null entry");
+          IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
+              () -> TableConfigUtils.validate(tableConfig, schema, skipTypes));
+          assertEquals(e.getMessage(), list + " must not contain a null entry");
         }
       });
     } finally {
@@ -5572,7 +5573,9 @@ public class TableConfigUtilsTest {
         TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
             .setIngestionConfig(ingestionConfig).build();
         TableConfigUtils.validate(tableConfig, schema, EnumSet.of(ValidationType.ALL));
-        assertThatThrownBy(() -> TableConfigUtils.validate(tableConfig, schema)).hasMessageContaining(error);
+        RuntimeException e =
+            expectThrows(RuntimeException.class, () -> TableConfigUtils.validate(tableConfig, schema));
+        assertTrue(e.getMessage().contains(error), e.getMessage());
       });
     } finally {
       TableConfigUtils.setDisableGroovy(false);

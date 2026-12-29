@@ -34,8 +34,6 @@ import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -132,22 +130,23 @@ public class ConfigUtilsTest {
     UnaryOperator<String> resolver = ConfigUtils.newTemplateResolver();
     try {
       for (String literal : List.of("", "literal", "prefix" + template, template + "suffix", "$" + key)) {
-        assertThat(resolver.apply(literal)).isEqualTo(literal);
+        assertEquals(resolver.apply(literal), literal);
       }
-      assertThat(resolver.apply("$" + template)).isEqualTo(template);
+      assertEquals(resolver.apply("$" + template), template);
 
       // Literals and escaped templates have not read the variables yet. The first template reads them once.
       System.setProperty(key, "first");
-      assertThat(resolver.apply(template)).isEqualTo("first");
+      assertEquals(resolver.apply(template), "first");
       System.setProperty(key, "second");
-      assertThat(resolver.apply(template)).isEqualTo("first");
-      assertThat(ConfigUtils.newTemplateResolver().apply(template)).isEqualTo("second");
+      assertEquals(resolver.apply(template), "first");
+      assertEquals(ConfigUtils.newTemplateResolver().apply(template), "second");
     } finally {
       System.clearProperty(key);
     }
-    assertThat(ConfigUtils.newTemplateResolver().apply(template)).isEqualTo("fallback");
-    assertThatThrownBy(() -> ConfigUtils.newTemplateResolver().apply("${" + key + "}"))
-        .hasMessage("Missing environment Variable: " + key);
+    assertEquals(ConfigUtils.newTemplateResolver().apply(template), "fallback");
+    RuntimeException e = expectThrows(RuntimeException.class,
+        () -> ConfigUtils.newTemplateResolver().apply("${" + key + "}"));
+    assertEquals(e.getMessage(), "Missing environment Variable: " + key);
   }
 
   private void testIndexingWithConfig(Map<String, String> configOverride) {

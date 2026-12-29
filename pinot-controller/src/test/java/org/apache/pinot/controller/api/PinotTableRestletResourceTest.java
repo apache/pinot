@@ -83,8 +83,6 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -1495,13 +1493,14 @@ public class PinotTableRestletResourceTest extends ControllerTest {
           new CopyTablePayload("http://localhost:" + sourceController.getAddress().getPort(), null, "DefaultTenant",
               "DefaultTenant", null));
       String copyUrl = DEFAULT_INSTANCE.getControllerBaseApiUrl() + "/tables/" + tableName + "/copy";
-      assertThat(ControllerTest.sendPostRequest(copyUrl + "?dryRun=true", payload)).contains("Dry run");
+      assertTrue(ControllerTest.sendPostRequest(copyUrl + "?dryRun=true", payload).contains("Dry run"));
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
       for (boolean dryRun : new boolean[]{true, false}) {
-        assertThatThrownBy(() -> ControllerTest.sendPostRequest(copyUrl + "?dryRun=" + dryRun, payload))
-            .hasMessageContaining("Invalid copied table config");
+        IOException e = expectThrows(IOException.class,
+            () -> ControllerTest.sendPostRequest(copyUrl + "?dryRun=" + dryRun, payload));
+        assertTrue(e.getMessage().contains("Invalid copied table config"), e.getMessage());
       }
-      assertThat(DEFAULT_INSTANCE.getHelixResourceManager().getSchema(tableName)).isNull();
+      assertNull(DEFAULT_INSTANCE.getHelixResourceManager().getSchema(tableName));
     } finally {
       sourceController.stop(0);
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
