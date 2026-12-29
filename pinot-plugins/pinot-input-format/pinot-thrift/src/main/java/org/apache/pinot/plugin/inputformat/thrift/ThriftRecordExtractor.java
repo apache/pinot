@@ -25,6 +25,7 @@ import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.pinot.spi.data.readers.BaseRecordExtractor;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordExtractorConfig;
@@ -48,7 +49,7 @@ import org.apache.thrift.meta_data.FieldMetaData;
 /// - `struct` → [TBase] → `Map<String, Object>`
 /// - `list<X>` / `set<X>` → `List<X>` / `Set<X>` → `Object[]`
 /// - `map<K, V>` → `Map<K, V>` → `Map<String, Object>` (keys stringified via [BaseRecordExtractor#stringifyMapKey])
-/// - unset optional field → `null`
+/// - unset field, including a primitive one, which holds the default value of its type → `null`
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class ThriftRecordExtractor extends BaseRecordExtractor<TBase> {
 
@@ -65,19 +66,23 @@ public class ThriftRecordExtractor extends BaseRecordExtractor<TBase> {
   public GenericRow extract(TBase from, GenericRow to) {
     if (_extractAll) {
       for (Map.Entry<String, Integer> nameToId : _fieldIds.entrySet()) {
-        Object value = from.getFieldValue(from.fieldForId(nameToId.getValue()));
-        to.putValue(nameToId.getKey(), value != null ? convert(value) : null);
+        to.putValue(nameToId.getKey(), getValue(from, from.fieldForId(nameToId.getValue())));
       }
     } else {
       for (String fieldName : _fields) {
         Integer fieldId = _fieldIds.get(fieldName);
         if (fieldId != null) {
-          Object value = from.getFieldValue(from.fieldForId(fieldId));
-          to.putValue(fieldName, value != null ? convert(value) : null);
+          to.putValue(fieldName, getValue(from, from.fieldForId(fieldId)));
         }
       }
     }
     return to;
+  }
+
+  /// Returns the converted value of the field, or `null` if the field is not set.
+  @Nullable
+  private static Object getValue(TBase record, TFieldIdEnum field) {
+    return record.isSet(field) ? convert(record.getFieldValue(field)) : null;
   }
 
   /// Dispatches a non-null Thrift value off its runtime Java type: `Object[]` for `Collection` (list / set),
@@ -132,8 +137,7 @@ public class ThriftRecordExtractor extends BaseRecordExtractor<TBase> {
     Set<TFieldIdEnum> fields = FieldMetaData.getStructMetaDataMap(record.getClass()).keySet();
     Map<String, Object> result = Maps.newHashMapWithExpectedSize(fields.size());
     for (TFieldIdEnum field : fields) {
-      Object value = record.getFieldValue(field);
-      result.put(field.getFieldName(), value != null ? convert(value) : null);
+      result.put(field.getFieldName(), getValue(record, field));
     }
     return result;
   }

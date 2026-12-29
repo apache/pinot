@@ -19,6 +19,7 @@
 package org.apache.pinot.core.transport;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Preconditions;
 import io.netty.channel.Channel;
 import java.util.ArrayList;
 import java.util.List;
@@ -47,6 +48,7 @@ import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsMa
 import org.apache.pinot.spi.accounting.ThreadAccountant;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
@@ -280,7 +282,10 @@ public class QueryRouter {
         }
       }
       for (SentPing sentPing : sentPings) {
-        if (sentPing.response().getFinalResponses().values().iterator().next().getDataTable() == null) {
+        DataTable dataTable = sentPing.response().getFinalResponses().values().iterator().next().getDataTable();
+        // A decoded error (such as a legacy server's table-missing reply) proves liveness; a synthetic error does not.
+        if (dataTable == null
+            || dataTable.getExceptions().containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId())) {
           answered = false;
           sentPing.channel().close();
         }
@@ -462,6 +467,14 @@ public class QueryRouter {
     // Query future might be null if the query is already done (maybe due to failure)
     if (asyncQueryResponse != null) {
       asyncQueryResponse.receiveDataTable(serverRoutingInstance, dataTable, responseSize, deserializationTimeMs);
+    }
+  }
+
+  void markServerDeserializationError(ServerRoutingInstance serverRoutingInstance, Channel channel,
+      Exception exception) {
+    Preconditions.checkNotNull(channel, "Channel must not be null");
+    for (AsyncQueryResponse asyncQueryResponse : _asyncQueryResponseMap.values()) {
+      asyncQueryResponse.receiveDeserializationError(serverRoutingInstance, channel, exception);
     }
   }
 

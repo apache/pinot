@@ -20,15 +20,29 @@ package org.apache.pinot.controller.helix.core.realtime;
 
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import org.apache.helix.model.IdealState;
+import org.apache.helix.store.zk.ZkHelixPropertyStore;
+import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ControllerMetrics;
+import org.apache.pinot.controller.helix.core.PinotTableIdealStateBuilder;
+import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
+import org.apache.pinot.spi.config.table.PauseState;
 import org.apache.pinot.spi.stream.LongMsgOffset;
 import org.apache.pinot.spi.stream.LongMsgOffsetFactory;
+import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffsetFactory;
+import org.mockito.MockedStatic;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.*;
 
@@ -301,5 +315,36 @@ public class MissingConsumingSegmentFinderTest {
     assertEquals(info._totalCount, 2);
     assertEquals(info._newPartitionGroupCount, 0);
     assertEquals(info._maxDurationInMinutes, 6 * 60); // (18:00:00 - 12:00:00) in minutes
+  }
+
+  @Test
+  public void pausedTopicsHaveNoMissingConsumingSegments() {
+    // One completed segment and no consuming segment for each of the 2 topics
+    assertEquals(countMissingSegmentsOfTwoTopics(List.of(0, 1), false), 0);
+    assertEquals(countMissingSegmentsOfTwoTopics(List.of(0, 1), true), 0);
+    assertEquals(countMissingSegmentsOfTwoTopics(List.of(1), true), 1);
+    assertEquals(countMissingSegmentsOfTwoTopics(List.of(), true), 2);
+  }
+
+  private static long countMissingSegmentsOfTwoTopics(List<Integer> pausedTopicIndices, boolean failStreamFetch) {
+    IdealState idealState = new IdealState("tableA_REALTIME");
+    idealState.setPartitionState("tableA__0__0__20220601T0900Z", "ServerX", "ONLINE");
+    idealState.setPartitionState("tableA__10000__0__20220601T0900Z", "ServerX", "ONLINE");
+    idealState.getRecord().setSimpleField(PinotLLCRealtimeSegmentManager.PAUSE_STATE,
+        new PauseState(false, PauseState.ReasonCode.ADMINISTRATIVE, null, "0", pausedTopicIndices).toJsonString());
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
+    when(propertyStore.get(anyString(), any(), anyInt())).thenReturn(new ZNRecord("segment"));
+    StreamConfig streamConfig = FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs();
+    try (MockedStatic<PinotTableIdealStateBuilder> idealStateBuilder = mockStatic(PinotTableIdealStateBuilder.class,
+        invocation -> {
+          if (failStreamFetch) {
+            throw new RuntimeException("Injected stream fetch failure");
+          }
+          return invocation.callRealMethod();
+        })) {
+      return new MissingConsumingSegmentFinder("tableA_REALTIME", propertyStore, mock(ControllerMetrics.class),
+          List.of(streamConfig, streamConfig), idealState).findMissingSegments(idealState.getRecord().getMapFields(),
+          Instant.now())._totalCount;
+    }
   }
 }

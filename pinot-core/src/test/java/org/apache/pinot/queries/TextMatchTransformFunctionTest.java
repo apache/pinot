@@ -34,6 +34,7 @@ import org.apache.pinot.core.operator.transform.function.TextMatchTransformFunct
 import org.apache.pinot.core.operator.transform.function.TransformFunction;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.segment.spi.datasource.DataSource;
+import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.segment.spi.index.reader.Dictionary;
 import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
 import org.apache.pinot.spi.config.table.FieldConfig;
@@ -113,7 +114,10 @@ public class TextMatchTransformFunctionTest {
       when(dictionary.length()).thenReturn(2);
       when(dictionary.getStringValue(0)).thenReturn("alpha");
       when(dictionary.getStringValue(1)).thenReturn("beta");
+      DataSourceMetadata dataSourceMetadata = mock(DataSourceMetadata.class);
+      when(dataSourceMetadata.getNumDocs()).thenReturn(2);
       DataSource dataSource = mock(DataSource.class);
+      when(dataSource.getDataSourceMetadata()).thenReturn(dataSourceMetadata);
       when(dataSource.getTextIndex()).thenReturn(reader);
       when(dataSource.getDictionary()).thenReturn(dictionary);
       ColumnContext columnContext = mock(ColumnContext.class);

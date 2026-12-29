@@ -26,6 +26,7 @@ import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
@@ -176,6 +177,44 @@ public class PinotSchemaRestletResourceTest {
     // Update non-existing schema
     expectNotFoundException(
         () -> adminClient.getSchemaClient().updateSchema(newSchemaName, schema.toSingleLineJsonString()));
+  }
+
+  /// An update that stops a query name from resolving to its column breaks queries like dropping a column does, so it
+  /// needs `force`, while adding query names does not
+  @Test
+  public void testQueryNameChangesNeedForce()
+      throws Exception {
+    PinotAdminClient adminClient = TEST_INSTANCE.getOrCreateAdminClient();
+    String schemaName = "queryNameChangesNeedForce";
+    Schema schema = TEST_INSTANCE.createDummySchema(schemaName);
+    schema.setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE);
+    schema.getFieldSpecFor("dimA").setAliases(List.of("x"));
+    adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString());
+    try {
+      // Adding an alias keeps every query name
+      schema.getFieldSpecFor("dimA").setAliases(List.of("x", "y"));
+      adminClient.getSchemaClient().updateSchema(schemaName, schema.toSingleLineJsonString());
+
+      // Moving `x` to another column, and hiding `dimB` behind it
+      schema.getFieldSpecFor("dimA").setAliases(List.of("y"));
+      schema.getFieldSpecFor("dimB").setAliases(List.of("x"));
+      expectValidationExceptionWithMessage(
+          () -> adminClient.getSchemaClient().updateSchema(schemaName, schema.toSingleLineJsonString()),
+          "Query names that no longer resolve to the same column (column name mode: ALIASES_OVERRIDE -> "
+              + "ALIASES_OVERRIDE): [dimB, x]");
+      // Back to the default mode, where aliases are not query names
+      Schema nameMode = Schema.fromString(adminClient.getSchemaClient().getSchemaObject(schemaName)
+          .toSingleLineJsonString());
+      nameMode.setColumnNameMode(ColumnNameMode.NAME);
+      expectValidationExceptionWithMessage(
+          () -> adminClient.getSchemaClient().updateSchema(schemaName, nameMode.toSingleLineJsonString()), "[x, y]");
+
+      adminClient.getSchemaClient().createSchema(schema.toSingleLineJsonString(), true, true);
+      assertEquals(adminClient.getSchemaClient().getSchemaObject(schemaName).getFieldSpecFor("dimB").getAliases(),
+          List.of("x"));
+    } finally {
+      adminClient.getSchemaClient().deleteSchema(schemaName);
+    }
   }
 
   // Exercise legacy FieldSpec transforms still accepted in persisted schemas.

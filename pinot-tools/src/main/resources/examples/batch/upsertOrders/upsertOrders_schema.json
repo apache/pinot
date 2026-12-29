@@ -1,0 +1,16 @@
+{
+  "schemaName": "upsertOrders",
+  "primaryKeyColumns": ["orderId"],
+  "dimensionFieldSpecs": [
+    {"name": "orderId", "dataType": "STRING"},
+    {"name": "customerId", "dataType": "STRING"},
+    {"name": "status", "dataType": "STRING"},
+    {"name": "deleted", "dataType": "BOOLEAN"}
+  ],
+  "metricFieldSpecs": [
+    {"name": "amount", "dataType": "DOUBLE"}
+  ],
+  "dateTimeFieldSpecs": [
+    {"name": "updatedAt", "dataType": "LONG", "format": "1:MILLISECONDS:EPOCH", "granularity": "1:MILLISECONDS"}
+  ]
+}

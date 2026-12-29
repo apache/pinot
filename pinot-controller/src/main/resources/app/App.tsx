@@ -74,8 +74,8 @@ export const App = () => {
       return () => undefined;
     }
 
-    return runBootstrapRequest<{ users: Record<string, any> }>({
-      request: PinotMethodUtils.getUserList() as Promise<{ users: Record<string, any> }>,
+    return runBootstrapRequest({
+      request: PinotMethodUtils.getUserList(),
       onSuccess: (userListResponse) => {
         const userObj = userListResponse.users;
         const userData = [];

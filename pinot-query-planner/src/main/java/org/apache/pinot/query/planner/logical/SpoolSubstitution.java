@@ -34,7 +34,10 @@ public record SpoolSubstitution(int receiverStageId, int replacedStageId, int le
     /// [SpoolDeadlockGuard] found that the substitution can block the query, so the replaced stage stays.
     REJECTED_BY_GUARD,
     /// The leader already sends to the stage of the receive, and a stage can receive from a sender only once.
-    REJECTED_SAME_RECEIVER_STAGE
+    REJECTED_SAME_RECEIVER_STAGE,
+    /// The leader scans a replicated table. Such a stage takes its workers from the stage that receives its rows, so it
+    /// supports only one receiver stage.
+    REJECTED_REPLICATED_LEAF
   }
 
   @Override

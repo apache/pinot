@@ -64,6 +64,7 @@ import org.apache.pinot.calcite.rel.rules.PinotJoinToDynamicBroadcastRule;
 import org.apache.pinot.calcite.rel.rules.PinotRelDistributionTraitRule;
 import org.apache.pinot.calcite.rel.rules.PinotRuleUtils;
 import org.apache.pinot.calcite.rel.rules.PinotSortExchangeCopyRule;
+import org.apache.pinot.calcite.rel.rules.ReplicatedTableValidator;
 import org.apache.pinot.calcite.rex.PinotRexExecutor;
 import org.apache.pinot.calcite.rex.SearchSealer;
 import org.apache.pinot.calcite.sql.fun.PinotOperatorTable;
@@ -72,8 +73,10 @@ import org.apache.pinot.calcite.sql2rel.PinotRelDecorrelator;
 import org.apache.pinot.common.catalog.PinotCatalogReader;
 import org.apache.pinot.common.config.provider.TableCache;
 import org.apache.pinot.common.utils.config.QueryOptionsUtils;
+import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
 import org.apache.pinot.query.catalog.PinotCatalog;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.context.PhysicalPlannerContext;
 import org.apache.pinot.query.context.PlannerContext;
 import org.apache.pinot.query.context.RuleTimingPlannerListener;
@@ -502,6 +505,7 @@ public class QueryEnvironment {
         throw new RuntimeException("Failed to convert query to relational expression:\n" + sqlNode, e);
       }
       RelNode rootNode = relRoot.rel;
+      PinotTable.rejectFunctionsWithColumnNamesInLiterals(rootNode);
       try {
         // NOTE: DO NOT use converter.decorrelate(sqlNode, rootNode) because the converted type check can fail. This is
         //       probably a bug in Calcite.
@@ -554,7 +558,14 @@ public class QueryEnvironment {
       RelOptPlanner traitPlanner = plannerContext.getRelTraitPlanner();
       traitPlanner.setRoot(optimized);
       // Everything after optimization (EXPLAIN, plan node conversion, physical planning) sees plain SEARCH calls.
-      return plannerContext.getSearchSealer().unseal(traitPlanner.findBestExp());
+      optimized = plannerContext.getSearchSealer().unseal(traitPlanner.findBestExp());
+      // Only an environment with a worker manager dispatches the plan. One without, like a controller's, compiles the
+      // query for its table names, and may not have the config of the broker that runs it. The physical optimizer
+      // ignores the is_replicated hint.
+      if (_envConfig.getWorkerManager() != null && !plannerContext.isUsePhysicalOptimizer()) {
+        ReplicatedTableValidator.validate(optimized);
+      }
+      return optimized;
     } catch (Throwable e) {
       throw QueryErrorCode.QUERY_PLANNING.asException("Error optimizing query: " + e.getMessage(), e);
     }
@@ -576,7 +587,8 @@ public class QueryEnvironment {
     }
     Map<String, String> options = plannerContext.getOptions();
     SubPlan plan = PinotLogicalQueryPlanner.makePlan(relRoot, tracker, getSpoolMode(options),
-        isSpoolsFeedback(options), _envConfig.defaultHashFunction(), pruneUnnestColumns(options));
+        isSpoolsFeedback(options), _envConfig.defaultHashFunction(), pruneUnnestColumns(options),
+        serversSupportReceiverSpecs());
     PinotDispatchPlanner pinotDispatchPlanner =
         new PinotDispatchPlanner(plannerContext, _envConfig.getWorkerManager(), _envConfig.getRequestId(),
             _envConfig.getTableCache());
@@ -751,6 +763,18 @@ public class QueryEnvironment {
 
   public static ImmutableQueryEnvironment.Config.Builder configBuilder() {
     return ImmutableQueryEnvironment.Config.builder();
+  }
+
+  /// Whether every server can run send nodes whose receivers read different data, see
+  /// [InstanceCapability#MSE_RECEIVER_SPECS]. During a rolling upgrade this is false, and spools only group stages
+  /// that output the same columns.
+  private boolean serversSupportReceiverSpecs() {
+    WorkerManager workerManager = _envConfig.getWorkerManager();
+    if (workerManager == null) {
+      return false;
+    }
+    InstanceCapability capability = InstanceCapability.MSE_RECEIVER_SPECS;
+    return workerManager.getRoutingManager().getMinServerCapabilityRevision(capability) >= capability.revision();
   }
 
   /// Returns the spool mode of the query: the [CommonConstants.Broker.Request.QueryOptionKey#USE_SPOOLS] query option

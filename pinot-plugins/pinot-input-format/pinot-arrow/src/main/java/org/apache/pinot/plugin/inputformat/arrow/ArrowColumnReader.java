@@ -32,6 +32,7 @@ import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.complex.ListVector;
+import org.apache.arrow.vector.util.ReusableByteArray;
 import org.apache.pinot.spi.data.readers.ColumnReader;
 import org.apache.pinot.spi.data.readers.MultiValueResult;
 import org.apache.pinot.spi.utils.PinotDataType;
@@ -52,18 +53,22 @@ import org.apache.pinot.spi.utils.PinotDataType;
 ///   `DECIMAL256`, `LARGEVARCHAR` / `LARGEVARBINARY` / fixed-size binary, and complex types (Map, Struct, Union) —
 ///   reports `null` and is read through the generic [#getValue(int)] accessor
 ///
-/// [#getValue(int)] delegates to [ArrowToPinotTypeConverter] and returns the same canonical JDK types as the row-major
+/// [#getValue(int)] returns the same canonical JDK types as the row-major
 /// path ([ArrowRecordExtractor]) — e.g. `Boolean` for `Bool`, `Map<String, Object>` for Struct / Map, `Object[]` for
 /// List variants, and `LocalDate` / `LocalTime` / `Timestamp` (or the raw epoch value under `extractRawTimeValues`)
 /// for temporal types.
 ///
 /// This class is not thread-safe.
 public class ArrowColumnReader implements ColumnReader {
+  // Don't pin the largest outlier for the lifetime of an in-memory column reader.
+  private static final int MAX_RETAINED_UTF8_SCRATCH_BYTES = 64 * 1024;
   private final String _columnName;
   private final FieldVector _vector;
   private final int _totalDocs;
   private final boolean _isSingleValue;
   private final boolean _extractRawTimeValues;
+  @Nullable
+  private ReusableByteArray _utf8Scratch;
 
   /// Construct an ArrowColumnReader for the given vector, surfacing converted (non-raw) temporal
   /// values — equivalent to [#ArrowColumnReader(String, FieldVector, boolean)] with
@@ -83,9 +88,13 @@ public class ArrowColumnReader implements ColumnReader {
   ///        via the generic [#getValue(int)] path rather than canonical JDK temporal types,
   ///        mirroring `ArrowRecordExtractorConfig.EXTRACT_RAW_TIME_VALUES` on the row-major path
   public ArrowColumnReader(String columnName, FieldVector vector, boolean extractRawTimeValues) {
+    this(columnName, vector, extractRawTimeValues, vector.getValueCount());
+  }
+
+  ArrowColumnReader(String columnName, FieldVector vector, boolean extractRawTimeValues, int totalDocs) {
     _columnName = columnName;
     _vector = vector;
-    _totalDocs = vector.getValueCount();
+    _totalDocs = totalDocs;
     _isSingleValue = !(vector instanceof ListVector);
     _extractRawTimeValues = extractRawTimeValues;
   }
@@ -119,6 +128,9 @@ public class ArrowColumnReader implements ColumnReader {
   public Object getValue(int docId)
       throws IOException {
     checkBounds(docId);
+    if (_vector instanceof VarCharVector strings) {
+      return readUtf8(strings, docId);
+    }
     Object value = _vector.getObject(docId);
     if (value == null) {
       return null;
@@ -184,11 +196,27 @@ public class ArrowColumnReader implements ColumnReader {
   public String getString(int docId)
       throws IOException {
     checkBounds(docId);
-    if (_vector instanceof VarCharVector) {
-      byte[] bytes = ((VarCharVector) _vector).get(docId);
-      return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
+    if (_vector instanceof VarCharVector strings) {
+      return readUtf8(strings, docId);
     }
     throw typeMismatch("STRING");
+  }
+
+  @Nullable
+  final String readUtf8(VarCharVector strings, int index) {
+    if (strings.isNull(index)) {
+      return null;
+    }
+    if (_utf8Scratch == null) {
+      _utf8Scratch = new ReusableByteArray();
+    }
+    strings.read(index, _utf8Scratch);
+    byte[] bytes = _utf8Scratch.getBuffer();
+    int length = (int) _utf8Scratch.getLength();
+    if (bytes.length > MAX_RETAINED_UTF8_SCRATCH_BYTES) {
+      _utf8Scratch = null;
+    }
+    return new String(bytes, 0, length, StandardCharsets.UTF_8);
   }
 
   @Override
@@ -392,7 +420,7 @@ public class ArrowColumnReader implements ColumnReader {
     }
   }
 
-  private void checkBounds(int docId) {
+  final void checkBounds(int docId) {
     if (docId < 0 || docId >= _totalDocs) {
       throw new IndexOutOfBoundsException(
           "docId " + docId + " is out of range [0, " + _totalDocs + ") for column " + _columnName);

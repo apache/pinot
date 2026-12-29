@@ -90,6 +90,7 @@ public abstract class QuickStartBase {
       "examples/batch/billing",
       "examples/batch/fineFoodReviews",
       "examples/batch/testUnnest",
+      "examples/batch/upsertOrders",
       // Star Schema Benchmark tables, used by the multi-stage engine sample queries.
       "examples/batch/ssb/customer",
       "examples/batch/ssb/dates",

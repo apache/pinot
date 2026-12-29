@@ -71,8 +71,8 @@ public class DocIdVirtualColumnProvider implements VirtualColumnProvider {
     }
 
     @Override
-    public Pairs.IntPair getDocIds(int dictId) {
-      return new Pairs.IntPair(dictId, dictId);
+    public Pairs.IntPair getDocIds(int dictId, int numDocs) {
+      return new Pairs.IntPair(Math.min(dictId, numDocs), Math.min(dictId, numDocs - 1));
     }
 
     @Override

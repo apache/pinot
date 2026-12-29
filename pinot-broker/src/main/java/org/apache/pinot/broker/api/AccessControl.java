@@ -183,6 +183,14 @@ public interface AccessControl extends FineGrainedAccessControl {
     return false;
   }
 
+  /// Authorizes a multi-stage materialized view refresh, first for the destination alone and then for the
+  /// destination and the sources of the compiled and physical plans. Regular query authorization still applies.
+  /// An override must authenticate the requester, authorize complete source reads and ensure that publishing the
+  /// result cannot expose data to readers whose source access is more restricted. A refresh marker is not a grant.
+  default boolean canRefreshMaterializedView(RequesterIdentity identity, String viewTableName, Set<String> tableNames) {
+    return allowsUnrestrictedTableReads(tableNames);
+  }
+
   /// Returns RLS/CLS filters for a particular table. By default, there are no RLS/CLS filters on any table.
   /// @param requesterIdentity requested identity
   /// @param table Table used in the query. Table name can be with or without tableType.
@@ -197,6 +205,43 @@ public interface AccessControl extends FineGrainedAccessControl {
   /// Providers whose filter lookup hides policies for ungranted names must override this method.
   default Optional<List<String>> getRowFiltersForLogicalScan(RequesterIdentity requesterIdentity, String exactName) {
     return Optional.of(getRowColFilters(requesterIdentity, exactName).getRLSFilters().orElse(List.of()));
+  }
+
+  /// Applies the same table and action checks before storing a cursor and on subsequent reads.
+  /// Stored results cannot be rewritten with the current requester's row filters.
+  static AuthorizationResult authorizeCursorTables(AccessControl accessControl, @Nullable RequesterIdentity requester,
+      @Nullable HttpHeaders headers, Set<String> tables, Set<String> logicalTables, Set<String> physicalTables,
+      boolean rowFiltersEnabled) {
+    TableAuthorizationResult result = accessControl.authorize(requester, tables);
+    if (!result.hasAccess()) {
+      return result;
+    }
+    for (String table : tables) {
+      if (!accessControl.authorize(headers, TargetType.TABLE, table, Actions.Table.QUERY).hasAccess()
+          || (rowFiltersEnabled && !logicalTables.contains(table) && hasRowFilters(accessControl, requester, table))) {
+        return new BasicAuthorizationResultImpl(false, "Permission denied.");
+      }
+    }
+    if (!physicalTables.isEmpty()) {
+      result = accessControl.authorizePhysicalTables(requester, physicalTables);
+      if (!result.hasAccess()) {
+        return result;
+      }
+      for (String table : physicalTables) {
+        if (!accessControl.authorize(headers, TargetType.TABLE, table, Actions.Table.QUERY).hasAccess()
+            || (rowFiltersEnabled && accessControl.hasPhysicalTableRowFilters(requester, table))) {
+          return new BasicAuthorizationResultImpl(false, "Permission denied.");
+        }
+      }
+    }
+    if (rowFiltersEnabled) {
+      for (String table : logicalTables) {
+        if (!accessControl.getRowFiltersForLogicalScan(requester, table).map(List::isEmpty).orElse(false)) {
+          return new BasicAuthorizationResultImpl(false, "Permission denied.");
+        }
+      }
+    }
+    return result;
   }
 
   /// Checks for row filters on a table the caller has already been authorized to access. For a typed table, also

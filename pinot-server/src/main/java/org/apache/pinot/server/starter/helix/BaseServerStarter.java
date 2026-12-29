@@ -87,6 +87,7 @@ import org.apache.pinot.common.utils.tls.TlsUtils;
 import org.apache.pinot.common.version.PinotVersion;
 import org.apache.pinot.core.common.datatable.DataTableBuilderFactory;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
+import org.apache.pinot.core.data.manager.StoredSegmentSourcePolicy;
 import org.apache.pinot.core.data.manager.realtime.RealtimeConsumptionRateManager;
 import org.apache.pinot.core.data.manager.realtime.ServerRateLimitConfigChangeListener;
 import org.apache.pinot.core.instance.context.ServerContext;
@@ -188,6 +189,8 @@ public abstract class BaseServerStarter implements ServiceStartable {
   protected ThreadAccountant _threadAccountant;
   protected QueryKillingManager _queryKillingManager;
   protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
+  @Nullable
+  private ContinuousJfrStarter _continuousJfrStarter;
   protected volatile boolean _isServerReadyToServeQueries = false;
   protected ScheduledExecutorService _helixMessageCountScheduler;
   protected ServerReloadJobStatusCache _reloadJobStatusCache;
@@ -207,6 +210,8 @@ public abstract class BaseServerStarter implements ServiceStartable {
     _helixClusterName = _serverConf.getProperty(CommonConstants.Helix.CONFIG_OF_CLUSTER_NAME);
     ServiceStartableUtils.applyClusterConfig(_serverConf, _zkAddress, _helixClusterName, ServiceRole.SERVER);
     applyCustomConfigs(_serverConf);
+    StoredSegmentSourcePolicy.validateConfiguredSources(
+        _serverConf.getCommaSeparatedList(Server.CONFIG_OF_SEGMENT_DOWNLOAD_ALLOWED_SOURCES, List.of()));
     ServerContext.getInstance().setQueryOperatorFactoryProvider(createQueryOperatorFactoryProvider(_serverConf));
 
     PinotInsecureMode.setPinotInInsecureMode(
@@ -302,7 +307,8 @@ public abstract class BaseServerStarter implements ServiceStartable {
     _helixManager = HelixManagerFactory.getZKHelixManager(_helixClusterName, _instanceId,
         org.apache.helix.InstanceType.PARTICIPANT, _zkAddress);
 
-    _clusterConfigChangeHandler.registerClusterConfigChangeListener(ContinuousJfrStarter.INSTANCE);
+    _continuousJfrStarter = new ContinuousJfrStarter(_instanceId);
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener(_continuousJfrStarter);
     initTransitionThreadPoolManager();
 
     NettyInspector.logAllChecks();
@@ -1076,6 +1082,9 @@ public abstract class BaseServerStarter implements ServiceStartable {
   public void stop() {
     LOGGER.info("Shutting down Pinot server");
     long startTimeMs = System.currentTimeMillis();
+    if (_continuousJfrStarter != null) {
+      _continuousJfrStarter.close();
+    }
 
     _adminApiApplication.startShuttingDown();
     _helixAdmin.setConfig(_instanceConfigScope,

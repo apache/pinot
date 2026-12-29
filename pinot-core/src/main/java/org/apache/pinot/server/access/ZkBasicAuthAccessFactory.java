@@ -39,6 +39,7 @@ import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 import org.apache.pinot.spi.auth.server.RequesterIdentity;
 import org.apache.pinot.spi.config.user.ComponentType;
 import org.apache.pinot.spi.config.user.RoleType;
+import org.apache.pinot.spi.config.user.UserConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 
@@ -137,15 +138,19 @@ public class ZkBasicAuthAccessFactory implements AccessControlFactory {
       if (_userCache == null) {
         initUserCache();
       }
-      Map<String, ZkBasicAuthPrincipal> name2principal =
-          BasicAuthPrincipalUtils.extractBasicAuthPrincipals(_userCache.getAllServerUserConfig()).stream()
-              .collect(Collectors.toMap(ZkBasicAuthPrincipal::getName, p -> p));
+      // Keep ambiguous normalized names unavailable. Only construct a principal for a requested account.
+      Map<String, List<UserConfig>> configsByName = _userCache.getAllServerUserConfig().stream()
+          .collect(Collectors.groupingBy(config -> config.getUserName().trim()));
 
       for (Map.Entry<String, String> entry : name2password.entrySet()) {
-        ZkBasicAuthPrincipal principal = name2principal.get(entry.getKey());
-        if (principal != null && BcryptUtils.checkpwWithCache(entry.getValue(), principal.getPassword(),
+        List<UserConfig> configs = configsByName.get(entry.getKey());
+        if (configs == null || configs.size() != 1) {
+          continue;
+        }
+        Optional<ZkBasicAuthPrincipal> principal = BasicAuthPrincipalUtils.tryExtractBasicAuthPrincipal(configs.get(0));
+        if (principal.isPresent() && BcryptUtils.checkpwWithCache(entry.getValue(), principal.get().getPassword(),
             _userCache.getUserPasswordAuthCache())) {
-          return Optional.of(principal);
+          return principal;
         }
       }
       return Optional.empty();

@@ -164,10 +164,11 @@ public class ZkBasicAuthAccessControlFactory extends AccessControlFactory {
           continue;
         }
 
-        ZkBasicAuthPrincipal principal = BasicAuthPrincipalUtils.extractBasicAuthPrincipal(userConfig);
+        Optional<ZkBasicAuthPrincipal> principal = BasicAuthPrincipalUtils.tryExtractBasicAuthPrincipal(userConfig);
         // A user config can change while credentials are being verified.
-        if (passwordMatches(principal, password) && _userCache.getBrokerUserConfigForUsername(username) == userConfig) {
-          return Optional.of(principal);
+        if (principal.isPresent() && passwordMatches(principal.get(), password)
+            && _userCache.getBrokerUserConfigForUsername(username) == userConfig) {
+          return principal;
         }
       }
       return Optional.empty();

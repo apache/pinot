@@ -43,6 +43,7 @@ import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.PlanNode.NodeHint;
 import org.apache.pinot.query.planner.plannode.PlanNodeVisitor;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
+import org.apache.pinot.query.planner.plannode.ReceiverSpec;
 import org.apache.pinot.query.planner.plannode.SetOpNode;
 import org.apache.pinot.query.planner.plannode.SortNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
@@ -217,20 +218,51 @@ public class PlanNodeSerializer {
       }
       assert !receiverStageIds.isEmpty() : "Receiver stage IDs should not be empty";
 
-      Plan.MailboxSendNode mailboxSendNode =
+      Plan.MailboxSendNode.Builder mailboxSendNode =
           Plan.MailboxSendNode.newBuilder()
               .setReceiverStageId(receiverStageIds.get(0)) // to keep backward compatibility
               .addAllReceiverStageIds(receiverStageIds)
           .setExchangeType(convertExchangeType(node.getExchangeType()))
-          .setDistributionType(convertDistributionType(node.getDistributionType()))
           .addAllKeys(node.getKeys())
           .setPrePartitioned(node.isPrePartitioned())
           .setHashFunction(node.getHashFunction())
           .addAllCollations(convertCollations(node.getCollations()))
-          .setSort(node.isSort())
-          .build();
-      builder.setMailboxSendNode(mailboxSendNode);
+          .setSort(node.isSort());
+      List<Plan.ReceiverSpec> receiverSpecs = convertReceiverSpecs(node);
+      if (receiverSpecs.isEmpty()) {
+        mailboxSendNode.setDistributionType(convertDistributionType(node.getDistributionType()));
+      } else {
+        // A server that does not know receiverSpecs would send the same data to every receiver. PER_RECEIVER makes it
+        // fail instead, see plan.proto.
+        mailboxSendNode.setDistributionType(Plan.DistributionType.PER_RECEIVER)
+            .setDefaultDistributionType(convertDistributionType(node.getDistributionType()))
+            .addAllReceiverSpecs(receiverSpecs);
+      }
+      builder.setMailboxSendNode(mailboxSendNode.build());
       return null;
+    }
+
+    /// Only the explicit specs that differ from the default are written, so a node with uniform receivers keeps the
+    /// wire format of the versions without specs.
+    private static List<Plan.ReceiverSpec> convertReceiverSpecs(MailboxSendNode node) {
+      if (node.hasUniformReceivers()) {
+        return List.of();
+      }
+      List<Plan.ReceiverSpec> result = new ArrayList<>();
+      for (ReceiverSpec spec : node.getReceiverSpecs()) {
+        if (spec.equals(node.getDefaultReceiverSpec(spec.receiverStageId()))) {
+          continue;
+        }
+        Plan.ReceiverSpec.Builder specBuilder = Plan.ReceiverSpec.newBuilder()
+            .setReceiverStageId(spec.receiverStageId())
+            .setDistributionType(convertDistributionType(spec.distributionType()))
+            .addAllKeys(spec.keys());
+        if (spec.columnMask() != null) {
+          specBuilder.setColumnMask(Plan.ColumnMask.newBuilder().addAllColumns(spec.columnMask()));
+        }
+        result.add(specBuilder.build());
+      }
+      return result;
     }
 
     @Override

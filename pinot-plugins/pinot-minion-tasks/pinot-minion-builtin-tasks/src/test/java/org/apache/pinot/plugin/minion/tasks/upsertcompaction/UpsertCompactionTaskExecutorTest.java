@@ -64,7 +64,6 @@ import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.utils.SegmentMetadataUtils;
 import org.apache.pinot.spi.config.table.SegmentZKPropsConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
-import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -283,8 +282,8 @@ public class UpsertCompactionTaskExecutorTest {
         // Valid doc ids are fetched from the servers over HTTP, so stub them
         minionTaskUtils.when(
             () -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(Mockito.eq(REALTIME_TABLE_NAME),
-                Mockito.eq(segmentName), Mockito.anyString(), Mockito.any(), Mockito.anyLong(), Mockito.anyLong(),
-                Mockito.anyString())).thenReturn(validDocIds);
+                Mockito.eq(segmentName), Mockito.anyString(), Mockito.any(), Mockito.anyLong(),
+                Mockito.anyLong())).thenReturn(validDocIds);
         compactedIndexDir =
             executor.convert(pinotTaskConfig, originalIndexDir, new File(tempDir, "compactedSegment")).getFile();
       }
@@ -456,7 +455,7 @@ public class UpsertCompactionTaskExecutorTest {
           MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH, 1L);
       verifyNoMoreInteractions(_minionMetrics);
       mocked.verify(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(anyString(), anyString(), anyString(),
-          any(), anyLong(), anyLong(), anyString()), never());
+          any(), anyLong(), anyLong()), never());
     }
   }
 
@@ -474,7 +473,7 @@ public class UpsertCompactionTaskExecutorTest {
       assertEquals(executor._zkDataCrcReads, 0);
       // The replicas are still checked against the generator (ZK) CRC, not the CRC of the downloaded copy.
       mocked.verify(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(eq(REALTIME_TABLE_NAME),
-          eq(SEGMENT_NAME), eq(ValidDocIdsType.SNAPSHOT.name()), any(), eq(EXPECTED_CRC), eq(DATA_CRC), eq("EQUAL")));
+          eq(SEGMENT_NAME), eq(ValidDocIdsType.SNAPSHOT.name()), any(), eq(EXPECTED_CRC), eq(DATA_CRC)));
       verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
           MinionMeter.UPSERT_COMPACTION_EMPTY_VALID_DOC_IDS_SKIPPED, 1L);
       verifyNoMoreInteractions(_minionMetrics);
@@ -502,21 +501,27 @@ public class UpsertCompactionTaskExecutorTest {
   }
 
   @Test
-  public void testConvertMetersWhenNoValidDocIdsFromServers()
+  public void testConvertMetersAndRethrowsWhenNoOnlineServer()
       throws Exception {
+    HelixAdmin admin = mock(HelixAdmin.class);
+    ExternalView externalView = new ExternalView(REALTIME_TABLE_NAME);
+    externalView.getRecord().getMapFields().put(SEGMENT_NAME, Map.of("server1", SegmentStateModel.OFFLINE));
+    when(admin.getResourceExternalView(CLUSTER_NAME, REALTIME_TABLE_NAME)).thenReturn(externalView);
+    HelixManager helixManager = mock(HelixManager.class);
+    when(helixManager.getClusterName()).thenReturn(CLUSTER_NAME);
+    when(helixManager.getClusterManagmentTool()).thenReturn(admin);
+    MinionContext.getInstance().setHelixManager(helixManager);
+
     TestableExecutor executor = newExecutor();
     PinotTaskConfig task = createTaskConfig(false);
-    try (MockedConstruction<SegmentMetadataImpl> ignored = mockSegmentMetadata(EXPECTED_CRC);
-        MockedStatic<MinionTaskUtils> mocked = mockStatic(MinionTaskUtils.class, CALLS_REAL_METHODS)) {
-      stubValidDocIdsFetch(mocked).thenReturn(null);
-
+    try (MockedConstruction<SegmentMetadataImpl> ignored = mockSegmentMetadata(EXPECTED_CRC)) {
       IllegalStateException e =
           expectThrows(IllegalStateException.class, () -> executor.convert(task, _indexDir, _workingDir));
-      assertTrue(e.getMessage().contains("No validDocIds found from all servers"), e.getMessage());
+      assertTrue(e.getMessage().contains("Failed to find any ONLINE servers"), e.getMessage());
       verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
           MinionMeter.UPSERT_COMPACTION_VALID_DOC_IDS_FETCH_FAILURES, 1L);
       verifyNoMoreInteractions(_minionMetrics);
-      verify(_eventObserver).notifyProgress(eq(task), contains("No validDocIds found from all servers"));
+      verify(_eventObserver).notifyProgress(eq(task), contains("Failed to find any ONLINE servers"));
     }
   }
 
@@ -605,7 +610,7 @@ public class UpsertCompactionTaskExecutorTest {
           () -> executor.convert(createTaskConfig(false, zkCopyMetadata.getCrc()), downloadedCopy, _workingDir));
       assertTrue(e.getMessage().contains("Crc mismatched"), e.getMessage());
       mocked.verify(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(anyString(), anyString(), anyString(),
-          any(), anyLong(), anyLong(), anyString()), never());
+          any(), anyLong(), anyLong()), never());
     }
     verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
         MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH, 1L);
@@ -645,8 +650,7 @@ public class UpsertCompactionTaskExecutorTest {
         File compacted = executor.convert(task, downloadedCopy, _workingDir).getFile();
         assertEquals(new SegmentMetadataImpl(compacted).getTotalDocs(), 1);
         mocked.verify(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(eq(REALTIME_TABLE_NAME),
-            eq(SEGMENT_NAME), anyString(), any(), eq(zkCopyMetadata.getCrc()), eq(downloadedMetadata.getDataCrc()),
-            anyString()));
+            eq(SEGMENT_NAME), anyString(), any(), eq(zkCopyMetadata.getCrc()), eq(downloadedMetadata.getDataCrc())));
         verify(_minionMetrics, never()).addMeteredTableValue(anyString(),
             eq(MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH), anyLong());
       } else {
@@ -654,7 +658,7 @@ public class UpsertCompactionTaskExecutorTest {
             () -> executor.convert(task, downloadedCopy, _workingDir));
         assertTrue(e.getMessage().contains("Crc mismatched"), e.getMessage());
         mocked.verify(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(anyString(), anyString(), anyString(),
-            any(), anyLong(), anyLong(), anyString()), never());
+            any(), anyLong(), anyLong()), never());
         verify(_minionMetrics).addMeteredTableValue(REALTIME_TABLE_NAME,
             MinionMeter.UPSERT_COMPACTION_DOWNLOADED_SEGMENT_CRC_MISMATCH, 1L);
         verifyNoMoreInteractions(_minionMetrics);
@@ -707,10 +711,7 @@ public class UpsertCompactionTaskExecutorTest {
   private static TableConfig createUpsertTableConfig() {
     UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
     upsertConfig.setSnapshot(Enablement.ENABLE);
-    Map<String, Map<String, String>> taskTypeConfigs =
-        Map.of(TASK_TYPE, Map.of(UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY, "EQUAL"));
-    return new TableConfigBuilder(TableType.REALTIME).setTableName("testTable").setUpsertConfig(upsertConfig)
-        .setTaskConfig(new TableTaskConfig(taskTypeConfigs)).build();
+    return new TableConfigBuilder(TableType.REALTIME).setTableName("testTable").setUpsertConfig(upsertConfig).build();
   }
 
   private static TableConfig createRealSegmentTableConfig(boolean nullHandlingEnabled,
@@ -778,7 +779,7 @@ public class UpsertCompactionTaskExecutorTest {
 
   private static OngoingStubbing<RoaringBitmap> stubValidDocIdsFetch(MockedStatic<MinionTaskUtils> mocked) {
     return mocked.when(() -> MinionTaskUtils.getValidDocIdFromServerMatchingCrc(anyString(), anyString(),
-        anyString(), any(), anyLong(), anyLong(), anyString()));
+        anyString(), any(), anyLong(), anyLong()));
   }
 
   /// Registers the given ONLINE replicas of the segment with the minion's Helix view, and returns its Helix admin.

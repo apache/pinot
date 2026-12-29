@@ -36,9 +36,8 @@ import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
-import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
-import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 
 
@@ -51,10 +50,10 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 ///   both without a filter and with a filter: with a filter, each segment contributes towards the LIMIT only the
 ///   number of rows that _provably_ match the filter based on min/max metadata (its total docs if it fully
 ///   matches, 0 otherwise). Using this lower bound on matching rows keeps the boundary safe, so segments are never
-///   pruned when they might still hold a top-n matching row. The optimization is skipped when null handling is active
-///   for the order-by/predicate columns because nulls are stored as a default value that pollutes the min/max
-///   metadata (see #18685). Protected top-1 queries can also prune when stable bounds prove that the remaining
-///   segments cannot beat a segment that is entirely within the row policy.
+///   pruned when they might still hold a top-n matching row. With null handling enabled, a segment that may contain
+///   nulls in the order-by column is always kept without contributing towards the LIMIT, and one that may contain
+///   nulls in a predicate column never provably matches that predicate. Protected top-1 queries can also prune when
+///   stable bounds prove that the remaining segments cannot beat a segment that is entirely within the row policy.
 @SuppressWarnings({"rawtypes", "unchecked"})
 public class SelectionQuerySegmentPruner implements SegmentPruner {
 
@@ -74,16 +73,10 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
       return true;
     }
     // With a filter, only the order-by-on-identifier path can prune safely (the selection-only path relies on exact
-    // doc counts, which a filter invalidates). Additionally, null handling must not be active for the order-by column,
-    // because nulls are stored as a default value that pollutes the column min/max metadata used for sorting and the
-    // boundary.
+    // doc counts, which a filter invalidates).
     List<OrderByExpressionContext> orderByExpressions = query.getOrderByExpressions();
-    if (orderByExpressions == null) {
-      return false;
-    }
-    ExpressionContext firstOrderByExpression = orderByExpressions.get(0).getExpression();
-    return firstOrderByExpression.getType() == ExpressionContext.Type.IDENTIFIER
-        && !isNullHandlingActive(query, firstOrderByExpression.getIdentifier());
+    return orderByExpressions != null
+        && orderByExpressions.get(0).getExpression().getType() == ExpressionContext.Type.IDENTIFIER;
   }
 
   @Override
@@ -102,10 +95,12 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
       return isApplicableTo(query) ? pruneProtectedTop1(segments, query) : segments;
     }
 
-    // The upsert and deleted-doc signals are uniform for an ordinary table, so the first segment suffices.
-    IndexSegment firstSegment = segments.get(0);
-    if (firstSegment.getValidDocIds() != null || firstSegment.hasDeletedDocIds()) {
-      return segments;
+    // Skip the pruning when a segment can have replaced or deleted docs, which are included in the total docs but not
+    // returned. Check all the segments because a logical table can have both upsert and regular tables.
+    for (IndexSegment segment : segments) {
+      if (segment.getValidDocIds() != null || segment.hasDeletedDocIds()) {
+        return segments;
+      }
     }
 
     if (query.getOrderByExpressions() == null) {
@@ -257,15 +252,23 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
     List<MinMaxValue> minMaxValues = new ArrayList<>(numSegments);
     for (int i = 0; i < numSegments; i++) {
       IndexSegment segment = segments.get(i);
-      DataSourceMetadata dataSourceMetadata =
-          segment.getDataSource(firstOrderByColumn, query.getSchema()).getDataSourceMetadata();
+      // Read the total docs before checking nulls and min/max value, so that the checks cover all the counted docs even
+      // when a mutable segment is indexing new docs
+      int totalDocs = segment.getSegmentMetadata().getTotalDocs();
+      DataSource dataSource = segment.getDataSource(firstOrderByColumn, query.getSchema());
+      // Always keep the segment if it may contain nulls
+      if (mayContainNulls(dataSource, query)) {
+        selectedSegments.add(segment);
+        continue;
+      }
+      DataSourceMetadata dataSourceMetadata = dataSource.getDataSourceMetadata();
       Comparable minValue = dataSourceMetadata.getMinValue();
       Comparable maxValue = dataSourceMetadata.getMaxValue();
       // Always keep the segment if it does not have column min/max value in the metadata
       if (minValue == null || maxValue == null) {
         selectedSegments.add(segment);
       } else {
-        minMaxValues.add(new MinMaxValue(i, minValue, maxValue));
+        minMaxValues.add(new MinMaxValue(i, totalDocs, minValue, maxValue));
       }
     }
     if (minMaxValues.isEmpty()) {
@@ -288,7 +291,7 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
         IndexSegment segment = segments.get(minMaxValue._index);
         if (remainingDocs > 0) {
           selectedSegments.add(segment);
-          remainingDocs -= guaranteedMatchingDocs(segment, query);
+          remainingDocs -= guaranteedMatchingDocs(segment, minMaxValue._totalDocs, query);
           maxValue = minMaxValue._maxValue;
         } else {
           // After getting enough documents, prune all the segments with min value larger than the current max value, or
@@ -315,7 +318,7 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
         IndexSegment segment = segments.get(minMaxValue._index);
         if (remainingDocs > 0) {
           selectedSegments.add(segment);
-          remainingDocs -= guaranteedMatchingDocs(segment, query);
+          remainingDocs -= guaranteedMatchingDocs(segment, minMaxValue._totalDocs, query);
           minValue = minMaxValue._minValue;
         } else {
           // After getting enough documents, prune all the segments with max value smaller than the current min value,
@@ -340,8 +343,9 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
   ///   its rows (based on min/max metadata), and 0 otherwise. Using 0 for segments that only partially (or not provably
   ///   fully) match is a safe under-count: such segments are still kept (they overlap the boundary), but they never let
   ///   the boundary advance past rows they might contain.
-  private long guaranteedMatchingDocs(IndexSegment segment, QueryContext query) {
-    int totalDocs = segment.getSegmentMetadata().getTotalDocs();
+  ///
+  /// The total docs must be read before any column of the segment is checked, see [#pruneSelectionOrderBy].
+  private long guaranteedMatchingDocs(IndexSegment segment, int totalDocs, QueryContext query) {
     FilterContext filter = query.getFilter();
     if (filter == null) {
       return totalDocs;
@@ -381,21 +385,18 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
   }
 
   /// Returns `true` only if all rows of the segment provably satisfy the predicate, based on the predicate
-  /// column's min/max metadata. Only identifier predicates on non-nullable columns of types `RANGE` (e.g.
-  /// `>, >=, <, <=`), `EQ` (`=`) and `NOT_EQ` (`<>`) are supported; everything else
-  /// conservatively returns `false`.
+  /// column's min/max metadata. Only identifier predicates of types `RANGE` (e.g. `>, >=, <, <=`), `EQ` (`=`) and
+  /// `NOT_EQ` (`<>`) on columns without nulls are supported; everything else conservatively returns `false`.
   private boolean predicateFullyMatches(IndexSegment segment, Predicate predicate, QueryContext query) {
     ExpressionContext lhs = predicate.getLhs();
     if (lhs.getType() != ExpressionContext.Type.IDENTIFIER) {
       return false;
     }
-    String column = lhs.getIdentifier();
-    // Nulls are stored as a default value that pollutes the column min/max metadata (and are excluded from comparisons
-    // under null handling), so full-match cannot be reasoned about when null handling is active for the column.
-    if (isNullHandlingActive(query, column)) {
+    DataSource dataSource = segment.getDataSource(lhs.getIdentifier(), query.getSchema());
+    // Null rows never satisfy a comparison under null handling, so a segment that may contain nulls is not a full match
+    if (mayContainNulls(dataSource, query)) {
       return false;
     }
-    DataSource dataSource = segment.getDataSource(column, query.getSchema());
     DataSourceMetadata dataSourceMetadata = dataSource.getDataSourceMetadata();
     Comparable minValue = dataSourceMetadata.getMinValue();
     Comparable maxValue = dataSourceMetadata.getMaxValue();
@@ -421,7 +422,7 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
         case NOT_EQ: {
           Comparable value = convertValue(((NotEqPredicate) predicate).getValue(), dataType);
           // All rows differ from the value iff the value lies outside [min, max].
-          return value.compareTo(minValue) < 0 || value.compareTo(maxValue) > 0;
+          return isLessThan(value, minValue) || isLessThan(maxValue, value);
         }
         default:
           return false;
@@ -444,7 +445,7 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
           return false;
         }
       } else {
-        if (minValue.compareTo(lowerBoundValue) <= 0) {
+        if (!isLessThan(lowerBoundValue, minValue)) {
           return false;
         }
       }
@@ -457,7 +458,7 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
           return false;
         }
       } else {
-        if (maxValue.compareTo(upperBoundValue) >= 0) {
+        if (!isLessThan(maxValue, upperBoundValue)) {
           return false;
         }
       }
@@ -465,33 +466,30 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
     return true;
   }
 
-  /// Returns whether null handling is active for the column, in which case this optimization must be skipped. Pinot
-  /// stores nulls as a default value that pollutes the column min/max metadata and the total doc count; only when null
-  /// handling is enabled are those null rows excluded from comparisons, which is when the pollution becomes unsafe to
-  /// reason about (with null handling disabled, nulls are simply the default value and the min/max stay accurate). This
-  /// mirrors the null caution in `SelectionPlanNode#isSorted`.
+  /// Returns whether the query may read nulls from the column in this segment, in which case the column min/max
+  /// metadata does not describe its rows: nulls are stored as a default value, which is included in the min/max. With
+  /// null handling disabled, nulls are regular rows with the default value, so the min/max stay accurate.
   ///
-  /// A column carries null semantics only when null handling is enabled for the query **and** the column is
-  /// nullable. Nullability follows the same resolution used at segment build time (e.g.
-  /// `BaseSegmentCreator#isNullable`): under column-based null handling the per-column
-  /// [FieldSpec#isNullable] flag, otherwise (table/query-level null handling) all columns are nullable. The check
-  /// is conservative: an unknown schema or column is treated as null-handling-active.
-  private static boolean isNullHandlingActive(QueryContext query, String column) {
+  /// Nulls are read from the null value vector, so a column without one, or with an empty one, has no nulls. The
+  /// segment is not acquired at this point, so the null bitmap must not be read here.
+  private static boolean mayContainNulls(DataSource dataSource, QueryContext query) {
     if (!query.isNullHandlingEnabled()) {
-      // Null semantics are off: nulls are just the default value, so min/max and doc counts stay accurate.
       return false;
     }
-    Schema schema = query.getSchema();
-    if (schema == null) {
-      return true;
+    NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
+    return nullValueVector != null && !nullValueVector.isNonNull();
+  }
+
+  /// Returns whether the first value is strictly less than the second one. FLOAT and DOUBLE are compared as primitives,
+  /// which is how raw values are filtered: -0.0 equals 0.0, whereas [Comparable#compareTo] orders -0.0 before 0.0.
+  private static boolean isLessThan(Comparable value1, Comparable value2) {
+    if (value1 instanceof Double double1) {
+      return double1 < (Double) value2;
     }
-    if (schema.isEnableColumnBasedNullHandling()) {
-      // Column-based null handling: only nullable columns carry nulls.
-      FieldSpec fieldSpec = schema.getFieldSpecFor(column);
-      return fieldSpec == null || fieldSpec.isNullable();
+    if (value1 instanceof Float float1) {
+      return float1 < (Float) value2;
     }
-    // Table/query-level (legacy) null handling applies null semantics to all columns.
-    return true;
+    return value1.compareTo(value2) < 0;
   }
 
   private static boolean isNaN(Comparable value) {
@@ -508,11 +506,13 @@ public class SelectionQuerySegmentPruner implements SegmentPruner {
 
   private static class MinMaxValue {
     final int _index;
+    final int _totalDocs;
     final Comparable _minValue;
     final Comparable _maxValue;
 
-    private MinMaxValue(int index, Comparable minValue, Comparable maxValue) {
+    private MinMaxValue(int index, int totalDocs, Comparable minValue, Comparable maxValue) {
       _index = index;
+      _totalDocs = totalDocs;
       _minValue = minValue;
       _maxValue = maxValue;
     }

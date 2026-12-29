@@ -37,6 +37,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 import javax.inject.Singleton;
 import javax.net.ssl.SSLContext;
 import nl.altindag.ssl.SSLFactory;
@@ -70,6 +71,7 @@ import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
 import org.apache.pinot.common.config.TlsConfig;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.function.FunctionRegistry;
+import org.apache.pinot.common.helix.ExtraInstanceConfig;
 import org.apache.pinot.common.http.PoolingHttpClientConnectionManagerHelper;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metrics.ControllerGauge;
@@ -241,6 +243,8 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   protected RebalancePreChecker _rebalancePreChecker;
   protected TableRebalanceManager _tableRebalanceManager;
   protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
+  @Nullable
+  private ContinuousJfrStarter _continuousJfrStarter;
   protected MaterializedViewConsistencyManager _materializedViewConsistencyManager;
 
   @Override
@@ -832,7 +836,8 @@ public abstract class BaseControllerStarter implements ServiceStartable {
       _serviceStatusCallbackList.add(generateResourceUtilizationCheckerStatusCallback());
     }
 
-    _clusterConfigChangeHandler.registerClusterConfigChangeListener(ContinuousJfrStarter.INSTANCE);
+    _continuousJfrStarter = new ContinuousJfrStarter(_helixParticipantInstanceId);
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener(_continuousJfrStarter);
     _clusterConfigChangeHandler.registerClusterConfigChangeListener(
         ConsumingSegmentConsistencyModeListener.getInstance());
     LOGGER.info("Registered ConsumingSegmentConsistencyModeListener as cluster config change listener");
@@ -1081,6 +1086,12 @@ public abstract class BaseControllerStarter implements ServiceStartable {
         }
       }
     }
+    String controllerVip = _config.generateVipUrl();
+    ExtraInstanceConfig extraConfig = new ExtraInstanceConfig(instanceConfig);
+    if (!controllerVip.equals(extraConfig.getControllerVipUrl())) {
+      extraConfig.setControllerVipUrl(controllerVip);
+      updated = true;
+    }
     updated |= HelixHelper.addDefaultTags(instanceConfig, () -> List.of(Helix.CONTROLLER_INSTANCE));
     updated |= HelixHelper.removeDisabledPartitions(instanceConfig);
     updated |= HelixHelper.updatePinotVersion(instanceConfig);
@@ -1202,6 +1213,9 @@ public abstract class BaseControllerStarter implements ServiceStartable {
 
   @Override
   public void stop() {
+    if (_continuousJfrStarter != null) {
+      _continuousJfrStarter.close();
+    }
     switch (_controllerMode) {
       case DUAL:
         stopPinotController();

@@ -80,9 +80,10 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
   }
 
   /// Returns whether some documents may be UNKNOWN to this filter, that is whether [#getNulls] may be non-empty. The
-  /// answer comes from metadata rather than from evaluating the filter, so it may be pessimistic, and it is `false`
-  /// whenever null handling is disabled, since every document then reads as a value. A parent that derives its result
-  /// from the two-valued shortcuts alone, such as a negation counting the complement, consults this before doing so.
+  /// answer comes from metadata rather than from evaluating the filter, so it may be pessimistic. With null handling
+  /// disabled every document reads as a value, so a filter only has UNKNOWN documents when its index cannot evaluate
+  /// some of them yet. A parent that derives its result from the two-valued shortcuts alone, such as a negation
+  /// counting the complement, consults this before doing so.
   public boolean mayHaveNulls() {
     return _nullHandlingEnabled;
   }
@@ -110,6 +111,9 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
 
   /// Returns the exact filtered docIds for the operator. Implementations that cannot produce a bitmap directly are
   /// materialized once through the filter operator itself so callers can reuse the same primitive.
+  ///
+  /// The docIds are always below the number of documents the operator was created with, and match-all stands for all
+  /// the documents below it, which [#getNumMatchingDocs] counts.
   public FilteredDocIds getFilteredDocIds() {
     if (_filteredDocIds != null) {
       return _filteredDocIds;
@@ -163,7 +167,7 @@ public abstract class BaseFilterOperator extends BaseOperator<FilterBlock> {
     if (nulls instanceof EmptyDocIdSet) {
       return trues;
     }
-    return trues instanceof EmptyDocIdSet ? nulls : new OrDocIdSet(List.of(trues, nulls), _numDocs);
+    return trues instanceof EmptyDocIdSet ? nulls : new OrDocIdSet(List.of(trues, nulls));
   }
 
   /// Returns the document IDs in which the predicate evaluates to NULL, derived as the ones that are neither false

@@ -86,6 +86,16 @@ public class RoaringBitmapUtils {
     return bitmap.toMutableRoaringBitmap();
   }
 
+  /// Removes the values at or above `end` from the bitmap, in place.
+  public static void truncate(MutableRoaringBitmap bitmap, int end) {
+    if (!bitmap.isEmpty()) {
+      int last = bitmap.last();
+      if (last >= end) {
+        bitmap.remove(end, last + 1L);
+      }
+    }
+  }
+
   /// Iterates over the ranges of unset bits and calls the consumer for each range. This is more performant to
   /// alternatives like calling [RoaringBitmap#contains(int)] in a loop or cloning and flipping the bitmap before
   /// iterating, especially for sparse bitmaps.

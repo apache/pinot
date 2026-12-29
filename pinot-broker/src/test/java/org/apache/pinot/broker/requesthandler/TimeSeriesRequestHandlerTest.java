@@ -31,6 +31,7 @@ import javax.ws.rs.core.HttpHeaders;
 import org.apache.pinot.broker.api.AccessControl;
 import org.apache.pinot.broker.broker.AccessControlFactory;
 import org.apache.pinot.broker.broker.AllowAllAccessControlFactory;
+import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
@@ -232,6 +233,37 @@ public class TimeSeriesRequestHandlerTest {
         assertTrue(error.getMessage().contains(reason), error.getMessage());
       }
     }
+  }
+
+  /// Servers read the column names of a time series plan as physical column names, so a table whose aliases swap two
+  /// names would read the other column
+  @Test
+  public void testRejectsTableResolvingQueryNames()
+      throws Exception {
+    String schemaJson = "{\"schemaName\":\"t\",%s\"dimensionFieldSpecs\":["
+        + "{\"name\":\"colA\",\"dataType\":\"INT\",\"aliases\":[\"colB\"]},"
+        + "{\"name\":\"colB\",\"dataType\":\"INT\",\"aliases\":[\"colA\"]}]}";
+    for (String mode : List.of("ALIASES_OVERRIDE", "NAME_AND_ALIASES")) {
+      // Swapped names are invalid in NAME_AND_ALIASES, but the cache holds schemas as stored
+      Schema schema = Schema.fromString(String.format(schemaJson, "\"columnNameMode\":\"" + mode + "\","));
+      QueryException e = expectThrows(QueryException.class,
+          () -> TimeSeriesRequestHandler.rejectTableResolvingQueryNames("t", ColumnNameResolver.create(schema, true)));
+      assertEquals(e.getErrorCode(), QueryErrorCode.QUERY_VALIDATION);
+      assertEquals(e.getMessage(),
+          "The time series engine does not support table: t with column name mode: " + mode + " yet");
+    }
+    // A mode this broker does not know would resolve as the default mode
+    Schema unknownMode = Schema.fromString(String.format(schemaJson, "\"columnNameMode\":\"SOME_FUTURE_MODE\","));
+    QueryException e = expectThrows(QueryException.class,
+        () -> TimeSeriesRequestHandler.rejectTableResolvingQueryNames("t", ColumnNameResolver.create(unknownMode,
+            true)));
+    assertEquals(e.getErrorCode(), QueryErrorCode.QUERY_VALIDATION);
+    assertEquals(e.getMessage(), "Unrecognized column name mode: SOME_FUTURE_MODE of table: t, which needs a newer "
+        + "broker");
+    // The default mode, with or without aliases, and a table without a schema are allowed
+    TimeSeriesRequestHandler.rejectTableResolvingQueryNames("t",
+        ColumnNameResolver.create(Schema.fromString(String.format(schemaJson, "")), true));
+    TimeSeriesRequestHandler.rejectTableResolvingQueryNames("t", null);
   }
 
   @Test

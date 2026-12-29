@@ -76,32 +76,15 @@ public class UpsertCompactionTaskExecutor extends BaseSingleSegmentConversionExe
         crcFromDeepStorageSegment, segmentMetadata.getDataCrc(), ignoreCrcMismatch,
         !hasNullableColumn(tableConfig, schema));
 
-    // Executor-only: read comparison mode string from task config (no auth resolution or URL hits).
-    Map<String, String> taskConfigs =
-        tableConfig.getTaskConfig() != null ? tableConfig.getTaskConfig().getConfigsForTaskType(taskType) : null;
-    String consensusMode = taskConfigs != null
-        ? taskConfigs.getOrDefault(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_CONSENSUS_MODE_KEY,
-            MinionConstants.UpsertCompactionTask.DEFAULT_VALID_DOC_IDS_CONSENSUS_MODE)
-        : MinionConstants.UpsertCompactionTask.DEFAULT_VALID_DOC_IDS_CONSENSUS_MODE;
     RoaringBitmap validDocIds;
     try {
       validDocIds = MinionTaskUtils.getValidDocIdFromServerMatchingCrc(tableNameWithType, segmentName,
-          validDocIdsTypeStr, MINION_CONTEXT, originalSegmentCrcFromTaskGenerator, segmentMetadata.getDataCrc(),
-          consensusMode);
+          validDocIdsTypeStr, MINION_CONTEXT, originalSegmentCrcFromTaskGenerator, segmentMetadata.getDataCrc());
     } catch (RuntimeException e) {
       // Rethrow unchanged; only make the failure visible in metrics and task progress. Besides the HTTP fetch, the
       // server lookup, the instance config read and the bitmap deserialization can all fail here.
       reportValidDocIdsFetchFailure(pinotTaskConfig, tableNameWithType, e.toString());
       throw e;
-    }
-    if (validDocIds == null) {
-      // no valid crc match found or no validDocIds obtained from all servers
-      // error out the task instead of silently failing so that we can track it via task-error metrics
-      String message = "No validDocIds found from all servers. They either failed to download or did not match crc from"
-          + " segment copy obtained from deepstore / servers. Expected crc: " + originalSegmentCrcFromTaskGenerator;
-      LOGGER.error(message);
-      reportValidDocIdsFetchFailure(pinotTaskConfig, tableNameWithType, message);
-      throw new IllegalStateException(message);
     }
     if (validDocIds.isEmpty()) {
       // prevents empty segment generation

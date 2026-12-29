@@ -43,6 +43,7 @@ import org.apache.pinot.spi.config.table.TunerConfig;
 import org.apache.pinot.spi.config.table.ingestion.FilterConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
+import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
@@ -661,6 +662,40 @@ public class TableConfigsRestletResourceTest extends ControllerTest {
       } else if (DEFAULT_INSTANCE.getHelixResourceManager().getSchema(tableName) != null) {
         adminClient.getSchemaClient().deleteSchema(tableName);
       }
+    }
+  }
+
+  /// The combined endpoints validate query names under the cluster's case setting, as the schema API does. The test
+  /// cluster ignores case.
+  @Test
+  public void testQueryNamesFollowTheCaseSetting()
+      throws Exception {
+    assertTrue(DEFAULT_INSTANCE.getHelixResourceManager().getTableCache().isIgnoreCase());
+    PinotAdminClient adminClient = getOrCreateAdminClient();
+    String tableName = "queryNamesFollowTheCaseSetting";
+    TableConfig offlineTableConfig = createOfflineTableConfig(tableName);
+
+    Schema aliases = createDummySchema(tableName);
+    aliases.setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE);
+    aliases.getFieldSpecFor("dimA").setAliases(List.of("Order Id"));
+    aliases.getFieldSpecFor("dimB").setAliases(List.of("order id"));
+    String aliasesJson = new TableConfigs(tableName, aliases, offlineTableConfig, null).toPrettyJsonString();
+    String error = expectThrows(Exception.class,
+        () -> adminClient.getTableClient().validateTableConfigs(aliasesJson, null)).getMessage();
+    assertTrue(error.contains("collides"), error);
+    error = expectThrows(Exception.class,
+        () -> adminClient.getTableClient().createTableConfigs(aliasesJson, null, null)).getMessage();
+    assertTrue(error.contains("collides"), error);
+
+    // An alias can hold a name a column cannot have
+    aliases.getFieldSpecFor("dimB").setAliases(List.of("Customer Id"));
+    try {
+      adminClient.getTableClient().createTableConfigs(
+          new TableConfigs(tableName, aliases, offlineTableConfig, null).toPrettyJsonString(), null, null);
+      assertEquals(adminClient.getTableClient().getTableConfigsObject(tableName).getSchema().getFieldSpecFor("dimA")
+          .getAliases(), List.of("Order Id"));
+    } finally {
+      adminClient.getTableClient().deleteTableConfigs(tableName, null);
     }
   }
 

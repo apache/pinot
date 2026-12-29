@@ -149,6 +149,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   private static final Marker MSE_STATS_MARKER = MarkerFactory.getMarker("MSE_STATS_MARKER");
 
   private static final int NUM_UNAVAILABLE_SEGMENTS_TO_LOG = 10;
+  private static final String REFRESH_NOT_AUTHORIZED = "Materialized-view refresh is not authorized";
   // Extra column of the EXPLAIN response with the IdSet subqueries as a JSON array. EXPLAIN does not run them: the plan
   // uses the empty IdSet in their place.
   private static final String EXPLAIN_ID_SET_SUBQUERIES_FIELD = "ID_SET_SUBQUERIES_NOT_RUN";
@@ -321,10 +322,26 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     _queryDispatcher.shutdown();
   }
 
+  /// Handles one multi-stage query. When row-level security applies to the query, its error messages are withheld,
+  /// see [RlsResponseUtils#redactErrorMessages]. Every failure but a [WebApplicationException] comes back as an error
+  /// in the response, so the response is all there is to redact. The query is compiled with the options of the
+  /// request, so they hold its row filters even when it failed after they were attached.
   @Override
   protected BrokerResponse handleRequest(long requestId, String query, SqlNodeAndOptions sqlNodeAndOptions,
       JsonNode request, @Nullable RequesterIdentity requesterIdentity, RequestContext requestContext,
       HttpHeaders httpHeaders, AccessControl accessControl) {
+    BrokerResponse brokerResponse =
+        handleRequestWithoutRedaction(requestId, query, sqlNodeAndOptions, requesterIdentity, requestContext,
+            httpHeaders);
+    if (_enableRowColumnLevelAuth) {
+      RlsResponseUtils.redactErrorMessages(requestId, sqlNodeAndOptions.getOptions(), brokerResponse);
+    }
+    return brokerResponse;
+  }
+
+  private BrokerResponse handleRequestWithoutRedaction(long requestId, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, @Nullable RequesterIdentity requesterIdentity,
+      RequestContext requestContext, HttpHeaders httpHeaders) {
     try {
       BrokerResponse brokerResponse = handleRequestThrowing(requestId, query, sqlNodeAndOptions, requesterIdentity,
           requestContext, httpHeaders);
@@ -493,6 +510,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
             httpHeaders, queryTimer)) {
       validatePhysicalTablesWithMultiClusterRouting(compiledQuery.getTableNames(), compiledQuery.getOptions());
       boolean rlsFiltersApplied = checkAuthorization(requesterIdentity, requestContext, httpHeaders, compiledQuery);
+      if (refreshValidator != null && rlsFiltersApplied) {
+        throw QueryErrorCode.QUERY_VALIDATION.asException(REFRESH_NOT_AUTHORIZED);
+      }
       Predicate<String> lookupRowFilterCheck = _enableRowColumnLevelAuth
           ? tableName -> _accessControlFactory.create().hasLookupTableRowFilters(requesterIdentity, tableName)
           : null;
@@ -502,8 +522,12 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       prepareCompiledQueryForPlanning(compiledQuery, requestId, requestContext, httpHeaders);
 
       if (sqlNodeAndOptions.getSqlNode().getKind() == SqlKind.EXPLAIN) {
-        return explain(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders, queryTimer,
-            idSetSubqueries, lookupRowFilterCheck);
+        BrokerResponse response = explain(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders,
+            queryTimer, idSetSubqueries, lookupRowFilterCheck);
+        if (QueryOptionsUtils.isGetCursor(compiledQuery.getOptions())) {
+          response.setRLSFiltersApplied(rlsFiltersApplied);
+        }
+        return response;
       } else {
         return query(compiledQuery, requestId, requesterIdentity, requestContext, httpHeaders, queryTimer,
             rlsFiltersApplied, queryWasLogged, workloadName, lookupRowFilterCheck, refreshValidator);
@@ -511,7 +535,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     }
   }
 
-  private MaterializedViewRefreshValidator validateMaterializedViewRefresh(RequesterIdentity identity, String query,
+  @VisibleForTesting
+  MaterializedViewRefreshValidator validateMaterializedViewRefresh(RequesterIdentity identity, String query,
       SqlNodeAndOptions sqlNodeAndOptions) {
     String view = GrpcRequesterIdentity.getMaterializedViewRefreshTableName(identity);
     if (view == null || view.isBlank() || sqlNodeAndOptions.getSqlType() != PinotSqlType.DQL
@@ -520,13 +545,13 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires a named view and query");
     }
     AccessControl accessControl = _accessControlFactory.create();
-    requireUnrestrictedRefreshTables(accessControl, Set.of(view));
+    requireRefreshAccess(accessControl, identity, view, Set.of(view));
     if (IdSetSubqueryRewriter.containsInSubquery(sqlNodeAndOptions.getSqlNode())) {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh does not support IN_SUBQUERY. "
           + "Include the source table in a JOIN supported by the refresh handler.");
     }
     MaterializedViewRefreshValidator validator = prepareMaterializedViewRefresh(view, query, sqlNodeAndOptions,
-        accessControl);
+        accessControl, identity);
     if (validator == null) {
       throw QueryErrorCode.QUERY_VALIDATION.asException("Multi-stage materialized-view refresh is unsupported");
     }
@@ -536,14 +561,22 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       tables.addAll(plan.getTableNames());
       tables.addAll(getPlannedLogicalTableSources(plan.getQueryStageMap().values()));
       tables.add(view);
-      requireUnrestrictedRefreshTables(accessControl, tables);
+      requireRefreshAccess(accessControl, identity, view, tables);
     };
   }
 
-  private static void requireUnrestrictedRefreshTables(AccessControl accessControl, Set<String> tables) {
-    if (!accessControl.allowsUnrestrictedTableReads(tables)) {
-      throw QueryErrorCode.QUERY_VALIDATION.asException("Materialized-view refresh requires unrestricted table reads");
+  private static void requireRefreshAccess(AccessControl accessControl, RequesterIdentity identity, String view,
+      Set<String> tables) {
+    if (!accessControl.canRefreshMaterializedView(identity, view, tables)) {
+      throw QueryErrorCode.QUERY_VALIDATION.asException(REFRESH_NOT_AUTHORIZED);
     }
+  }
+
+  /// A refresh implementation must also authorize sources of the stored definition that planning can eliminate.
+  /// The default delegates to the original hook for implementations that require unrestricted table reads.
+  protected MaterializedViewRefreshValidator prepareMaterializedViewRefresh(String viewTableName, String query,
+      SqlNodeAndOptions sqlNodeAndOptions, AccessControl accessControl, RequesterIdentity identity) {
+    return prepareMaterializedViewRefresh(viewTableName, query, sqlNodeAndOptions, accessControl);
   }
 
   /// Validates the named destination and source query before any refresh work runs. A downstream implementation
@@ -626,10 +659,16 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       TableAuthorizationResult authorization =
           hasTableAccess(requesterIdentity, canonicalTables, requestContext, httpHeaders);
       if (authorization.hasAccess()) {
-        authorization = authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
+        authorization = authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources,
+            compiledQuery.getOptions());
       }
       if (!authorization.hasAccess()) {
         throwTableAccessError(authorization);
+      }
+      if (QueryOptionsUtils.isGetCursor(compiledQuery.getOptions())) {
+        // EXPLAIN and optimized plans need not report every table that was checked during compilation.
+        canonicalTables.forEach(requestContext::addAuthorizedQueryTable);
+        logicalTables.forEach(requestContext::addAuthorizedLogicalTable);
       }
       return _enableRowColumnLevelAuth
           && applyRlsFilters(requesterIdentity, canonicalTables, logicalTables, compiledQuery.getOptions());
@@ -653,9 +692,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
   @VisibleForTesting
   TableAuthorizationResult authorizePlannedSources(RequesterIdentity requesterIdentity, RequestContext requestContext,
-      HttpHeaders httpHeaders, Collection<DispatchablePlanFragment> fragments) {
+      HttpHeaders httpHeaders, Collection<DispatchablePlanFragment> fragments, Map<String, String> queryOptions) {
     return authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders,
-        getPlannedLogicalTableSources(fragments));
+        getPlannedLogicalTableSources(fragments), queryOptions);
   }
 
   @VisibleForTesting
@@ -664,7 +703,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
       Map<String, String> queryOptions) {
     Set<String> sources = getPlannedLogicalTableSources(List.of(fragment));
     TableAuthorizationResult authorization =
-        authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources);
+        authorizeLogicalSources(requesterIdentity, requestContext, httpHeaders, sources, queryOptions);
     String tableName = fragment.getTableName();
     if (authorization.hasAccess() && !sources.isEmpty() && tableName != null
         && RlsUtils.isRlsAppliedForTable(queryOptions, tableName)) {
@@ -675,7 +714,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   }
 
   private TableAuthorizationResult authorizeLogicalSources(RequesterIdentity requesterIdentity,
-      RequestContext requestContext, HttpHeaders httpHeaders, Set<String> sources) {
+      RequestContext requestContext, HttpHeaders httpHeaders, Set<String> sources, Map<String, String> queryOptions) {
     if (sources.isEmpty()) {
       return TableAuthorizationResult.success();
     }
@@ -689,6 +728,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
           return new TableAuthorizationResult(Set.of(source));
         }
       }
+    }
+    if (result.hasAccess() && QueryOptionsUtils.isGetCursor(queryOptions)) {
+      requestContext.addAuthorizedPhysicalTables(sources);
     }
     return result;
   }
@@ -953,7 +995,7 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     DispatchableSubPlan planToExplain = queryPlanResult.getQueryPlan();
     if (planToExplain != null) {
       TableAuthorizationResult authorization = authorizePlannedSources(requesterIdentity, requestContext, httpHeaders,
-          planToExplain.getQueryStageMap().values());
+          planToExplain.getQueryStageMap().values(), queryOptions);
       if (!authorization.hasAccess()) {
         throwTableAccessError(authorization);
       }
@@ -1041,9 +1083,9 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     RequestUtils.setOptions(sqlNodeAndOptions, queryOptions);
     Map<String, String> options = sqlNodeAndOptions.getOptions();
     boolean trackCursorDependencies = QueryOptionsUtils.isGetCursor(queryOptions);
-    if (trackCursorDependencies) {
-      // Subqueries do not store cursors themselves, but their dependencies belong to the outer cursor.
-      options.put(QueryOptionKey.GET_CURSOR, "true");
+    // Only the outer request determines whether cursor eligibility is checked at every level.
+    if (trackCursorDependencies != QueryOptionsUtils.isGetCursor(options)) {
+      options.put(QueryOptionKey.GET_CURSOR, Boolean.toString(trackCursorDependencies));
     }
     long timeLeftMs = getTimeLeftMs(subquery, deadlineMs);
     Long timeoutMs = QueryOptionsUtils.getTimeoutMs(options);
@@ -1071,8 +1113,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
 
     if (!response.getExceptions().isEmpty()) {
       QueryProcessingException exception = response.getExceptions().get(0);
-      throw new QueryException(QueryErrorCode.fromErrorCode(exception.getErrorCode()),
-          "Subquery failed: " + subquery + ": " + exception.getMessage());
+      QueryErrorCode errorCode = QueryErrorCode.fromErrorCode(exception.getErrorCode());
+      if (trackCursorDependencies) {
+        parentContext.setErrorCode(errorCode);
+      }
+      throw new QueryException(errorCode, "Subquery failed: " + subquery + ": " + exception.getMessage());
     }
     // An IdSet built from part of the rows would make the query miss rows without an error
     if (response.isPartialResult()) {
@@ -1092,8 +1137,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
           "Subquery must return at most one row, got: " + rows.size() + " for: " + subquery);
     }
     if (trackCursorDependencies) {
-      parentContext.addCursorSubqueryTables(response.getTablesQueried());
+      recordCursorSubquery(parentContext, response);
       parentContext.addCursorSubqueryTables(requestContext.getCursorSubqueryTables());
+      requestContext.getAuthorizedQueryTables().forEach(parentContext::addAuthorizedQueryTable);
+      requestContext.getAuthorizedLogicalTables().forEach(parentContext::addAuthorizedLogicalTable);
+      parentContext.addAuthorizedPhysicalTables(requestContext.getAuthorizedPhysicalTables());
       parentContext.addAuthorizedLookupTables(requestContext.getAuthorizedLookupTables());
     }
     return rows.isEmpty() ? null : (String) rows.get(0)[0];
@@ -1172,10 +1220,13 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
         hasTableAccess(requesterIdentity, tableNames, requestContext, httpHeaders);
     if (tableAuthorizationResult.hasAccess()) {
       tableAuthorizationResult = authorizePlannedSources(requesterIdentity, requestContext, httpHeaders,
-          dispatchableSubPlan.getQueryStageMap().values());
+          dispatchableSubPlan.getQueryStageMap().values(), query.getOptions());
     }
     if (!tableAuthorizationResult.hasAccess()) {
       throwTableAccessError(tableAuthorizationResult);
+    }
+    if (QueryOptionsUtils.isGetCursor(query.getOptions())) {
+      tableNames.forEach(requestContext::addAuthorizedQueryTable);
     }
 
     checkLookupJoinRowFilters(dispatchableSubPlan, lookupRowFilterCheck);
@@ -1483,7 +1534,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
   static void validateCompleteRefreshResult(BrokerResponseNativeV2 response,
       @Nullable List<QueryDispatcher.QueryResult.StageCoverage> stageCoverage, boolean allLeafStagesEmpty) {
     if (response.getResultTable() == null || response.isPartialResult() || response.isGroupsTrimmed()
-        || response.isApproximatedResult() || response.getNumSegmentsPrunedInvalid() > 0) {
+        || response.isApproximatedResult() || response.getNumSegmentsPrunedInvalid() > 0
+        || response.getRLSFiltersApplied()) {
       throw QueryErrorCode.QUERY_EXECUTION.asException("Materialized-view refresh returned an incomplete result");
     }
     // An empty-leaf plan executes only on the broker and has no remote workers to report stats.

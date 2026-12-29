@@ -32,8 +32,7 @@ public final class SortedDocIdSet implements BlockDocIdSet {
     return docIdRanges.isEmpty() ? EmptyDocIdSet.unscanned() : new SortedDocIdSet(docIdRanges);
   }
 
-  // NOTE: No need to track numDocs because sorted index can only apply to ImmutableSegment, so the document ids are
-  //       always smaller than numDocs.
+  // NOTE: No need to track numDocs because the ranges only hold the documents the query counts.
   private SortedDocIdSet(List<IntPair> docIdRanges) {
     _docIdRanges = docIdRanges;
   }

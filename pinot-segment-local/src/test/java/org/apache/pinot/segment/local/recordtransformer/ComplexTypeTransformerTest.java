@@ -21,13 +21,16 @@ package org.apache.pinot.segment.local.recordtransformer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig.CollectionNotUnnestedToJson;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
 
@@ -94,6 +97,48 @@ public class ComplexTypeTransformerTest {
     map = (Map<String, Object>) ((Collection) genericRow.getValue("l1")).iterator().next();
     assertEquals(map.get("im1_aa"), 2);
     assertEquals(map.get("im1_bb"), "u");
+  }
+
+  @Test
+  public void testFlattenOverlappingColumns() {
+    // With delimiter `_`, both `a` and `a_b` flatten to `a_b_c`. The value of `a` is kept whatever the iteration order
+    // of the record, which changes with the number of columns.
+    ComplexTypeTransformer transformer = new ComplexTypeTransformer.Builder().setDelimiter("_").build();
+    for (int numOtherColumns = 0; numOtherColumns < 32; numOtherColumns++) {
+      GenericRow genericRow = new GenericRow();
+      genericRow.putValue("a", Map.of("b_c", 1));
+      genericRow.putValue("a_b", Map.of("c", 2));
+      for (int i = 0; i < numOtherColumns; i++) {
+        genericRow.putValue("column" + i, i);
+      }
+      List<GenericRow> transformedRows = transformer.transform(List.of(genericRow));
+      assertEquals(transformedRows.size(), 1);
+      assertEquals(transformedRows.get(0).getValue("a_b_c"), 1);
+    }
+
+    // Inside a nested map and inside an item of a collection to unnest, the value of `a` is kept whatever the order
+    // of the keys
+    Map<String, Object> shorterKeyFirst = new LinkedHashMap<>();
+    shorterKeyFirst.put("a", Map.of("b_c", 1));
+    shorterKeyFirst.put("a_b", Map.of("c", 2));
+    Map<String, Object> longerKeyFirst = new LinkedHashMap<>();
+    longerKeyFirst.put("a_b", Map.of("c", 2));
+    longerKeyFirst.put("a", Map.of("b_c", 1));
+    ComplexTypeTransformer unnestTransformer =
+        new ComplexTypeTransformer.Builder().setDelimiter("_").setFieldsToUnnest(List.of("items")).build();
+    for (Map<String, Object> map : List.of(shorterKeyFirst, longerKeyFirst)) {
+      GenericRow genericRow = new GenericRow();
+      genericRow.putValue("ship_to", map);
+      List<GenericRow> transformedRows = transformer.transform(List.of(genericRow));
+      assertEquals(transformedRows.size(), 1);
+      assertEquals(transformedRows.get(0).getValue("ship_to_a_b_c"), 1);
+
+      genericRow = new GenericRow();
+      genericRow.putValue("items", List.of(new LinkedHashMap<>(map)));
+      transformedRows = unnestTransformer.transform(List.of(genericRow));
+      assertEquals(transformedRows.size(), 1);
+      assertEquals(transformedRows.get(0).getValue("items_a_b_c"), 1);
+    }
   }
 
   @Test
@@ -466,6 +511,16 @@ public class ComplexTypeTransformerTest {
     assertEquals(genericRow.getValue("b"), 2L);
     assertEquals(genericRow.getValue("test.c"), "u");
 
+    // A field without a value is removed, and leaves the field under the new name as it is
+    prefixesToRename = new HashMap<>();
+    prefixesToRename.put("test.", "");
+    genericRow = new GenericRow();
+    genericRow.putValue("a", 1L);
+    genericRow.putValue("test.a", null);
+    transformer = new ComplexTypeTransformer.Builder().setPrefixesToRename(prefixesToRename).build();
+    transformer.renamePrefixes(genericRow);
+    assertEquals(genericRow.getFieldToValueMap(), Map.of("a", 1L));
+
     // name conflict where there becomes duplicate field names after renaming
     prefixesToRename = new HashMap<>();
     prefixesToRename.put("test.", "");
@@ -492,6 +547,35 @@ public class ComplexTypeTransformerTest {
       fail("Should fail due to empty name after renaming");
     } catch (RuntimeException e) {
       // expected
+    }
+  }
+
+  @Test
+  public void testRenamePrefixesRenamesEachColumnOnce() {
+    // With `raw_` renamed to an empty prefix, `raw_raw_code` is renamed to `raw_code` and `raw_code` to `code`,
+    // whatever the iteration order of the record, which changes with the number of columns
+    ComplexTypeTransformer transformer =
+        new ComplexTypeTransformer.Builder().setPrefixesToRename(Map.of("raw_", "")).build();
+    for (int numOtherColumns = 0; numOtherColumns < 32; numOtherColumns++) {
+      GenericRow genericRow = new GenericRow();
+      genericRow.putValue("raw_code", 5);
+      genericRow.putValue("raw_raw_code", 7);
+      for (int i = 0; i < numOtherColumns; i++) {
+        genericRow.putValue("column" + i, i);
+      }
+      transformer.renamePrefixes(genericRow);
+      assertEquals(genericRow.getValue("code"), 5);
+      assertEquals(genericRow.getValue("raw_code"), 7);
+
+      genericRow = new GenericRow();
+      genericRow.putValue("raw_code", null);
+      genericRow.putValue("raw_raw_code", 7);
+      for (int i = 0; i < numOtherColumns; i++) {
+        genericRow.putValue("column" + i, i);
+      }
+      transformer.renamePrefixes(genericRow);
+      assertNull(genericRow.getValue("code"));
+      assertEquals(genericRow.getValue("raw_code"), 7);
     }
   }
 
@@ -554,5 +638,20 @@ public class ComplexTypeTransformerTest {
     assertEquals(transformedRow.getValue("address.city"), "San Francisco");
     assertEquals(transformedRow.getValue("address.state"), "CA");
     assertEquals(transformedRow.getValue("teacher.name"), "Max");
+  }
+
+  @Test
+  public void testGetInputColumns() {
+    // The fields to unnest are named before renaming, and the columns read downstream are named after renaming
+    ComplexTypeTransformer transformer = new ComplexTypeTransformer.Builder()
+        .setFieldsToUnnest(List.of("input_items"))
+        .setDelimiter("_")
+        .setPrefixesToRename(Map.of("input_", "order_"))
+        .build();
+    assertEquals(transformer.getInputColumns(), Set.of("input", "input_items"));
+
+    transformer.withInputColumnsForDownstreamTransformers(Set.of("order_items_name", "total"));
+    assertEquals(transformer.getInputColumns(),
+        Set.of("input", "input_items", "input_items_name", "order", "order_items", "order_items_name", "total"));
   }
 }

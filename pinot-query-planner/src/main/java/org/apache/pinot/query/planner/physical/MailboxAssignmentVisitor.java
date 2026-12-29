@@ -23,21 +23,40 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiFunction;
 import org.apache.calcite.rel.RelDistribution;
+import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.query.planner.plannode.DefaultPostOrderTraversalVisitor;
+import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
+import org.apache.pinot.query.planner.plannode.SetOpNode;
 import org.apache.pinot.query.routing.MailboxInfo;
 import org.apache.pinot.query.routing.MailboxInfos;
 import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.routing.SharedMailboxInfos;
 
 
+/// Assigns the mailboxes between the workers of each stage and the workers of the stages it sends to.
+///
+/// An instance handles one plan, and each send node of it once: with spools a send node serves several receiver
+/// stages, and is reached from each of them. Not thread-safe.
 public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<Void, DispatchablePlanContext> {
-  public static final MailboxAssignmentVisitor INSTANCE = new MailboxAssignmentVisitor();
+  private final Set<Integer> _visitedSenderStageIds = new HashSet<>();
+
+  /// Visits a send node only the first time it is reached. Assigning its mailboxes can change its distribution type,
+  /// so assigning them again would not give the same mailboxes.
+  @Override
+  public Void visitMailboxSend(MailboxSendNode node, DispatchablePlanContext context) {
+    if (!_visitedSenderStageIds.add(node.getStageId())) {
+      return null;
+    }
+    return super.visitMailboxSend(node, context);
+  }
 
   @Override
   public Void process(PlanNode node, DispatchablePlanContext context) {
@@ -60,10 +79,42 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
         int numSenders = senderServerMap.size();
         int numReceivers = receiverServerMap.size();
         if (originalDistributionType == RelDistribution.Type.SINGLETON) {
-          // NOTE: We use SINGLETON to represent a local exchange. 1-to-1 when sender and receiver have the same
-          //       number of workers, otherwise each sender fans out to the parallel receivers on its OWN server.
+          // NOTE: We use SINGLETON to represent a local exchange. When the worker ids of the two stages pair, 1-to-1
+          //       when they have the same number of workers, otherwise each sender fans out to its own range of
+          //       parallel receivers.
           if (numSenders == 0) {
             // A fully pruned sender stage has nothing to wire, and the parallelism below would divide by zero.
+            connectWorkers(receiverStageId, receiverServerMap, senderMailboxesMap, numSenders,
+                MailboxInfo::ofReceivers);
+            connectWorkers(senderStageId, senderServerMap, receiverMailboxesMap, numReceivers,
+                MailboxInfo::ofSenders);
+          } else if (sendNode.getExchangeType() == PinotRelExchangeType.PIPELINE_BREAKER
+              && sendNode.getKeys().isEmpty()
+              && (DispatchablePlanMetadata.UNKNOWN_PARTITION_FUNCTION.equals(senderMetadata.getPartitionFunction())
+                  || ((hasServerWorkerIds(senderMetadata) || hasServerWorkerIds(receiverMetadata))
+                      && !standForSameServers(senderMetadata, receiverMetadata)))) {
+            // The build side of a dynamic broadcast join whose worker ids do not pair with those of the receiver: the
+            // rows of the sender follow no partitioning, or the worker ids of one of the stages stand for servers and
+            // the two stand for different ones, which broker pruning can leave them with. Send the values to
+            // every receiver instead, which filters the same rows as long as each row of the receiver is on one
+            // worker. A replicated table is on every worker, and its plan counts on the values to leave each of its
+            // rows on one of them, which only a single worker does.
+            Preconditions.checkState(receiverMetadata.getReplicatedSegments() == null || numReceivers == 1,
+                "Cannot send the values of the dynamic broadcast join in stage: %s LOCAL from stage: %s: the workers "
+                    + "of the two stages do not stand for the same rows, so they cannot be paired, and broadcasting "
+                    + "the values would repeat the rows of table: %s hinted is_replicated='true' on each of its %s "
+                    + "workers. Use right_distribution_type='broadcast' for that join",
+                receiverStageId, senderStageId, receiverMetadata.getScannedTables(), numReceivers);
+            sendNode.setDistributionType(RelDistribution.Type.BROADCAST_DISTRIBUTED);
+            connectWorkers(receiverStageId, receiverServerMap, senderMailboxesMap, numSenders,
+                MailboxInfo::ofReceivers);
+            connectWorkers(senderStageId, senderServerMap, receiverMailboxesMap, numReceivers,
+                MailboxInfo::ofSenders);
+          } else if (!pairsWorkerIds(senderMetadata, receiverMetadata)
+              && !keepsWiringWhenNotPaired(sendNode, context.getDispatchablePlanStageRootMap().get(receiverStageId))) {
+            // The worker ids of the receiving stage say nothing about those of the sender. Each of its keyed local
+            // inputs hashes its rows over all its workers, so the rows that share a key meet.
+            sendNode.setDistributionType(RelDistribution.Type.HASH_DISTRIBUTED);
             connectWorkers(receiverStageId, receiverServerMap, senderMailboxesMap, numSenders,
                 MailboxInfo::ofReceivers);
             connectWorkers(senderStageId, senderServerMap, receiverMailboxesMap, numReceivers,
@@ -77,13 +128,9 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
             // TODO: Support local exchange with parallelism but no key
             Preconditions.checkState(!sendNode.getKeys().isEmpty(), "Local exchange with parallelism requires keys");
             sendNode.setDistributionType(RelDistribution.Type.HASH_DISTRIBUTED);
-            // The parallel wiring addresses a whole receiver range at the range's first host, which only holds when
-            // the receiver map was derived from the sender by WorkerManager#assignWorkersForLocalExchange. Otherwise
-            // a range spans hosts and blocks would land on the wrong one, stalling the receiver until the deadline.
-            // So verify co-residency, and fall back to a hash shuffle when it does not hold -- correct for every
-            // local exchange kind, since HashExchange routes each key consistently.
-            if (numReceivers % numSenders == 0
-                && isEachRangeCoResident(senderServerMap, receiverServerMap, numSenders, numReceivers / numSenders)) {
+            // Sender worker k pairs with the k-th range of receivers, so it hashes its rows over that range only, also
+            // when the range runs on another server.
+            if (numReceivers % numSenders == 0) {
               computeDirectExchange(senderMailboxesMap, receiverMailboxesMap, senderStageId, receiverStageId,
                   senderServerMap, receiverServerMap, numSenders, numReceivers / numSenders, senderMetadata,
                   receiverMetadata);
@@ -94,10 +141,13 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
                   MailboxInfo::ofSenders);
             }
           }
-        } else if (senderMetadata.isPrePartitioned() && isDirectExchangeCompatible(senderMetadata, receiverMetadata)) {
+        } else if (originalDistributionType != RelDistribution.Type.BROADCAST_DISTRIBUTED
+            && senderMetadata.isPrePartitioned()
+            && isDirectExchangeCompatible(senderMetadata, receiverMetadata)) {
           // Direct exchange: the data is already pre-partitioned, so send it 1-to-1 to the worker with the same worker
           // id (with parallelism, fan out each sender worker to a contiguous range of receiver workers). The
-          // co-location handling is the same as SINGLETON, see computeDirectExchange.
+          // co-location handling is the same as SINGLETON, see computeDirectExchange. A broadcast is never direct:
+          // every receiver needs every row, however the rows are partitioned.
           int parallelism = numReceivers / numSenders;
           computeDirectExchange(senderMailboxesMap, receiverMailboxesMap, senderStageId, receiverStageId,
               senderServerMap, receiverServerMap, numSenders, parallelism, senderMetadata, receiverMetadata);
@@ -112,6 +162,53 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
     return null;
   }
 
+  /// Returns whether the worker ids of the stage stand for its servers rather than for partitions: it scans a table
+  /// without a `partition_key` hint, or takes its workers from such a stage. A stage that scans a replicated table
+  /// has the partition function of the stage whose workers it takes when its worker ids keep standing for the
+  /// partitions of that stage, and none otherwise.
+  private static boolean hasServerWorkerIds(DispatchablePlanMetadata metadata) {
+    return metadata.getPartitionFunction() == null;
+  }
+
+  /// Returns whether the worker ids of the two stages stand for the same servers, see
+  /// [DispatchablePlanMetadata#getWorkerIdToPairedServerInstanceMap].
+  private static boolean standForSameServers(DispatchablePlanMetadata first, DispatchablePlanMetadata second) {
+    return first.getWorkerIdToPairedServerInstanceMap().equals(second.getWorkerIdToPairedServerInstanceMap());
+  }
+
+  /// Returns whether worker `k` of the sender of a local exchange pairs with worker `k` of the receiver, or with its
+  /// `k`-th range of workers: the receiver pairs its worker ids with those of its local exchange inputs, or the sender
+  /// scans a replicated table with the same rows on every worker, which pairs with any worker of the receiver.
+  private static boolean pairsWorkerIds(DispatchablePlanMetadata sender, DispatchablePlanMetadata receiver) {
+    return receiver.isPairedWithLocalExchangeInputs()
+        || (sender.getReplicatedSegments() != null && !sender.isReplicaSplitAcrossWorkers());
+  }
+
+  /// Returns whether a local exchange into a stage that does not pair its worker ids with those of the sender keeps its
+  /// wiring rather than shuffling its rows by hash: it has no keys to hash, or it feeds a `UNION ALL`, which pairs none
+  /// of the rows of its inputs.
+  private static boolean keepsWiringWhenNotPaired(MailboxSendNode sendNode, PlanNode receiverStageRoot) {
+    return sendNode.getKeys().isEmpty() || isUnionAllInput(receiverStageRoot, sendNode.getStageId());
+  }
+
+  /// Returns whether the plan below the given node reads the given sender stage as an input of a `UNION ALL`, which
+  /// concatenates its inputs and pairs none of their rows.
+  private static boolean isUnionAllInput(PlanNode node, int senderStageId) {
+    for (PlanNode input : node.getInputs()) {
+      if (node instanceof SetOpNode setOpNode
+          && setOpNode.getSetOpType() == SetOpNode.SetOpType.UNION
+          && setOpNode.isAll()
+          && input instanceof MailboxReceiveNode receiveNode
+          && receiveNode.getSenderStageId() == senderStageId) {
+        return true;
+      }
+      if (isUnionAllInput(input, senderStageId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Wires the mailboxes for a direct exchange where sender worker `i` sends to receiver worker `i` (or, with
   /// `parallelism` > 1, fans out to a contiguous range of `parallelism` receiver workers). Shared by the SINGLETON
   /// (local exchange) and pre-partitioned exchange paths.
@@ -122,11 +219,14 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
   ///
   /// They are not guaranteed to be co-located, so this does not assert it. A colocated semi-join is the exception:
   /// `PinotJoinToDynamicBroadcastRule` emits a SINGLETON `PIPELINE_BREAKER` exchange on the build side purely from the
-  /// `is_colocated_by_join_keys` hint, and the build (sender) leaf and join (receiver) leaf are routed independently
+  /// join hints, and the build (sender) leaf and join (receiver) leaf are routed independently
   /// per table. During a rolling restart some segments are temporarily not queryable, so each side may reroute a
   /// partition to a different replica, leaving worker `i` on different servers. Rather than failing the query, we fall
   /// back to a cross-server send: the exchange stays correct because worker id still maps to the same partition on both
   /// sides, and we only lose locality (one extra network hop) until routing re-stabilizes.
+  ///
+  /// With `parallelism` > 1 the same holds for each sender worker and its range of receivers, which can also run on
+  /// several servers: each receiver is addressed at its own server.
   ///
   /// A sender worker with no segment to scan is wired like any other one: it is dispatched regardless, so leaving it
   /// out of the receiver's mailbox map would strand its stage stats, and any error it reports, in a mailbox nobody
@@ -170,10 +270,9 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
       // 1-to-<parallelism> mapping
       int receiverWorkerId = 0;
       for (int senderWorkerId = 0; senderWorkerId < numSenders; senderWorkerId++) {
-        QueryServerInstance senderServer = senderServerMap.get(senderWorkerId);
-        QueryServerInstance receiverServer = receiverServerMap.get(receiverWorkerId);
         computeDirectExchangeWithParallelism(senderMailboxesMap, receiverMailboxesMap, senderStageId,
-            receiverStageId, senderWorkerId, receiverWorkerId, senderServer, receiverServer, parallelism);
+            receiverStageId, senderWorkerId, receiverWorkerId, senderServerMap.get(senderWorkerId), receiverServerMap,
+            parallelism);
         receiverWorkerId += parallelism;
       }
     }
@@ -200,38 +299,32 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
         Arrays.toString(receiverPartitionClassIds));
   }
 
-  /// Whether every sender's contiguous receiver range sits entirely on that sender's own server, which is what
-  /// [#computeDirectExchangeWithParallelism] assumes when it addresses a whole range at a single host.
-  private static boolean isEachRangeCoResident(Map<Integer, QueryServerInstance> senderServerMap,
-      Map<Integer, QueryServerInstance> receiverServerMap, int numSenders, int parallelism) {
-    for (int senderWorkerId = 0; senderWorkerId < numSenders; senderWorkerId++) {
-      QueryServerInstance senderServer = senderServerMap.get(senderWorkerId);
-      for (int i = 0; i < parallelism; i++) {
-        if (!senderServer.equals(receiverServerMap.get(senderWorkerId * parallelism + i))) {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
   /// Wires one sender worker of a direct exchange to the contiguous range of `parallelism` receiver workers it fans out
-  /// to. See [#computeDirectExchange].
+  /// to. See [#computeDirectExchange]. The receivers are listed in worker id order, which is the order the sender
+  /// hashes its rows over, each at its own server.
   private void computeDirectExchangeWithParallelism(Map<Integer, Map<Integer, MailboxInfos>> senderMailboxesMap,
       Map<Integer, Map<Integer, MailboxInfos>> receiverMailboxesMap, Integer senderStageId, Integer receiverStageId,
-      int senderWorkerId, int receiverWorkerId, QueryServerInstance senderServer, QueryServerInstance receiverServer,
-      int parallelism) {
-    List<Integer> receiverWorkerIds = new ArrayList<>(parallelism);
-    senderMailboxesMap.computeIfAbsent(senderWorkerId, k -> new HashMap<>())
-        .put(receiverStageId, new MailboxInfos(MailboxInfo.ofReceivers(receiverServer, receiverWorkerIds)));
+      int senderWorkerId, int firstReceiverWorkerId, QueryServerInstance senderServer,
+      Map<Integer, QueryServerInstance> receiverServerMap, int parallelism) {
+    List<MailboxInfo> receiverMailboxInfoList = new ArrayList<>();
+    QueryServerInstance lastReceiverServer = null;
+    List<Integer> receiverWorkerIds = null;
     MailboxInfos senderMailboxInfos =
         new SharedMailboxInfos(MailboxInfo.ofSenders(senderServer, List.of(senderWorkerId)));
-    for (int i = 0; i < parallelism; i++) {
+    for (int receiverWorkerId = firstReceiverWorkerId; receiverWorkerId < firstReceiverWorkerId + parallelism;
+        receiverWorkerId++) {
+      QueryServerInstance receiverServer = receiverServerMap.get(receiverWorkerId);
+      if (!receiverServer.equals(lastReceiverServer)) {
+        receiverWorkerIds = new ArrayList<>();
+        receiverMailboxInfoList.add(MailboxInfo.ofReceivers(receiverServer, receiverWorkerIds));
+        lastReceiverServer = receiverServer;
+      }
       receiverWorkerIds.add(receiverWorkerId);
       receiverMailboxesMap.computeIfAbsent(receiverWorkerId, k -> new HashMap<>())
           .put(senderStageId, senderMailboxInfos);
-      receiverWorkerId++;
     }
+    senderMailboxesMap.computeIfAbsent(senderWorkerId, k -> new HashMap<>())
+        .put(receiverStageId, new MailboxInfos(receiverMailboxInfoList));
   }
 
   private static boolean isDirectExchangeCompatible(DispatchablePlanMetadata sender,
@@ -253,7 +346,8 @@ public class MailboxAssignmentVisitor extends DefaultPostOrderTraversalVisitor<V
     if (sender.getPartitionFunction() == null) {
       return receiver.getPartitionFunction() == null;
     }
-    return sender.getPartitionFunction().equalsIgnoreCase(receiver.getPartitionFunction());
+    return !sender.getPartitionFunction().equals(DispatchablePlanMetadata.UNKNOWN_PARTITION_FUNCTION)
+        && sender.getPartitionFunction().equalsIgnoreCase(receiver.getPartitionFunction());
   }
 
   /// Wires one side of a shuffled exchange: every worker of `stageId` (the source, sized by `serverMap`) becomes a

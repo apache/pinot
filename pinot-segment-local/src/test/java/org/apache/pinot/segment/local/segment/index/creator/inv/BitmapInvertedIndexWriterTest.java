@@ -121,7 +121,7 @@ public class BitmapInvertedIndexWriterTest implements PinotBuffersAfterMethodChe
          BitmapInvertedIndexReader reader = new BitmapInvertedIndexReader(buffer, bitmaps.length)) {
       int dictId = 0;
       for (RoaringBitmap bitmap : bitmaps) {
-        ImmutableRoaringBitmap persisted = reader.getDocIds(dictId++);
+        ImmutableRoaringBitmap persisted = reader.getDocIds(dictId++, Integer.MAX_VALUE);
         assertEquals(bitmap.getCardinality(), persisted.getCardinality());
       }
     }

@@ -68,7 +68,7 @@ class LeafPartitionHints {
   /// Returns whether the given table hint options declare the table replicated across all workers. Such a leaf holds
   /// every segment on every worker and takes its worker map from its peer, so no partition hint applies to it.
   static boolean isReplicated(Map<String, String> tableOptions) {
-    return Boolean.parseBoolean(tableOptions.get(TableHintOptions.IS_REPLICATED));
+    return TableHintOptions.isReplicated(tableOptions);
   }
 
   /// Returns the hinted partition key, or `null` when the leaf is not partitioned, in which case the partition size and
@@ -91,14 +91,6 @@ class LeafPartitionHints {
   /// Returns the partition function to use, i.e. the hinted one or `Murmur` when the hint is absent.
   String getPartitionFunction() {
     return _hintedPartitionFunction != null ? _hintedPartitionFunction : DEFAULT_PARTITION_FUNCTION;
-  }
-
-  /// Returns the `partition_function` hint exactly as given, i.e. `null` when it is absent. Unlike
-  /// [#getPartitionFunction()], which fills the default in, so comparing two leaves through this never lets an omitted
-  /// hint match an explicit one.
-  @Nullable
-  String getHintedPartitionFunction() {
-    return _hintedPartitionFunction;
   }
 
   private static int parsePositive(Map<String, String> tableOptions, String option, int defaultValue) {
