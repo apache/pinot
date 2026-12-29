@@ -153,7 +153,7 @@ public class PinotRealtimeTableResource {
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.PAUSE_CONSUMPTION)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Pause consumption of some topics of a realtime table", notes = "Pause the consumption of "
-      + "some topics of a realtime table.")
+      + "some topics of a realtime table. Pausing the only topic of a table pauses the table.")
   public Response pauseTopicConsumption(
       @ApiParam(value = "Name of the table", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "Comma separated list of index of the topics", required = true) @QueryParam("topicIndices")
@@ -225,7 +225,8 @@ public class PinotRealtimeTableResource {
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Resume consumption of some topics of a realtime table", notes =
       "Resume the consumption for some topics of a realtime table. There are two independent pause mechanism, "
-          + "table pause and topic pause. The topics is resumed only if both table and topics are resumed.")
+          + "table pause and topic pause. The topics is resumed only if both table and topics are resumed. "
+          + "Resuming the only topic of a table also resumes the table.")
   public Response resumeTopicConsumption(
       @ApiParam(value = "Name of the table", required = true) @PathParam("tableName") String tableName,
       @ApiParam(value = "Comma separated list of index of the topics", required = true) @QueryParam("topicIndices")

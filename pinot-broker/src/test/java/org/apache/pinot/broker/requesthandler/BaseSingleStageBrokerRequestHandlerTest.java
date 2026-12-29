@@ -52,6 +52,7 @@ import org.apache.pinot.broker.queryquota.QueryQuotaManager;
 import org.apache.pinot.broker.routing.manager.BrokerRoutingManager;
 import org.apache.pinot.common.config.provider.ColumnNameResolver;
 import org.apache.pinot.common.config.provider.TableCache;
+import org.apache.pinot.common.cursors.AbstractResponseStore;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMeter;
 import org.apache.pinot.common.metrics.BrokerMetrics;
@@ -138,8 +139,10 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -697,6 +700,66 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testSubqueryValidationErrorOmitsInnerSql()
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration(Map.of(Broker.DISABLE_GROOVY, true));
+    BaseSingleStageBrokerRequestHandler handler = createHybridHandlerWithTimeBoundary(new AtomicReference<>(), config);
+    String innerSql = "SELECT ID_SET(created_15min) FROM myTable WHERE "
+        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', 'arg0 + 314159', created_15min) > 0";
+    String sql = "SELECT COUNT(*) FROM myTable WHERE IN_SUBQUERY(created_15min, '"
+        + innerSql.replace("'", "''") + "') = 1";
+    BrokerResponseNative response = handleRequest(handler, sql, null);
+    assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+        "Groovy transform functions are disabled for queries");
+    assertFalse(response.getExceptions().get(0).getMessage().contains("314159"));
+  }
+
+  @Test
+  public void testPartitionedSubqueryValidationReusesCompilationPerRequest()
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Broker.DISABLE_GROOVY, false);
+    BaseSingleStageBrokerRequestHandler handler = createHybridHandlerWithTimeBoundary(new AtomicReference<>(), config);
+    String innerSql = "SELECT ID_SET(created_15min) FROM myTable WHERE "
+        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', created_15min) > 0";
+    String sql = "SELECT COUNT(*) FROM myTable WHERE IN_PARTITIONED_SUBQUERY(created_15min, '"
+        + innerSql.replace("'", "''") + "') = 1";
+    try (MockedStatic<CalciteSqlParser> parser = mockStatic(CalciteSqlParser.class, Mockito.CALLS_REAL_METHODS)) {
+      for (int request = 1; request <= 2; request++) {
+        assertSingleException(handleRequest(handler, sql, null), QueryErrorCode.QUERY_VALIDATION,
+            "Second argument of GROOVY must be a string literal");
+        parser.verify(() -> CalciteSqlParser.compileToPinotQuery(innerSql), times(request));
+      }
+    }
+  }
+
+  @DataProvider
+  public Object[][] invalidSubqueryScriptOperands() {
+    return new Object[][]{
+        {"42", "Second argument of GROOVY must be a string literal"},
+        {"'arg0 +\n1'", "Invalid Groovy script format"},
+        {"'arg0 +'", "Invalid Groovy script"},
+    };
+  }
+
+  @Test(dataProvider = "invalidSubqueryScriptOperands")
+  public void testPartitionedSubqueryWithInvalidScript(String scriptOperand, String expectedMessage)
+      throws Exception {
+    PinotConfiguration config = new PinotConfiguration();
+    config.setProperty(Broker.DISABLE_GROOVY, false);
+    BaseSingleStageBrokerRequestHandler handler = createHybridHandlerWithTimeBoundary(new AtomicReference<>(), config);
+    String innerSql = "SELECT ID_SET(created_15min) FROM myTable WHERE "
+        + "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', " + scriptOperand + ", created_15min) > 0";
+    String sql = "SELECT COUNT(*) FROM myTable WHERE IN_PARTITIONED_SUBQUERY(created_15min, '"
+        + innerSql.replace("'", "''") + "') = 1";
+    BrokerResponseNative response = handleRequest(handler, sql, null);
+    assertEquals(response.getExceptions().size(), 1);
+    QueryProcessingException error = response.getExceptions().get(0);
+    assertEquals(error.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertEquals(error.getMessage(), QueryErrorCode.QUERY_VALIDATION.getDefaultMessage() + ": " + expectedMessage);
+  }
+
+  @Test
   public void testGrpcBrokerRejectsGroovyBeforeRouting()
       throws Exception {
     String tableName = "myTable_OFFLINE";
@@ -1087,8 +1150,13 @@ public class BaseSingleStageBrokerRequestHandlerTest {
           function);
     }
 
+    String subqueryTable = "otherTable_OFFLINE";
+    when(tableCache.getActualTableName("otherTable")).thenReturn(subqueryTable);
+    when(tableCache.getTableConfig(subqueryTable)).thenReturn(tableCfg);
+    when(routingManager.routingExists(subqueryTable)).thenReturn(true);
+    when(routingManager.getQueryTimeoutMs(subqueryTable)).thenReturn(10000L);
     for (boolean getCursor : List.of(false, true)) {
-      String subquery = "SET getCursor = " + !getCursor + "; SELECT ID_SET(col1) FROM myTable "
+      String subquery = "SET getCursor = " + !getCursor + "; SELECT ID_SET(col1) FROM otherTable "
           + "WHERE lookup('dimTable', 'dimValue', 'dimKey', col1) = 'synthetic'";
       String sql = "SET getCursor = " + getCursor + "; SELECT col1 FROM myTable WHERE IN_SUBQUERY(col1, '"
           + subquery.replace("'", "''") + "') = 1";
@@ -1097,8 +1165,15 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         BrokerResponse response = handler.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, sql),
             null, null, scope, null);
         assertEquals(response.getExceptionsSize(), 0, response.toString());
-        assertEquals(scope.getCursorSubqueryTables(), getCursor ? Set.of("myTable") : Set.of());
+        assertEquals(response.getTablesQueried(), Set.of("myTable"));
+        assertEquals(scope.getAuthorizedQueryTables(), getCursor ? Set.of(tableName, subqueryTable) : Set.of());
+        assertEquals(scope.getCursorSubqueryTables(), getCursor ? Set.of("otherTable") : Set.of());
         assertEquals(scope.getAuthorizedLookupTables(), getCursor ? Set.of("dimTable_OFFLINE") : Set.of());
+      }
+      if (getCursor) {
+        deniedTables.set(Set.of(subqueryTable));
+        BrokerResponse denied = handler.handleRequest(sql);
+        assertEquals(denied.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
       }
     }
 
@@ -1748,6 +1823,81 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     Assert.assertEquals(response.getNumSegmentsPrunedByValue(), 0L);
     // numDocsScanned only counts the rows of the tenant, so it stays
     Assert.assertEquals(response.getNumDocsScanned(), 42L);
+  }
+
+  @Test
+  public void testCursorChecksFiltersAppliedToBrokerOnlyAggregate()
+      throws Exception {
+    Map<String, List<String>> policies = spy(new HashMap<>());
+    // Only the initial policy lookup returns a row filter.
+    doReturn(List.of(ROW_FILTER), List.of()).when(policies).getOrDefault(eq("faroEvents"), any());
+    AtomicReference<BrokerRequest> dispatched = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, policies, dispatched,
+        BrokerResponseNative.empty(), (cache, routing) -> { });
+    String sql = "SET getCursor = true; SET cursorNumRows = 1; SELECT COUNT(*) FROM faroEvents WHERE FALSE";
+    assertSingleException((BrokerResponseNative) handler.handleRequest(sql), QueryErrorCode.QUERY_VALIDATION,
+        "regular query");
+
+    BrokerResponse unfiltered = handler.handleRequest(sql);
+    assertTrue(unfiltered.getExceptions().isEmpty());
+    assertEquals(unfiltered.getResultTable().getRows().getFirst()[0], 0L);
+    assertNull(dispatched.get());
+  }
+
+  @Test
+  public void testCursorRejectsFilteredNestedSubquery()
+      throws Exception {
+    Map<String, List<String>> policies = new HashMap<>();
+    policies.put("faroEvents", List.of(ROW_FILTER));
+    BrokerResponseNative child = BrokerResponseNative.empty();
+    ResultTable result = mock(ResultTable.class);
+    String idSet = IdSets.create(DataType.STRING).toBase64String();
+    when(result.getRows()).thenReturn(List.<Object[]>of(new Object[]{idSet}));
+    child.setResultTable(result);
+    BaseSingleStageBrokerRequestHandler handler = newRlsHandler(true, policies, new AtomicReference<>(), child,
+        (cache, routing) -> { }, (request, route) -> policies.clear());
+    AbstractResponseStore store = mock(AbstractResponseStore.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(handler, null, null, store);
+    String sql = "SET getCursor = true; SET cursorNumRows = 1; SELECT level FROM faroEvents "
+        + "WHERE IN_SUBQUERY(level, 'SET getCursor = false; SELECT ID_SET(level) FROM faroEvents "
+        + "WHERE IN_SUBQUERY(level, ''SELECT ID_SET(level) FROM faroEvents'') = 1') = 1";
+    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, sql),
+        null, null, new DefaultRequestContext(), null);
+    assertTrue(child.getRLSFiltersApplied());
+    assertTrue(policies.isEmpty());
+    assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertTrue(response.getExceptions().getFirst().getMessage().contains("regular query"));
+    Mockito.verifyNoInteractions(store);
+  }
+
+  @Test
+  public void testLogicalCursorValidationPrecedesCompletion()
+      throws Exception {
+    String backing = "faroEvents_OFFLINE";
+    BaseSingleStageBrokerRequestHandler handler = Mockito.spy(newRlsHandler(true, Map.of(backing, List.of(ROW_FILTER)),
+        new AtomicReference<>(), BrokerResponseNative.empty(),
+        (tableCache, routingManager) -> configureOfflineLogicalTable(tableCache, routingManager, "events", backing)));
+    AbstractResponseStore store = mock(AbstractResponseStore.class);
+    BrokerRequestHandlerDelegate delegate = new BrokerRequestHandlerDelegate(handler, null, null, store);
+    DefaultRequestContext context = new DefaultRequestContext();
+    AtomicReference<BrokerResponse> completed = new AtomicReference<>();
+    Mockito.doAnswer(invocation -> {
+      assertEquals(context.getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+      completed.set(invocation.getArgument(1));
+      return null;
+    }).when(handler).onQueryCompletion(eq(context), any());
+    String query = "SET getCursor = true; SET cursorNumRows = 1; SELECT level FROM events";
+    BrokerResponse response = delegate.handleRequest(JsonUtils.newObjectNode().put(Broker.Request.SQL, query),
+        null, null, context, null);
+    assertEquals(context.getAuthorizedLogicalTables(), Set.of("events"));
+    assertEquals(context.getAuthorizedPhysicalTables(), Set.of(backing));
+    Assert.assertSame(completed.get(), response);
+    assertEquals(response.getBrokerId(), "broker1");
+    assertEquals(response.getRequestId(), Long.toString(context.getRequestId()));
+    assertEquals(response.getExceptions().getFirst().getErrorCode(), QueryErrorCode.QUERY_VALIDATION.getId());
+    assertTrue(response.getExceptions().getFirst().getMessage().contains("regular query"));
+    assertNull(response.getResultTable());
+    Mockito.verifyNoInteractions(store);
   }
 
   @Test

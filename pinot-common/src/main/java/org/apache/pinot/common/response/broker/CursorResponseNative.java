@@ -52,6 +52,9 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
   private String _brokerHost;
   private int _brokerPort;
   private long _bytesWritten;
+  private Set<String> _authorizedQueryTables;
+  private Set<String> _authorizedLogicalTables;
+  private Set<String> _authorizedPhysicalTables;
   private Set<String> _authorizedLookupTables;
 
   public CursorResponseNative() {
@@ -103,8 +106,41 @@ public class CursorResponseNative extends BrokerResponseNative implements Cursor
     setTraceInfo(response.getTraceInfo());
     setTablesQueried(response.getTablesQueried());
     if (response instanceof CursorResponse) {
+      setAuthorizedQueryTables(((CursorResponse) response).getAuthorizedQueryTables());
+      setAuthorizedLogicalTables(((CursorResponse) response).getAuthorizedLogicalTables());
+      setAuthorizedPhysicalTables(((CursorResponse) response).getAuthorizedPhysicalTables());
       setAuthorizedLookupTables(((CursorResponse) response).getAuthorizedLookupTables());
     }
+  }
+
+  @Nullable
+  @Override
+  public Set<String> getAuthorizedQueryTables() {
+    return _authorizedQueryTables;
+  }
+
+  public void setAuthorizedQueryTables(@Nullable Set<String> tableNames) {
+    _authorizedQueryTables = tableNames != null ? Set.copyOf(tableNames) : null;
+  }
+
+  @Nullable
+  @Override
+  public Set<String> getAuthorizedLogicalTables() {
+    return _authorizedLogicalTables;
+  }
+
+  public void setAuthorizedLogicalTables(@Nullable Set<String> tableNames) {
+    _authorizedLogicalTables = tableNames != null ? Set.copyOf(tableNames) : null;
+  }
+
+  @Nullable
+  @Override
+  public Set<String> getAuthorizedPhysicalTables() {
+    return _authorizedPhysicalTables;
+  }
+
+  public void setAuthorizedPhysicalTables(@Nullable Set<String> tableNames) {
+    _authorizedPhysicalTables = tableNames != null ? Set.copyOf(tableNames) : null;
   }
 
   @Nullable

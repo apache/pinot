@@ -100,7 +100,7 @@ public class ExpressionTransformer implements RecordTransformer {
     if (transformConfigs != null) {
       for (TransformConfig transformConfig : transformConfigs) {
         FunctionEvaluator previous = expressionEvaluators.put(transformConfig.getColumnName(),
-            FunctionEvaluatorFactory.getExpressionEvaluator(transformConfig.getTransformFunction()));
+            FunctionEvaluatorFactory.getTableConfigExpressionEvaluator(transformConfig.getTransformFunction()));
         Preconditions.checkState(previous == null,
             "Cannot set more than one transform function on column: %s.", transformConfig.getColumnName());
       }
@@ -138,7 +138,7 @@ public class ExpressionTransformer implements RecordTransformer {
     Map<String, FunctionEvaluator> expressionEvaluators = new HashMap<>();
     for (TransformConfig transformConfig : transformConfigs) {
       FunctionEvaluator previous = expressionEvaluators.put(transformConfig.getColumnName(),
-          FunctionEvaluatorFactory.getExpressionEvaluator(transformConfig.getTransformFunction()));
+          FunctionEvaluatorFactory.getTableConfigExpressionEvaluator(transformConfig.getTransformFunction()));
       Preconditions.checkState(previous == null,
           "Cannot set more than one transform function on column: %s.", transformConfig.getColumnName());
     }

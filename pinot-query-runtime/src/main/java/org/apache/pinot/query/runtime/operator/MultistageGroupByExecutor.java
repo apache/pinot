@@ -158,16 +158,7 @@ public class MultistageGroupByExecutor {
   }
 
   private int getNumGroupsLimit(Map<String, String> opChainMetadata, @Nullable PlanNode.NodeHint nodeHint) {
-    if (nodeHint != null) {
-      Map<String, String> aggregateOptions = nodeHint.getHintOptions().get(PinotHintOptions.AGGREGATE_HINT_OPTIONS);
-      if (aggregateOptions != null) {
-        String numGroupsLimitStr = aggregateOptions.get(PinotHintOptions.AggregateOptions.NUM_GROUPS_LIMIT);
-        if (numGroupsLimitStr != null) {
-          return Integer.parseInt(numGroupsLimitStr);
-        }
-      }
-    }
-    Integer numGroupsLimit = QueryOptionsUtils.getNumGroupsLimit(opChainMetadata);
+    Integer numGroupsLimit = AggregateOperator.getNumGroupsLimit(nodeHint, opChainMetadata);
     return numGroupsLimit != null ? numGroupsLimit : Server.DEFAULT_QUERY_EXECUTOR_NUM_GROUPS_LIMIT;
   }
 

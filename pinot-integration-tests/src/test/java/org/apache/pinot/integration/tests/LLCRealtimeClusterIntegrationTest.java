@@ -27,6 +27,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -84,6 +85,7 @@ public class LLCRealtimeClusterIntegrationTest extends SharedKafkaRealtimeIntegr
   private static final String CONSUMER_DIRECTORY =
       new File(FileUtils.getTempDirectory(), "consumer-test").getAbsolutePath();
   private static final String KAFKA_4_SMOKE_TABLE_NAME = "mytableKafka4Smoke";
+  private static final String PAUSE_TOPIC_TABLE_NAME = "mytablePauseTopic";
   private static final long RANDOM_SEED = System.currentTimeMillis();
   private static final Random RANDOM = new Random(RANDOM_SEED);
 
@@ -441,6 +443,46 @@ public class LLCRealtimeClusterIntegrationTest extends SharedKafkaRealtimeIntegr
       throw t;
     } finally {
       closeKafka4Scenario(primaryFailure);
+    }
+  }
+
+  /// Pausing the only topic of a table must survive the validation job, which otherwise creates a consuming segment for
+  /// every partition that has none. Rows published during the pause must be ingested exactly once after the resume.
+  @Test
+  public void testPauseOnlyTopic()
+      throws Throwable {
+    ScenarioLease scenario = newScenario(PAUSE_TOPIC_TABLE_NAME, PAUSE_TOPIC_TABLE_NAME);
+    Throwable primaryFailure = null;
+    try {
+      createScenarioTopic(scenario);
+      addScenarioSchema(scenario);
+      addScenarioTable(scenario,
+          getTableConfigBuilder(TableType.REALTIME).setTableName(PAUSE_TOPIC_TABLE_NAME).setIngestionConfig(null)
+              .setStreamConfigs(getScenarioStreamConfigs(PAUSE_TOPIC_TABLE_NAME, false)).build());
+      List<File> avroFiles = unpackScenarioData(scenario);
+      ClusterIntegrationTestUtils.pushAvroIntoKafka(avroFiles, getKafkaBrokerList(), PAUSE_TOPIC_TABLE_NAME,
+          getMaxNumKafkaMessagesPerBatch(), getKafkaMessageHeader(), getPartitionColumn(), false);
+      waitForScenarioCount(scenario, DEFAULT_COUNT_STAR_RESULT, getDocsLoadedTimeoutMs());
+
+      String tableNameWithType = TableNameBuilder.REALTIME.tableNameWithType(PAUSE_TOPIC_TABLE_NAME);
+      String tableUrl = _controllerRequestURLBuilder.getBaseUrl() + "/tables/" + PAUSE_TOPIC_TABLE_NAME;
+      sendPostRequest(tableUrl + "/pauseTopicConsumption?topicIndices=0");
+      TestUtils.waitForCondition(() -> getConsumingSegmentsFromIdealState(tableNameWithType).isEmpty(), 100L, 60_000L,
+          "Failed to commit the consuming segments of the paused topic", Duration.ofSeconds(10));
+
+      ClusterIntegrationTestUtils.pushAvroIntoKafka(avroFiles, getKafkaBrokerList(), PAUSE_TOPIC_TABLE_NAME,
+          getMaxNumKafkaMessagesPerBatch(), getKafkaMessageHeader(), getPartitionColumn(), false);
+      _controllerStarter.getRealtimeSegmentValidationManager().run(new Properties());
+      assertEquals(getConsumingSegmentsFromIdealState(tableNameWithType), Set.of());
+      assertEquals(getCurrentCountStarResult(PAUSE_TOPIC_TABLE_NAME), DEFAULT_COUNT_STAR_RESULT);
+
+      sendPostRequest(tableUrl + "/resumeTopicConsumption?topicIndices=0");
+      waitForScenarioCount(scenario, 2 * DEFAULT_COUNT_STAR_RESULT, getDocsLoadedTimeoutMs());
+    } catch (Throwable t) {
+      primaryFailure = t;
+      throw t;
+    } finally {
+      closeScenario(scenario, primaryFailure, null);
     }
   }
 

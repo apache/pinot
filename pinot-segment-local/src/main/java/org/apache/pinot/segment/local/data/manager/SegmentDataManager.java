@@ -89,6 +89,11 @@ public abstract class SegmentDataManager {
     return List.of(getSegment());
   }
 
+  /// The number of segments in [#getReportableSegments()]. Does not change when the manager is released.
+  public int getNumReportableSegments() {
+    return 1;
+  }
+
   public long getCrc() {
     return getSegment().getSegmentMetadata().getCrc();
   }

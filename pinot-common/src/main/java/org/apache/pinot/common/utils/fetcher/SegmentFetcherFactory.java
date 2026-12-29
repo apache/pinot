@@ -29,10 +29,14 @@ import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.auth.AuthConfig;
 import org.apache.pinot.common.auth.AuthProviderUtils;
+import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.spi.crypt.PinotCrypter;
 import org.apache.pinot.spi.crypt.PinotCrypterFactory;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.retry.RetryPolicies;
+import org.apache.pinot.spi.utils.retry.RetryPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,7 +53,7 @@ public class SegmentFetcherFactory {
   private static final Map<String, SegmentFetcher> SEGMENT_FETCHER_MAP = new HashMap<>();
   private static final SegmentFetcher HTTP_SEGMENT_FETCHER = new HttpSegmentFetcher();
   private static final SegmentFetcher HTTPS_SEGMENT_FETCHER = new HttpsSegmentFetcher();
-  private static final SegmentFetcher PINOT_FS_SEGMENT_FETCHER = new PinotFSSegmentFetcher();
+  private static final PinotFSSegmentFetcher PINOT_FS_SEGMENT_FETCHER = new PinotFSSegmentFetcher();
 
   /// Initializes the segment fetcher factory. This method should only be called once.
   public static void init(PinotConfiguration config)
@@ -119,6 +123,15 @@ public class SegmentFetcherFactory {
     }
   }
 
+  /// Use the selected file fetcher's backoff for path resolution. Custom fetchers without retry settings
+  /// fall back to the global PinotFS settings. Always validate once, even when fetch attempts are disabled.
+  public static RetryPolicy getLocalPathRetryPolicy() {
+    SegmentFetcher fileFetcher = getSegmentFetcher(PinotFSFactory.LOCAL_PINOT_FS_SCHEME);
+    BaseSegmentFetcher fetcher = fileFetcher instanceof BaseSegmentFetcher base ? base : PINOT_FS_SEGMENT_FETCHER;
+    return RetryPolicies.exponentialBackoffRetryPolicy(Math.max(1, fetcher._retryCount), fetcher._retryWaitMs,
+        fetcher._retryDelayScaleFactor);
+  }
+
   /// Fetches a segment from URI location to local.
   public static void fetchSegmentToLocal(URI uri, File dest)
       throws Exception {
@@ -129,20 +142,52 @@ public class SegmentFetcherFactory {
   /// HTTP(S) uploads require a built-in fetcher so the transport can enforce destination checks and disable redirects.
   public static void fetchSegmentToLocalForUpload(URI uri, File dest)
       throws Exception {
-    String scheme = uri.getScheme();
-    if (CommonConstants.HTTP_PROTOCOL.equalsIgnoreCase(scheme)
-        || CommonConstants.HTTPS_PROTOCOL.equalsIgnoreCase(scheme)) {
-      if (uri.getHost() == null || uri.getRawUserInfo() != null) {
-        throw new IllegalArgumentException("Invalid HTTP upload source");
-      }
-      SegmentFetcher fetcher = getSegmentFetcher(scheme.toLowerCase(Locale.ROOT));
-      if (fetcher.getClass() != HttpSegmentFetcher.class && fetcher.getClass() != HttpsSegmentFetcher.class) {
-        throw new IllegalArgumentException("HTTP uploads require a built-in segment fetcher");
-      }
-      ((HttpSegmentFetcher) fetcher).fetchSegmentToLocalForUpload(uri, dest);
+    if (URIUtils.isHttp(uri)) {
+      getGuardedHttpFetcher(uri).fetchSegmentToLocalForUpload(uri, dest);
     } else {
       fetchSegmentToLocal(uri, dest);
     }
+  }
+
+  /// Downloads a previously approved stored segment URI and optionally decrypts the downloaded file.
+  public static void fetchAndDecryptStoredSegmentToLocal(URI uri, File dest, @Nullable String crypterName)
+      throws Exception {
+    fetchAndDecryptSegmentToLocal(uri, dest, crypterName, true);
+  }
+
+  private static void fetchAndDecryptSegmentToLocal(URI uri, File dest, @Nullable String crypterName, boolean stored)
+      throws Exception {
+    File downloadTarget = crypterName == null ? dest : new File(dest.getPath() + ENCODED_SUFFIX);
+    if (stored && URIUtils.isHttp(uri)) {
+      getGuardedHttpFetcher(uri).fetchStoredSegmentToLocal(uri, downloadTarget);
+    } else {
+      fetchSegmentToLocal(uri, downloadTarget);
+    }
+    if (crypterName != null) {
+      PinotCrypterFactory.create(crypterName).decrypt(downloadTarget, dest);
+    }
+  }
+
+  /// Streams a previously approved stored segment URI to the destination directory.
+  public static File fetchAndStreamUntarStoredSegmentToLocal(URI uri, File dest, long maxStreamRateInByte,
+      AtomicInteger attempts)
+      throws Exception {
+    if (URIUtils.isHttp(uri)) {
+      return getGuardedHttpFetcher(uri)
+          .fetchAndStreamUntarStoredSegmentToLocal(uri, dest, maxStreamRateInByte, attempts);
+    }
+    return fetchAndStreamUntarToLocal(uri, dest, maxStreamRateInByte, attempts);
+  }
+
+  private static HttpSegmentFetcher getGuardedHttpFetcher(URI uri) {
+    if (uri.getHost() == null || uri.getRawUserInfo() != null) {
+      throw new IllegalArgumentException("Invalid HTTP segment source");
+    }
+    SegmentFetcher fetcher = getSegmentFetcher(uri.getScheme().toLowerCase(Locale.ROOT));
+    if (fetcher.getClass() != HttpSegmentFetcher.class && fetcher.getClass() != HttpsSegmentFetcher.class) {
+      throw new IllegalArgumentException("Guarded HTTP downloads require a built-in segment fetcher");
+    }
+    return (HttpSegmentFetcher) fetcher;
   }
 
   /// Fetches a segment from URI location to local.
@@ -176,17 +221,7 @@ public class SegmentFetcherFactory {
   /// @param dest local file
   public static void fetchAndDecryptSegmentToLocal(String uri, File dest, @Nullable String crypterName)
       throws Exception {
-    if (crypterName == null) {
-      fetchSegmentToLocal(uri, dest);
-    } else {
-      // download
-      File tempDownloadedFile = new File(dest.getPath() + ENCODED_SUFFIX);
-      fetchSegmentToLocal(uri, tempDownloadedFile);
-
-      // decrypt
-      PinotCrypter crypter = PinotCrypterFactory.create(crypterName);
-      crypter.decrypt(tempDownloadedFile, dest);
-    }
+    fetchAndDecryptSegmentToLocal(new URI(uri), dest, crypterName, false);
   }
 
   public static void fetchAndDecryptSegmentToLocal(String segmentName, String scheme, Supplier<List<URI>> uriSupplier,

@@ -29,7 +29,8 @@ public class ExtraInstanceConfig {
   private final InstanceConfig _proxy;
 
   public enum PinotInstanceConfigProperty {
-    PINOT_TLS_PORT
+    PINOT_TLS_PORT,
+    PINOT_CONTROLLER_VIP_URL
   }
 
   public ExtraInstanceConfig(InstanceConfig proxy) {
@@ -42,6 +43,14 @@ public class ExtraInstanceConfig {
 
   public void setTlsPort(String tlsPort) {
     _proxy.getRecord().setSimpleField(PinotInstanceConfigProperty.PINOT_TLS_PORT.toString(), tlsPort);
+  }
+
+  public String getControllerVipUrl() {
+    return _proxy.getRecord().getSimpleField(PinotInstanceConfigProperty.PINOT_CONTROLLER_VIP_URL.toString());
+  }
+
+  public void setControllerVipUrl(String url) {
+    _proxy.getRecord().setSimpleField(PinotInstanceConfigProperty.PINOT_CONTROLLER_VIP_URL.toString(), url);
   }
 
   /// Returns an instance URL from the InstanceConfig. Will set the appropriate protocol and port. Note that the helix

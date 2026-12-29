@@ -186,6 +186,20 @@ public class AggregateOperator extends MultiStageOperator {
     return option != null ? Boolean.parseBoolean(option) : QueryOptionsUtils.getErrorOnNumGroupsLimit(opChainMetadata);
   }
 
+  /// Resolves `numGroupsLimit` for an aggregate: its `num_groups_limit` hint wins, else the query option, or `null`
+  /// when neither is set so the server default applies. [LeafOperator] and [MultistageGroupByExecutor] share this so
+  /// both stages resolve the limit identically.
+  @Nullable
+  static Integer getNumGroupsLimit(@Nullable PlanNode.NodeHint nodeHint, Map<String, String> opChainMetadata) {
+    if (nodeHint != null) {
+      String option = getOption(nodeHint, PinotHintOptions.AggregateOptions.NUM_GROUPS_LIMIT);
+      if (option != null) {
+        return Integer.parseInt(option);
+      }
+    }
+    return QueryOptionsUtils.getNumGroupsLimit(opChainMetadata);
+  }
+
   @Nullable
   private static String getOption(PlanNode.NodeHint nodeHint, String key) {
     Map<String, String> options = nodeHint.getHintOptions().get(PinotHintOptions.AGGREGATE_HINT_OPTIONS);

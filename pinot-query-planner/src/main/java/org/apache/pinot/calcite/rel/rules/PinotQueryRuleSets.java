@@ -276,6 +276,10 @@ public class PinotQueryRuleSets {
       PinotSortExchangeCopyRule.SORT_EXCHANGE_COPY,
 
       PinotSingleValueAggregateRemoveRule.INSTANCE,
+
+      // Apply the dynamic broadcast rule before the exchanges of the joins are inserted, so that only the joins it does
+      // not rewrite get hash join exchanges and are validated as hash joins
+      PinotJoinToDynamicBroadcastRule.INSTANCE,
       PinotJoinExchangeNodeInsertRule.INSTANCE,
       PinotAggregateExchangeNodeInsertRule.SortProjectAggregate.INSTANCE,
       PinotAggregateExchangeNodeInsertRule.SortAggregate.INSTANCE,
@@ -283,9 +287,6 @@ public class PinotQueryRuleSets {
       PinotWindowSplitRule.INSTANCE,
       PinotWindowExchangeNodeInsertRule.INSTANCE,
       PinotSetOpExchangeNodeInsertRule.INSTANCE,
-
-      // apply dynamic broadcast rule after exchange is inserted
-      PinotJoinToDynamicBroadcastRule.INSTANCE,
 
       // remove exchanges when there's duplicates
       PinotExchangeEliminationRule.INSTANCE,

@@ -852,7 +852,12 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
         WebApplicationException denied = expectThrows(WebApplicationException.class,
             () -> handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query));
         assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
-        Assert.assertTrue(handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query));
+        queryOptions.put(QueryOptionKey.GET_CURSOR, "true");
+        DefaultRequestContext context = new DefaultRequestContext();
+        Assert.assertTrue(handler.checkAuthorization(requester, context, headers, query));
+        assertEquals(context.getAuthorizedQueryTables(), Set.of(logicalName));
+        assertEquals(context.getAuthorizedLogicalTables(), Set.of(logicalName));
+        assertEquals(context.getAuthorizedPhysicalTables(), Set.of(configuredSource));
         Assert.assertTrue(RlsUtils.isRlsAppliedForTable(queryOptions, logicalName));
         Assert.assertFalse(RlsUtils.isRlsAppliedForTable(queryOptions, requestedName));
 
@@ -863,9 +868,10 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
         when(fragment.getTableName()).thenReturn(logicalName);
         when(fragment.getWorkerMetadataList()).thenReturn(List.of(worker));
         assertEquals(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers,
-            List.of(fragment)).getFailedTables(), Set.of(routedSource));
-        Assert.assertTrue(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers,
-            List.of(fragment)).hasAccess());
+            List.of(fragment), queryOptions).getFailedTables(), Set.of(routedSource));
+        Assert.assertTrue(handler.authorizePlannedSources(requester, context, headers, List.of(fragment), queryOptions)
+            .hasAccess());
+        assertEquals(context.getAuthorizedPhysicalTables(), Set.of(configuredSource, routedSource));
         Assert.assertTrue(handler.authorizeServerExplainSources(requester, new DefaultRequestContext(), headers,
             fragment, Map.of()).hasAccess());
         assertEquals(handler.authorizeServerExplainSources(requester, new DefaultRequestContext(), headers,
@@ -876,8 +882,8 @@ public class MultiStageBrokerRequestHandlerTest extends QueryEnvironmentTestBase
             () -> handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query))
             .getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
         when(accessControl.hasPhysicalTableRowFilters(requester, routedSource)).thenReturn(true);
-        assertEquals(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers, List.of(fragment))
-            .getFailedTables(), Set.of(routedSource));
+        assertEquals(handler.authorizePlannedSources(requester, new DefaultRequestContext(), headers,
+            List.of(fragment), queryOptions).getFailedTables(), Set.of(routedSource));
         when(accessControl.hasPhysicalTableRowFilters(requester, configuredSource)).thenReturn(true);
         assertEquals(expectThrows(WebApplicationException.class,
             () -> handler.checkAuthorization(requester, new DefaultRequestContext(), headers, query))

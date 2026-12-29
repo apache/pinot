@@ -289,11 +289,13 @@ public class ServerPlanRequestUtils {
     return !optionalSegments.isEmpty() ? new ArrayList<>(optionalSegments) : null;
   }
 
-  /// Helper method to update query options.
-  private static void updateQueryOptions(PinotQuery pinotQuery, OpChainExecutionContext executionContext) {
+  /// Merges opchain metadata into the leaf query options, keeping options already stamped on the query (for example
+  /// from aggregate hints at the leaf boundary) ahead of the query-level metadata.
+  @VisibleForTesting
+  static void updateQueryOptions(PinotQuery pinotQuery, OpChainExecutionContext executionContext) {
     Map<String, String> queryOptions = pinotQuery.getQueryOptions();
     if (queryOptions != null) {
-      queryOptions.putAll(executionContext.getOpChainMetadata());
+      executionContext.getOpChainMetadata().forEach(queryOptions::putIfAbsent);
     } else {
       queryOptions = new HashMap<>(executionContext.getOpChainMetadata());
       pinotQuery.setQueryOptions(queryOptions);
