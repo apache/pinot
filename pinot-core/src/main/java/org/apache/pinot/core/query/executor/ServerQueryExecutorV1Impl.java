@@ -55,6 +55,7 @@ import org.apache.pinot.core.common.ExplainPlanRowData;
 import org.apache.pinot.core.common.ExplainPlanRows;
 import org.apache.pinot.core.common.Operator;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
+import org.apache.pinot.core.data.manager.LogicalTableContext;
 import org.apache.pinot.core.operator.InstanceResponseOperator;
 import org.apache.pinot.core.operator.blocks.InstanceResponseBlock;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
@@ -66,6 +67,7 @@ import org.apache.pinot.core.plan.ExplainInfo;
 import org.apache.pinot.core.plan.Plan;
 import org.apache.pinot.core.plan.maker.PlanMaker;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
+import org.apache.pinot.core.query.aggregation.function.DistinctCountThetaSketchAggregationFunction;
 import org.apache.pinot.core.query.config.SegmentPrunerConfig;
 import org.apache.pinot.core.query.killing.QueryKillingManager;
 import org.apache.pinot.core.query.killing.QueryKillingStrategy;
@@ -98,6 +100,7 @@ import org.apache.pinot.spi.trace.Tracer;
 import org.apache.pinot.spi.trace.Tracing;
 import org.apache.pinot.spi.utils.CommonConstants.Accounting.ScanKillingMode;
 import org.apache.pinot.spi.utils.CommonConstants.Server;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -322,6 +325,9 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
 
     InstanceResponseBlock instanceResponse = null;
     try {
+      if (executionInfo != EmptyTableExecutionInfo.INSTANCE) {
+        checkGroovyInTextFilters(queryRequest);
+      }
       if (executionInfo instanceof LogicalTableExecutionInfo logicalTableExecutionInfo) {
         logicalTableExecutionInfo.applyRowFilters(queryContext);
       } else if (queryContext.getRowFilterExpression() != null && executionInfo instanceof SingleTableExecutionInfo
@@ -667,6 +673,42 @@ public class ServerQueryExecutorV1Impl implements QueryExecutor {
         handleSubquery(argument, executionInfo, timerContext, executorService, queryContext);
       }
     }
+  }
+
+  /// Applies `query.disableGroovy` of the queried table to theta sketch text filters: Groovy in them requires the
+  /// setting to be `false`. Groovy elsewhere in the query is covered by the broker.
+  private void checkGroovyInTextFilters(ServerQueryRequest queryRequest) {
+    AggregationFunction[] aggregationFunctions = queryRequest.getQueryContext().getAggregationFunctions();
+    if (aggregationFunctions == null) {
+      return;
+    }
+    for (AggregationFunction aggregationFunction : aggregationFunctions) {
+      if (aggregationFunction instanceof DistinctCountThetaSketchAggregationFunction thetaSketchFunction
+          && thetaSketchFunction.hasGroovyInTextFilters()) {
+        QueryConfig queryConfig = getQueryConfig(queryRequest);
+        if (queryConfig == null || !Boolean.FALSE.equals(queryConfig.getDisableGroovy())) {
+          throw QueryErrorCode.QUERY_VALIDATION.asException(
+              "Groovy is not allowed in the text filters of " + aggregationFunction.getType().getName() + " on table: "
+                  + queryRequest.getTableNameWithType()
+                  + " because its query config does not set 'disableGroovy' to false");
+        }
+        return;
+      }
+    }
+  }
+
+  @Nullable
+  private QueryConfig getQueryConfig(ServerQueryRequest queryRequest) {
+    String tableName = queryRequest.getTableNameWithType();
+    if (queryRequest.getTableSegmentsContexts() != null && !queryRequest.getTableSegmentsContexts().isEmpty()) {
+      LogicalTableContext logicalTableContext =
+          _instanceDataManager.getLogicalTableContext(TableNameBuilder.extractRawTableName(tableName));
+      return logicalTableContext != null ? logicalTableContext.getLogicalTableConfig().getQueryConfig() : null;
+    }
+    TableDataManager tableDataManager = _instanceDataManager.getTableDataManager(tableName);
+    return tableDataManager != null
+        ? tableDataManager.getCachedTableConfigAndSchema().getLeft().getQueryConfig()
+        : null;
   }
 
   /// Initializes scan-based query killing for this query. Sets up a [QueryScanCostContext]

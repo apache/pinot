@@ -49,6 +49,7 @@ import org.apache.pinot.common.request.TableSegmentsInfo;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.RequestContextUtils;
 import org.apache.pinot.core.data.manager.InstanceDataManager;
+import org.apache.pinot.core.data.manager.LogicalTableContext;
 import org.apache.pinot.core.data.manager.provider.DefaultTableDataManagerProvider;
 import org.apache.pinot.core.data.manager.provider.TableDataManagerProvider;
 import org.apache.pinot.core.operator.blocks.InstanceResponseBlock;
@@ -60,6 +61,7 @@ import org.apache.pinot.core.plan.maker.PlanMaker;
 import org.apache.pinot.core.query.aggregation.function.TimeSeriesAggregationFunction;
 import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.segment.local.customobject.ThetaSketchAccumulator;
 import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
@@ -73,10 +75,12 @@ import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.FileFormat;
 import org.apache.pinot.spi.env.CommonsConfigurationUtils;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.ReadMode;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
@@ -93,8 +97,10 @@ import org.apache.pinot.tsdb.spi.series.TimeSeriesBuilderFactoryProvider;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.any;
@@ -131,6 +137,9 @@ public class QueryExecutorTest {
   private final List<String> _segmentNames = new ArrayList<>(NUM_SEGMENTS_TO_GENERATE);
 
   private QueryExecutor _queryExecutor;
+  private InstanceDataManager _instanceDataManager;
+  private TableDataManager _tableDataManager;
+  private Schema _schema;
 
   @BeforeClass
   public void setUp()
@@ -144,6 +153,7 @@ public class QueryExecutorTest {
     Assert.assertNotNull(resourceUrl);
     File avroFile = new File(resourceUrl.getFile());
     Schema schema = SegmentTestUtils.extractSchemaFromAvroWithoutTime(avroFile);
+    _schema = schema;
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build();
     File tableDataDir = new File(TEMP_DIR, OFFLINE_TABLE_NAME);
     int i = 0;
@@ -184,6 +194,8 @@ public class QueryExecutorTest {
     }
     InstanceDataManager instanceDataManager = mock(InstanceDataManager.class);
     when(instanceDataManager.getTableDataManager(OFFLINE_TABLE_NAME)).thenReturn(tableDataManager);
+    _instanceDataManager = instanceDataManager;
+    _tableDataManager = tableDataManager;
 
     // Set up the query executor
     resourceUrl = getClass().getClassLoader().getResource(QUERY_EXECUTOR_CONFIG_PATH);
@@ -585,6 +597,144 @@ public class QueryExecutorTest {
       }
     }
     assertTrue(foundChicago, "Did not find the expected time-series");
+  }
+
+  @DataProvider
+  public Object[][] groovyTextFilters() {
+    String scripted = groovyCall("GROOVY") + " = 42";
+    return new Object[][]{
+        {"DISTINCT_COUNT_THETA_SKETCH", scripted},
+        {"DISTINCT_COUNT_RAW_THETA_SKETCH", scripted},
+        {"DISTINCT_COUNT_THETA_SKETCH", groovyCall("gr_oovy") + " = 42"},
+        {"DISTINCT_COUNT_THETA_SKETCH", "orderItemCount >= 0 AND NOT (CAST(" + groovyCall("GROOVY") + " AS INT) = 1)"}
+    };
+  }
+
+  @Test(dataProvider = "groovyTextFilters")
+  public void testGroovyInThetaSketchTextFilterNeedsTableOptIn(String function, String textFilter) {
+    String query = thetaSketchQuery(function, textFilter, OFFLINE_TABLE_NAME);
+    try {
+      for (Boolean disableGroovy : new Boolean[]{null, true}) {
+        setDisableGroovy(disableGroovy);
+        assertGroovyTextFilterRefused(execute(query), OFFLINE_TABLE_NAME);
+      }
+
+      setDisableGroovy(false);
+      InstanceResponseBlock allowed = execute(query);
+      assertThat(allowed.getExceptions()).isEmpty();
+      InstanceResponseBlock unscripted =
+          execute(thetaSketchQuery(function, "orderItemCount >= 0", OFFLINE_TABLE_NAME));
+      assertThat(thetaEstimate(allowed)).isPositive().isEqualTo(thetaEstimate(unscripted));
+    } finally {
+      setDisableGroovy(null);
+    }
+  }
+
+  @Test
+  public void testGroovyInFilteredThetaSketchNeedsTableOptIn() {
+    String aggregation = thetaSketchCall("DISTINCT_COUNT_THETA_SKETCH", groovyCall("GROOVY") + " = 42");
+    assertGroovyTextFilterRefused(execute(
+        "SELECT COUNT(*), " + aggregation + " FILTER (WHERE orderItemCount > 0) FROM " + OFFLINE_TABLE_NAME),
+        OFFLINE_TABLE_NAME);
+  }
+
+  /// A server that has not set up the table has no table config to read and no segment to query.
+  @Test
+  public void testGroovyTextFilterOnTableNotOnServer() {
+    InstanceRequest instanceRequest = newInstanceRequest(
+        thetaSketchQuery("DISTINCT_COUNT_THETA_SKETCH", groovyCall("GROOVY") + " = 42", "otherTable_OFFLINE"), null);
+    instanceRequest.setSearchSegments(List.of());
+    instanceRequest.setOptionalSegments(List.of("newSegment"));
+    assertThat(execute(instanceRequest).getExceptions()).isEmpty();
+  }
+
+  @Test
+  public void testTextFilterCheckLeavesOtherQueriesAlone() {
+    // The broker applies the setting to Groovy elsewhere in the query.
+    InstanceResponseBlock visibleGroovy =
+        execute("SELECT SUM(" + groovyCall("GROOVY") + ") FROM " + OFFLINE_TABLE_NAME + " WHERE orderItemCount > 0");
+    assertThat(visibleGroovy.getExceptions()).isEmpty();
+
+    InstanceResponseBlock plainFilter =
+        execute(thetaSketchQuery("DISTINCT_COUNT_THETA_SKETCH", "orderItemCount > 0", OFFLINE_TABLE_NAME));
+    assertThat(plainFilter.getExceptions()).isEmpty();
+    assertThat(thetaEstimate(plainFilter)).isPositive();
+  }
+
+  @Test
+  public void testLogicalTableConfigDecidesOnGroovyTextFilter() {
+    String logicalTableName = "logicalEatsData";
+    // The broker sends the logical table with the type suffix of the segments it routes.
+    String query = thetaSketchQuery("DISTINCT_COUNT_THETA_SKETCH", groovyCall("GROOVY") + " = 42",
+        TableNameBuilder.OFFLINE.tableNameWithType(logicalTableName));
+    try {
+      // The backing table's setting does not apply to the logical table.
+      setDisableGroovy(false);
+      for (Boolean disableGroovy : new Boolean[]{null, true}) {
+        setLogicalTableDisableGroovy(logicalTableName, disableGroovy);
+        assertGroovyTextFilterRefused(executeOnLogicalTable(query), logicalTableName);
+      }
+      when(_instanceDataManager.getLogicalTableContext(logicalTableName)).thenReturn(null);
+      assertGroovyTextFilterRefused(executeOnLogicalTable(query), logicalTableName);
+
+      setDisableGroovy(null);
+      setLogicalTableDisableGroovy(logicalTableName, false);
+      InstanceResponseBlock allowed = executeOnLogicalTable(query);
+      assertThat(allowed.getExceptions()).isEmpty();
+      assertThat(thetaEstimate(allowed)).isPositive();
+    } finally {
+      setDisableGroovy(null);
+    }
+  }
+
+  private static String groovyCall(String functionName) {
+    return functionName + "('{\"returnType\":\"INT\",\"isSingleValue\":true}', '6 * 7')";
+  }
+
+  private static String thetaSketchCall(String function, String textFilter) {
+    return function + "(orderAmount, '', '" + textFilter.replace("'", "''") + "', '$1')";
+  }
+
+  private static String thetaSketchQuery(String function, String textFilter, String tableName) {
+    return "SELECT " + thetaSketchCall(function, textFilter) + " FROM " + tableName;
+  }
+
+  private static double thetaEstimate(InstanceResponseBlock response) {
+    List<?> accumulators = (List<?>) ((AggregationResultsBlock) response.getResultsBlock()).getResults().get(0);
+    return ((ThetaSketchAccumulator) accumulators.get(1)).getResult().getEstimate();
+  }
+
+  private static void assertGroovyTextFilterRefused(InstanceResponseBlock response, String tableName) {
+    assertThat(response.getResultsBlock()).isNull();
+    assertThat(response.getExceptions()).containsOnlyKeys(QueryErrorCode.QUERY_VALIDATION.getId());
+    assertThat(response.getExceptions().get(QueryErrorCode.QUERY_VALIDATION.getId()))
+        .contains("Groovy", tableName, "disableGroovy");
+  }
+
+  private static QueryConfig queryConfig(@Nullable Boolean disableGroovy) {
+    return new QueryConfig(null, disableGroovy, null, null, null, null);
+  }
+
+  private void setDisableGroovy(@Nullable Boolean disableGroovy) {
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build();
+    tableConfig.setQueryConfig(queryConfig(disableGroovy));
+    _tableDataManager.updateCachedTableConfigAndSchema(tableConfig, _schema);
+  }
+
+  private void setLogicalTableDisableGroovy(String logicalTableName, @Nullable Boolean disableGroovy) {
+    LogicalTableConfig logicalTableConfig = new LogicalTableConfig();
+    logicalTableConfig.setTableName(logicalTableName);
+    logicalTableConfig.setQueryConfig(queryConfig(disableGroovy));
+    when(_instanceDataManager.getLogicalTableContext(logicalTableName)).thenReturn(
+        new LogicalTableContext(logicalTableConfig, _schema, null, null));
+  }
+
+  private InstanceResponseBlock execute(String query) {
+    return execute(newInstanceRequest(query, null));
+  }
+
+  private InstanceResponseBlock executeOnLogicalTable(String query) {
+    return execute(newLogicalTableRequest(query, newTableSegmentsInfo(OFFLINE_TABLE_NAME, _segmentNames, null)));
   }
 
   @AfterClass

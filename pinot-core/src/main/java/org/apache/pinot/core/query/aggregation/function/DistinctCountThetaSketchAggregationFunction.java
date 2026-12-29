@@ -46,6 +46,8 @@ import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluator;
 import org.apache.pinot.core.operator.filter.predicate.PredicateEvaluatorProvider;
+import org.apache.pinot.core.operator.transform.function.GroovyTransformFunction;
+import org.apache.pinot.core.operator.transform.function.TransformFunctionFactory;
 import org.apache.pinot.core.query.aggregation.AggregationResultHolder;
 import org.apache.pinot.core.query.aggregation.ObjectAggregationResultHolder;
 import org.apache.pinot.core.query.aggregation.groupby.GroupByResultHolder;
@@ -93,6 +95,7 @@ public class DistinctCountThetaSketchAggregationFunction
   private final boolean _includeDefaultSketch;
   private final List<FilterEvaluator> _filterEvaluators;
   private final ExpressionContext _postAggregationExpression;
+  private final boolean _groovyInTextFilters;
   private final UpdatableThetaSketchBuilder _updateSketchBuilder = new UpdatableThetaSketchBuilder();
   private int _nominalEntries = ThetaUtil.DEFAULT_NOMINAL_ENTRIES;
   protected final ThetaSetOperationBuilder _setOperationBuilder = new ThetaSetOperationBuilder();
@@ -128,6 +131,7 @@ public class DistinctCountThetaSketchAggregationFunction
       _includeDefaultSketch = true;
       _filterEvaluators = List.of();
       _postAggregationExpression = ExpressionContext.forIdentifier(DEFAULT_SKETCH_IDENTIFIER);
+      _groovyInTextFilters = false;
     } else {
       // Union with post-aggregation
 
@@ -139,6 +143,7 @@ public class DistinctCountThetaSketchAggregationFunction
 
       // Process the filter expressions
       _filterEvaluators = new ArrayList<>(numArguments - 3);
+      boolean groovyInTextFilters = false;
       for (int i = 2; i < numArguments - 1; i++) {
         ExpressionContext filterExpression = arguments.get(i);
         Preconditions.checkArgument(filterExpression.getType() == ExpressionContext.Type.LITERAL,
@@ -151,7 +156,9 @@ public class DistinctCountThetaSketchAggregationFunction
         //       expressions in the filter.
         collectExpressions(filter, _inputExpressions, expressionIndexMap);
         _filterEvaluators.add(getFilterEvaluator(filter, expressionIndexMap));
+        groovyInTextFilters |= containsGroovy(filter);
       }
+      _groovyInTextFilters = groovyInTextFilters;
 
       // Process the post-aggregation expression
       ExpressionContext postAggregationExpression = arguments.get(numArguments - 1);
@@ -174,6 +181,12 @@ public class DistinctCountThetaSketchAggregationFunction
   @Override
   public List<ExpressionContext> getInputExpressions() {
     return _inputExpressions;
+  }
+
+  /// Returns whether any text filter argument calls Groovy, so that the server can apply the table's
+  /// `query.disableGroovy` setting to it.
+  public boolean hasGroovyInTextFilters() {
+    return _groovyInTextFilters;
   }
 
   @Override
@@ -1444,6 +1457,20 @@ public class DistinctCountThetaSketchAggregationFunction
       return accumulator;
     }
     return (ThetaSketchAccumulator) result;
+  }
+
+  private static boolean containsGroovy(FilterContext filter) {
+    List<FilterContext> children = filter.getChildren();
+    return children != null
+        ? children.stream().anyMatch(child -> containsGroovy(child))
+        : containsGroovy(filter.getPredicate().getLhs());
+  }
+
+  private static boolean containsGroovy(ExpressionContext expression) {
+    FunctionContext function = expression.getFunction();
+    return function != null && (
+        TransformFunctionFactory.canonicalize(function.getFunctionName()).equals(GroovyTransformFunction.FUNCTION_NAME)
+            || function.getArguments().stream().anyMatch(argument -> containsGroovy(argument)));
   }
 
   /// Helper method to collect expressions in the filter.

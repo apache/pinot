@@ -61,6 +61,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeSuite;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 
@@ -567,6 +568,28 @@ public abstract class BaseLogicalTableIntegrationTest extends BaseClusterIntegra
     // Removing the query config falls back to the cluster default, which disables groovy again.
     applyQueryConfigAndAwait(logicalTableConfig, null, () -> failsWithGroovyDisabled(groovyQuery),
         "Groovy query kept succeeding after the query config was removed");
+  }
+
+  @Test(dataProvider = "useBothQueryEngines")
+  public void testGroovyInTextFilterNeedsLogicalTableOptIn(boolean useMultiStageQueryEngine)
+      throws Exception {
+    setUseMultiStageQueryEngine(useMultiStageQueryEngine);
+    LogicalTableConfig logicalTableConfig = getLogicalTableConfig(getLogicalTableName());
+    String query = "SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum, '', "
+        + "'GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'') = 42', '$1') FROM "
+        + getLogicalTableName();
+    assertThat(failsWithGroovyInTextFilter(query)).isTrue();
+
+    applyQueryConfigAndAwait(logicalTableConfig, new QueryConfig(null, false, null, null, null, null),
+        () -> succeeds(query), "Text filter with Groovy kept failing after the logical table allowed it");
+
+    applyQueryConfigAndAwait(logicalTableConfig, null, () -> failsWithGroovyInTextFilter(query),
+        "Text filter with Groovy kept succeeding after the query config was removed");
+  }
+
+  private boolean failsWithGroovyInTextFilter(String query)
+      throws Exception {
+    return postQuery(query).get("exceptions").toString().contains("Groovy is not allowed in the text filters");
   }
 
   @Test

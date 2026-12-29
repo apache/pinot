@@ -26,16 +26,21 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
 import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.datasketches.theta.UpdatableThetaSketch;
 import org.apache.datasketches.theta.UpdatableThetaSketchBuilder;
+import org.apache.pinot.spi.config.table.QueryConfig;
+import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 
 
@@ -524,6 +529,41 @@ public class ThetaSketchTest extends CustomDataQueryClusterIntegrationTest {
       assertEquals(jsonNode.get("resultTable").get("rows").get(0).get(1).longValue(),
           50 + 60 + 70 + 110 + 120 + 130 + 80 + 90 + 100 + 140 + 150 + 160);
     }
+  }
+
+  @Test(dataProvider = "useBothQueryEngines")
+  public void testGroovyInTextFilterNeedsTableOptIn(boolean useMultiStageQueryEngine)
+      throws Exception {
+    setUseMultiStageQueryEngine(useMultiStageQueryEngine);
+    String groovy = "GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'')";
+    String query = "select distinctCountThetaSketch(thetaSketchCol, '', 'dimName = ''gender'' and "
+        + "dimValue = ''Female'' and " + groovy + " = 42', '$1') from " + getTableName();
+
+    assertGroovyTextFilterRefused(query);
+    setDisableGroovy(false);
+    try {
+      TestUtils.waitForCondition(() -> postQuery(query).get("exceptions").isEmpty(), 100L, 60_000L,
+          "Table config change did not allow Groovy in the text filter", null);
+      runAndAssert(query, 50 + 60 + 70 + 110 + 120 + 130);
+    } finally {
+      setDisableGroovy(null);
+    }
+    TestUtils.waitForCondition(() -> !postQuery(query).get("exceptions").isEmpty(), 100L, 60_000L,
+        "Table config change did not refuse Groovy in the text filter", null);
+    assertGroovyTextFilterRefused(query);
+  }
+
+  private void assertGroovyTextFilterRefused(String query)
+      throws Exception {
+    assertThat(postQuery(query).get("exceptions").toString())
+        .contains("Groovy is not allowed in the text filters", getTableName(), "disableGroovy");
+  }
+
+  private void setDisableGroovy(@Nullable Boolean disableGroovy)
+      throws Exception {
+    TableConfig tableConfig = createOfflineTableConfig();
+    tableConfig.setQueryConfig(new QueryConfig(null, disableGroovy, null, null, null, null));
+    updateTableConfig(tableConfig);
   }
 
   private void runAndAssert(String query, int expected)
