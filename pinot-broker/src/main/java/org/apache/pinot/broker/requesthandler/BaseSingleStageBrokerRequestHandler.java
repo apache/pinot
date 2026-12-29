@@ -3115,13 +3115,13 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       List<QueryProcessingException> errorMsgs, int numPrunedSegmentsTotal, String database,
       String tableName, String userRawTableName, boolean rlsFiltersApplied, ServerStats serverStats,
       RoutingManager selectedRoutingManager, TableRouteProvider routeProvider, boolean queryWasLogged,
-      Consumer<BrokerRequest[]> authorizeRewrittenLookups) {
+      Consumer<BrokerRequest[]> validateRewrittenRequests) {
     String clientRequestId = extractClientRequestId(sqlNodeAndOptions);
     MaterializedViewSplitDispatcher dispatcher =
         (originalReq, baseQ, baseRoute, baseSch, viewQ, viewTable, viewSch, timeoutMs) ->
             dispatchMaterializedViewSplit(requestId, originalReq, baseQ, baseRoute, baseSch, viewQ, viewTable,
                 viewSch, timeoutMs, serverStats, requestContext, selectedRoutingManager, routeProvider,
-                clientRequestId, query, authorizeRewrittenLookups);
+                clientRequestId, query, validateRewrittenRequests);
     MaterializedViewSplitExecutionContext splitCtx = MaterializedViewSplitExecutionContext.builder()
         .originalBrokerRequest(brokerRequest)
         .baseServerPinotQuery(serverPinotQuery)
@@ -3178,7 +3178,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       Schema baseSchema, PinotQuery viewQueryWithTimeFilter, String viewTableNameWithType, Schema viewSchema,
       long timeoutMs, ServerStats serverStats, RequestContext requestContext, RoutingManager routingManager,
       TableRouteProvider routeProvider, @Nullable String clientRequestId, String query,
-      Consumer<BrokerRequest[]> authorizeRewrittenLookups) throws Exception {
+      Consumer<BrokerRequest[]> validateRewrittenRequests) throws Exception {
     /// 1. Optimize and route the base-table side (handles hybrid offline/realtime split).
     _queryOptimizer.optimize(baseQueryWithTimeFilter, baseSchema);
     BrokerRequest baseBrokerRequest = CalciteSqlCompiler.convertToBrokerRequest(baseQueryWithTimeFilter);
@@ -3206,7 +3206,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     handleTimestampIndexOverride(viewQueryWithTimeFilter, _tableCache.getTableConfig(viewTableNameWithType));
     _queryOptimizer.optimize(viewQueryWithTimeFilter, viewSchema);
     BrokerRequest viewBrokerRequest = CalciteSqlCompiler.convertToBrokerRequest(viewQueryWithTimeFilter);
-    authorizeRewrittenLookups.accept(
+    validateRewrittenRequests.accept(
         new BrokerRequest[]{baseOfflineBrokerRequest, baseRealtimeBrokerRequest, viewBrokerRequest});
     TableRouteInfo viewRouteInfo = routeProvider.getTableRouteInfo(viewTableNameWithType, _tableCache, routingManager);
     /// The MV table can disappear between compile (broker MV cache) and execute (route lookup)

@@ -3274,7 +3274,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         "EXPLAIN must route to the base table, not the MV; SPLIT must not have swapped routing");
   }
 
-  /// A Groovy override of the materialized view must not reach its servers; the query falls back to the base table.
+  /// A Groovy override of the materialized view must not reach its servers; the query falls back to the base table and
+  /// must not keep the time boundary of the split.
   @Test
   public void testMaterializedViewSplitRejectsGroovyOverrideOfView()
       throws Exception {
@@ -3294,9 +3295,11 @@ public class BaseSingleStageBrokerRequestHandlerTest {
                 1.0), viewQuery, viewOfflineTable, viewSchema));
     when(viewHandler.executeSplit(any(MaterializedViewSplitExecutionContext.class))).thenAnswer(invocation -> {
       MaterializedViewSplitExecutionContext context = invocation.getArgument(0);
-      return context.getDispatcher().dispatch(context.getOriginalBrokerRequest(),
-          context.getBaseServerPinotQuery().deepCopy(), context.getBaseRouteInfo(), baseSchema, viewQuery.deepCopy(),
-          viewOfflineTable, viewSchema, 10000L);
+      PinotQuery splitBaseQuery = context.getBaseServerPinotQuery().deepCopy();
+      splitBaseQuery.setFilterExpression(RequestUtils.getFunctionExpression("AND", splitBaseQuery.getFilterExpression(),
+          CalciteSqlParser.compileToExpression("ts >= '2026-06-01'")));
+      return context.getDispatcher().dispatch(context.getOriginalBrokerRequest(), splitBaseQuery,
+          context.getBaseRouteInfo(), baseSchema, viewQuery.deepCopy(), viewOfflineTable, viewSchema, 10000L);
     });
 
     TableCache tableCache = mock(TableCache.class);
@@ -3335,7 +3338,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       when(baseConfig.getQueryConfig()).thenReturn(new QueryConfig(null, baseDisablesGroovy, null, null, null, null));
       when(viewConfig.getQueryConfig()).thenReturn(new QueryConfig(null, !baseDisablesGroovy, null, null, null, null));
       BrokerQueryEventListenerFactory.init(config);
-      List<String> executed = new ArrayList<>();
+      AtomicReference<TableRouteInfo> fallbackRoute = new AtomicReference<>();
+      AtomicReference<TableRouteInfo> splitBaseRoute = new AtomicReference<>();
       new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(), routingManager,
           new AllowAllAccessControlFactory(), quotaManager, tableCache, ThreadAccountantUtils.getNoOpAccountant(), null,
           viewHandler) {
@@ -3351,7 +3355,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         protected BrokerResponseNative processBrokerRequest(long requestId, BrokerRequest originalBrokerRequest,
             BrokerRequest serverBrokerRequest, TableRouteInfo route, long timeoutMs, ServerStats serverStats,
             RequestContext requestContext) {
-          executed.add(serverBrokerRequest.getPinotQuery().getDataSource().getTableName());
+          fallbackRoute.set(route);
           return BrokerResponseNative.empty();
         }
 
@@ -3360,11 +3364,20 @@ public class BaseSingleStageBrokerRequestHandlerTest {
             long materializedViewRequestId, BrokerRequest originalBrokerRequest, TableRouteInfo baseRoute,
             TableRouteInfo materializedViewRoute, long timeoutMs, ServerStats serverStats,
             RequestContext requestContext) {
-          executed.add("split");
+          splitBaseRoute.set(baseRoute);
           return BrokerResponseNative.empty();
         }
-      }.handleRequest("SELECT ts, SUM(revenue) FROM baseTable GROUP BY ts");
-      assertThat(executed).containsExactly(baseDisablesGroovy ? baseOfflineTable : "split");
+      }.handleRequest("SELECT ts, SUM(revenue) FROM baseTable WHERE revenue > 5 GROUP BY ts");
+      TableRouteInfo executedRoute = baseDisablesGroovy ? fallbackRoute.get() : splitBaseRoute.get();
+      assertThat(baseDisablesGroovy ? splitBaseRoute.get() : fallbackRoute.get()).isNull();
+      PinotQuery offlineQuery = executedRoute.getOfflineBrokerRequest().getPinotQuery();
+      assertThat(offlineQuery.getDataSource().getTableName()).isEqualTo(baseOfflineTable);
+      Expression fullFilter = CalciteSqlParser.compileToExpression("revenue > 5");
+      if (baseDisablesGroovy) {
+        assertThat(offlineQuery.getFilterExpression()).isEqualTo(fullFilter);
+      } else {
+        assertThat(offlineQuery.getFilterExpression().getFunctionCall().getOperands()).contains(fullFilter).hasSize(2);
+      }
     }
   }
 
