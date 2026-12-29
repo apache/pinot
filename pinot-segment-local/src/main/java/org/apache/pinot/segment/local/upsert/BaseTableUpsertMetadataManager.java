@@ -136,6 +136,7 @@ public abstract class BaseTableUpsertMetadataManager implements TableUpsertMetad
         .setDropOutOfOrderRecord(upsertConfig.isDropOutOfOrderRecord())
         .setOutOfOrderRecordColumn(upsertConfig.getOutOfOrderRecordColumn())
         .setEnableSnapshot(enableSnapshot)
+        .setSyncValidDocIdsSnapshot(tableDataManager.getInstanceDataManagerConfig().shouldSyncSegmentOnLoad())
         .setEnablePreload(enablePreload)
         .setMetadataTTL(metadataTTL)
         .setDeletedKeysTTL(deletedKeysTTL)

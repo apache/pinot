@@ -61,15 +61,19 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.PrimaryKey;
 import org.apache.pinot.util.TestUtils;
+import org.mockito.MockedStatic;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -673,6 +677,107 @@ public class BasePartitionUpsertMetadataManagerTest {
     assertTrue(segDir03.exists());
     assertEquals(seg03.loadDocIdsFromSnapshot(V1Constants.QUERYABLE_DOC_IDS_ON_DISK_BITMAP_FILE_NAME).toArray(),
         new int[]{3, 7});
+  }
+
+  /// A segment out of TTL is loaded with its validDocIds snapshot as is, so when syncing is configured, a new snapshot
+  /// is made durable before it replaces the previous one, and the replacement after. The queryableDocIds snapshot is
+  /// not what a segment is loaded with, and is not synced.
+  @Test
+  public void testTakeSnapshotSyncsValidDocIdsSnapshotBeforeReplacingIt()
+      throws IOException {
+    DummyPartitionUpsertMetadataManager upsertMetadataManager = createSnapshotManager(true);
+    File segDir = new File(TEMP_DIR, "seg01");
+    ImmutableSegmentImpl segment = createUpdatedSegmentWithSnapshot(upsertMetadataManager, segDir);
+
+    List<File> syncedFiles = new ArrayList<>();
+    boolean[] dirSynced = new boolean[1];
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncFile(any(File.class))).thenAnswer(invocation -> {
+        // The previous snapshot is still in place while the new one is synced.
+        assertEquals(loadValidDocIds(segment), new int[]{0, 1, 2});
+        syncedFiles.add(invocation.getArgument(0));
+        return invocation.callRealMethod();
+      });
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectory(segDir)).thenAnswer(invocation -> {
+        assertEquals(loadValidDocIds(segment), new int[]{0, 1});
+        dirSynced[0] = true;
+        return invocation.callRealMethod();
+      });
+      upsertMetadataManager.doTakeSnapshot();
+    }
+    assertEquals(syncedFiles, List.of(new File(segDir, V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME + "_tmp")));
+    assertTrue(dirSynced[0]);
+    assertEquals(loadValidDocIds(segment), new int[]{0, 1});
+  }
+
+  /// If the new validDocIds snapshot cannot be synced, the previous one is kept, and the segment is still tracked as
+  /// updated, so the next snapshot round persists the new one.
+  @Test
+  public void testTakeSnapshotValidDocIdsSyncFailureKeepsPreviousSnapshot()
+      throws IOException {
+    DummyPartitionUpsertMetadataManager upsertMetadataManager = createSnapshotManager(true);
+    File segDir = new File(TEMP_DIR, "seg01");
+    ImmutableSegmentImpl segment = createUpdatedSegmentWithSnapshot(upsertMetadataManager, segDir);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncFile(any(File.class)))
+          .thenThrow(new IOException("sync failed"));
+      upsertMetadataManager.doTakeSnapshot();
+    }
+    assertEquals(loadValidDocIds(segment), new int[]{0, 1, 2});
+
+    upsertMetadataManager.doTakeSnapshot();
+    assertEquals(loadValidDocIds(segment), new int[]{0, 1});
+  }
+
+  @Test
+  public void testTakeSnapshotSkipsSyncWhenDisabled()
+      throws IOException {
+    DummyPartitionUpsertMetadataManager upsertMetadataManager = createSnapshotManager(false);
+    File segDir = new File(TEMP_DIR, "seg01");
+    ImmutableSegmentImpl segment = createUpdatedSegmentWithSnapshot(upsertMetadataManager, segDir);
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      upsertMetadataManager.doTakeSnapshot();
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncFile(any(File.class)), never());
+      fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectory(any(File.class)), never());
+    }
+    assertEquals(loadValidDocIds(segment), new int[]{0, 1});
+  }
+
+  /// Creates a manager taking snapshots, of queryableDocIds too, syncing the validDocIds ones if `syncSnapshot` is set.
+  private static DummyPartitionUpsertMetadataManager createSnapshotManager(boolean syncSnapshot) {
+    UpsertContext upsertContext = mock(UpsertContext.class);
+    when(upsertContext.isSnapshotEnabled()).thenReturn(true);
+    when(upsertContext.isSyncValidDocIdsSnapshot()).thenReturn(syncSnapshot);
+    TableDataManager tdm = mock(TableDataManager.class);
+    when(upsertContext.getTableDataManager()).thenReturn(tdm);
+    when(tdm.getSegmentLock(anyString())).thenReturn(new ReentrantLock());
+    DummyPartitionUpsertMetadataManager upsertMetadataManager =
+        new DummyPartitionUpsertMetadataManager("myTable", 0, upsertContext);
+    setDeleteRecordColumn(upsertMetadataManager, "__deleted");
+    return upsertMetadataManager;
+  }
+
+  /// Creates a segment with validDocIds snapshot {0, 1, 2} on disk, updated since to validDocIds {0, 1}.
+  private static ImmutableSegmentImpl createUpdatedSegmentWithSnapshot(
+      DummyPartitionUpsertMetadataManager upsertMetadataManager, File segDir)
+      throws IOException {
+    ImmutableSegmentImpl segment = createImmutableSegment(segDir.getName(), segDir, new ArrayList<>(), null);
+    segment.persistDocIdsSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME,
+        createDocIds(0, 1, 2).getBytesAndCardinality(), null);
+    segment.enableUpsert(upsertMetadataManager, createDocIds(0, 1), createDocIds(0));
+    upsertMetadataManager.trackSegment(segment);
+    upsertMetadataManager.markSegmentAsUpdated(segment);
+    upsertMetadataManager.markSegmentWithSnapshot(segment);
+    return segment;
+  }
+
+  private static int[] loadValidDocIds(ImmutableSegmentImpl segment) {
+    return segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME).toArray();
   }
 
   @Test
@@ -1399,7 +1504,8 @@ public class BasePartitionUpsertMetadataManagerTest {
     return new ImmutableSegmentImpl(mock(SegmentDirectory.class), meta, new HashMap<>(), null) {
       @Override
       public void persistDocIdsSnapshot(String fileName,
-          ThreadSafeMutableRoaringBitmap.CardinalityAndBytes docIdsSnapshot, @Nullable DocIdsSnapshot.Metadata metadata)
+          ThreadSafeMutableRoaringBitmap.CardinalityAndBytes docIdsSnapshot, @Nullable DocIdsSnapshot.Metadata metadata,
+          boolean sync)
           throws IOException {
         onPersist.run();
         if (V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME.equals(fileName)) {
@@ -1408,7 +1514,7 @@ public class BasePartitionUpsertMetadataManagerTest {
             && queryableDocIdsSegmentsTaken != null) {
           queryableDocIdsSegmentsTaken.add(segName);
         }
-        super.persistDocIdsSnapshot(fileName, docIdsSnapshot, metadata);
+        super.persistDocIdsSnapshot(fileName, docIdsSnapshot, metadata, sync);
       }
     };
   }

@@ -80,7 +80,7 @@ public class TableUpsertMetadataManagerFactoryTest {
     UpsertConfig config = new UpsertConfig(UpsertConfig.Mode.FULL);
     config.setMetadataManagerClass(UnrelatedType.class.getName());
     RuntimeException error = expectThrows(RuntimeException.class, () -> TableUpsertMetadataManagerFactory.create(
-        new PinotConfiguration(), createTableConfig(config), SCHEMA, mock(TableDataManager.class), null));
+        new PinotConfiguration(), createTableConfig(config), SCHEMA, UpsertTestUtils.mockTableDataManager(), null));
     assertEquals(error.getCause().getClass(), ClassCastException.class);
   }
 
@@ -89,7 +89,7 @@ public class TableUpsertMetadataManagerFactoryTest {
       throws IOException {
     UpsertConfig config = new UpsertConfig(UpsertConfig.Mode.FULL);
     config.setMetadataManagerClass(CustomUpsertMetadataManager.class.getName());
-    TableDataManager tableDataManager = mock(TableDataManager.class);
+    TableDataManager tableDataManager = UpsertTestUtils.mockTableDataManager();
     when(tableDataManager.getTableDataDir()).thenReturn(new File(RAW_TABLE_NAME));
 
     assertFalse(_customManagerInitialized);
@@ -103,7 +103,7 @@ public class TableUpsertMetadataManagerFactoryTest {
   @Test
   public void testCreateForDefaultManagerClass() {
     UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.FULL);
-    TableDataManager tableDataManager = mock(TableDataManager.class);
+    TableDataManager tableDataManager = UpsertTestUtils.mockTableDataManager();
     when(tableDataManager.getTableDataDir()).thenReturn(new File(RAW_TABLE_NAME));
     TableUpsertMetadataManager tableUpsertMetadataManager =
         TableUpsertMetadataManagerFactory.create(new PinotConfiguration(), createTableConfig(upsertConfig), SCHEMA,
@@ -123,7 +123,7 @@ public class TableUpsertMetadataManagerFactoryTest {
         .setTableName(RAW_TABLE_NAME)
         .setUpsertConfig(upsertConfig)
         .build();
-    TableDataManager tableDataManager = mock(TableDataManager.class);
+    TableDataManager tableDataManager = UpsertTestUtils.mockTableDataManager();
     when(tableDataManager.getTableDataDir()).thenReturn(new File(RAW_TABLE_NAME));
     IllegalStateException e = expectThrows(IllegalStateException.class,
         () -> TableUpsertMetadataManagerFactory.create(new PinotConfiguration(), tableConfig, SCHEMA, tableDataManager,
@@ -138,7 +138,7 @@ public class TableUpsertMetadataManagerFactoryTest {
     upsertConfig.setEnableDeletedKeysCompactionConsistency(true);
     upsertConfig.setSnapshot(Enablement.ENABLE);
     upsertConfig.setDeletedKeysTTL(1000L);
-    TableDataManager tableDataManager = mock(TableDataManager.class);
+    TableDataManager tableDataManager = UpsertTestUtils.mockTableDataManager();
     when(tableDataManager.getTableDataDir()).thenReturn(new File(RAW_TABLE_NAME));
     TableUpsertMetadataManager tableUpsertMetadataManager =
         TableUpsertMetadataManagerFactory.create(new PinotConfiguration(), createTableConfig(upsertConfig), SCHEMA,
@@ -161,13 +161,13 @@ public class TableUpsertMetadataManagerFactoryTest {
 
     // Preloading is not enabled as there is no preloading thread.
     PinotConfiguration instanceUpsertConfig = new PinotConfiguration();
-    TableDataManager tableDataManager = mock(TableDataManager.class);
+    TableDataManager tableDataManager = UpsertTestUtils.mockTableDataManager();
     when(tableDataManager.getTableDataDir()).thenReturn(new File(RAW_TABLE_NAME));
     when(tableDataManager.getSegmentPreloadExecutor()).thenReturn(null);
     verifyPreloadEnabled(instanceUpsertConfig, tableConfig, tableDataManager, false);
 
     // Preloading is enabled if there are threads for preloading and enablePreload and enableSnapshot flags are true.
-    tableDataManager = mock(TableDataManager.class);
+    tableDataManager = UpsertTestUtils.mockTableDataManager();
     when(tableDataManager.getTableDataDir()).thenReturn(new File(RAW_TABLE_NAME));
     when(tableDataManager.getSegmentPreloadExecutor()).thenReturn(mock(ExecutorService.class));
     for (boolean[] flags : new boolean[][]{

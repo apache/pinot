@@ -24,7 +24,6 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.util.List;
 import org.apache.commons.io.FileUtils;
-import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentImpl;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
@@ -33,6 +32,7 @@ import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManagerFactory;
+import org.apache.pinot.segment.local.upsert.UpsertTestUtils;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.HashFunction;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -51,7 +51,6 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.testng.annotations.Test;
 
-import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
@@ -99,7 +98,7 @@ public class MutableSegmentImplUpsertTest {
     File jsonFile = new File(dataResourceUrl.getFile());
     TableUpsertMetadataManager tableUpsertMetadataManager =
         TableUpsertMetadataManagerFactory.create(new PinotConfiguration(), tableConfig, schema,
-            mock(TableDataManager.class), null);
+            UpsertTestUtils.mockTableDataManager(), null);
     _partitionUpsertMetadataManager = tableUpsertMetadataManager.getOrCreatePartitionManager(0);
     _mutableSegmentImpl =
         MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, true, TIME_COLUMN, _partitionUpsertMetadataManager,
@@ -161,7 +160,7 @@ public class MutableSegmentImplUpsertTest {
 
     TableUpsertMetadataManager tableUpsertMetadataManager =
         TableUpsertMetadataManagerFactory.create(new PinotConfiguration(), tableConfig, managerSchema,
-            mock(TableDataManager.class), null);
+            UpsertTestUtils.mockTableDataManager(), null);
     PartitionUpsertMetadataManager partitionUpsertMetadataManager =
         tableUpsertMetadataManager.getOrCreatePartitionManager(0);
     MutableSegmentImpl mutableSegment =
@@ -214,7 +213,7 @@ public class MutableSegmentImplUpsertTest {
 
     TableUpsertMetadataManager tableUpsertMetadataManager =
         TableUpsertMetadataManagerFactory.create(new PinotConfiguration(), tableConfig, schema,
-            mock(TableDataManager.class), null);
+            UpsertTestUtils.mockTableDataManager(), null);
     PartitionUpsertMetadataManager partitionUpsertMetadataManager =
         tableUpsertMetadataManager.getOrCreatePartitionManager(0);
     MutableSegmentImpl mutableSegment =

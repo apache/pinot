@@ -28,6 +28,7 @@ import org.apache.pinot.segment.local.segment.creator.TransformPipeline;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManagerFactory;
+import org.apache.pinot.segment.local.upsert.UpsertTestUtils;
 import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.spi.config.table.HashFunction;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -67,7 +68,7 @@ public class MutableSegmentImplUpsertComparisonColTest implements PinotBuffersAf
   @BeforeClass
   public void setUp() {
     ServerMetrics.register(mock(ServerMetrics.class));
-    _tableDataManager = mock(TableDataManager.class);
+    _tableDataManager = UpsertTestUtils.mockTableDataManager();
     when(_tableDataManager.getTableDataDir()).thenReturn(new File(REALTIME_TABLE_NAME));
   }
 
