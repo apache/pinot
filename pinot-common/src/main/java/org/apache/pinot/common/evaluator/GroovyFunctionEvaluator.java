@@ -25,6 +25,8 @@ import groovy.lang.Binding;
 import groovy.lang.GroovyShell;
 import groovy.lang.Script;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.pinot.spi.data.readers.GenericRow;
@@ -59,9 +61,9 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   private static final String ARGUMENTS_GROUP_NAME = "arguments";
   private static final String SCRIPT_GROUP_NAME = "script";
   private static final String ARGUMENTS_SEPARATOR = ",";
+  private static final Set<Object> CONTROLLERS_DISABLING_INGESTION_GROOVY = ConcurrentHashMap.newKeySet();
   private static GroovyStaticAnalyzerConfig _groovyStaticAnalyzerConfig;
   private static volatile boolean _ingestionGroovyDisabled;
-  private static volatile boolean _controllerIngestionGroovyDisabled;
 
   private final List<String> _arguments;
   private final int _numArguments;
@@ -119,15 +121,20 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
     _ingestionGroovyDisabled = disabled;
   }
 
-  /// Same as [#setIngestionGroovyDisabled], for the controller. It is kept apart because the controller also accepts
-  /// a legacy cluster key. When a controller shares the JVM with a server or minion, ingestion Groovy is disabled if
-  /// either setting disables it, whichever is applied last.
-  public static void setControllerIngestionGroovyDisabled(boolean disabled) {
-    _controllerIngestionGroovyDisabled = disabled;
+  /// Same as [#setIngestionGroovyDisabled], for one running controller. It is kept apart because the controller also
+  /// accepts a legacy cluster key. When controllers share the JVM with each other or with a server or minion, ingestion
+  /// Groovy is disabled if any of their settings disables it, whichever is applied last. A controller must pass
+  /// `false` when it stops.
+  public static void setControllerIngestionGroovyDisabled(Object controller, boolean disabled) {
+    if (disabled) {
+      CONTROLLERS_DISABLING_INGESTION_GROOVY.add(controller);
+    } else {
+      CONTROLLERS_DISABLING_INGESTION_GROOVY.remove(controller);
+    }
   }
 
   private static boolean isIngestionGroovyDisabled() {
-    return _ingestionGroovyDisabled || _controllerIngestionGroovyDisabled;
+    return _ingestionGroovyDisabled || !CONTROLLERS_DISABLING_INGESTION_GROOVY.isEmpty();
   }
 
   /// Parses an ingestion Groovy script and checks if it is valid.

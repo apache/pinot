@@ -243,6 +243,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   protected RebalancePreChecker _rebalancePreChecker;
   protected TableRebalanceManager _tableRebalanceManager;
   protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
+  private boolean _ingestionGroovyPolicyActive;
   @Nullable
   private ContinuousJfrStarter _continuousJfrStarter;
   protected MaterializedViewConsistencyManager _materializedViewConsistencyManager;
@@ -269,7 +270,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     _config.validateSegmentMetadataEntryLimits();
     _config.validateSegmentUploadArchiveLimits();
     SegmentUploadSourcePolicy.validateConfiguredSources(_config);
-    applyIngestionGroovyPolicy(ingestionGroovyDisabled);
+    _config.setClusterIngestionGroovyDisabled(ingestionGroovyDisabled);
 
     PinotInsecureMode.setPinotInInsecureMode(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_INSECURE_MODE, false));
     PinotMd5Mode.setPinotMd5Disabled(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_MD5_DISABLED,
@@ -320,6 +321,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     // Initialize the table config tuner registry.
     TableConfigTunerRegistry.init(_config.getTableConfigTunerPackages());
 
+    TableConfigUtils.setDisableGroovy(_config.isDisableIngestionGroovy());
     TableConfigUtils.setEnforcePoolBasedAssignment(_config.isEnforcePoolBasedAssignmentEnabled());
 
     ControllerJobTypes.init(_config);
@@ -494,6 +496,16 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   @Override
   public void start()
       throws Exception {
+    try {
+      startController();
+    } catch (Throwable t) {
+      setIngestionGroovyPolicyActive(false);
+      throw t;
+    }
+  }
+
+  private void startController()
+      throws Exception {
     LOGGER.info("Starting Pinot controller in mode: {}. (Version: {})", _controllerMode.name(), PinotVersion.VERSION);
     LOGGER.info("Controller configs: {}", new PinotAppConfigs(getConfig()).toJSONString());
     long startTimeMs = System.currentTimeMillis();
@@ -550,6 +562,8 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   }
 
   private void setUpPinotController() {
+    setIngestionGroovyPolicyActive(true);
+
     // install default SSL context if necessary (even if not force-enabled everywhere)
     TlsConfig tlsDefaults = TlsUtils.extractTlsConfig(_config, ControllerConf.CONTROLLER_TLS_PREFIX);
     if (StringUtils.isNotBlank(tlsDefaults.getKeyStorePath()) || StringUtils.isNotBlank(
@@ -1047,10 +1061,16 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     }
   }
 
-  private void applyIngestionGroovyPolicy(boolean disabled) {
+  private synchronized void applyIngestionGroovyPolicy(boolean disabled) {
     TableConfigUtils.setDisableGroovy(disabled);
-    GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(disabled);
     _config.setClusterIngestionGroovyDisabled(disabled);
+    GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(this, _ingestionGroovyPolicyActive && disabled);
+  }
+
+  @VisibleForTesting
+  synchronized void setIngestionGroovyPolicyActive(boolean active) {
+    _ingestionGroovyPolicyActive = active;
+    GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(this, active && _config.isDisableIngestionGroovy());
   }
 
   @VisibleForTesting
@@ -1270,6 +1290,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
 
       LOGGER.info("Stopping Jersey admin API");
       _adminApp.stop();
+      setIngestionGroovyPolicyActive(false);
 
       if (_materializedViewConsistencyManager != null) {
         LOGGER.info("Stopping MV consistency manager");
