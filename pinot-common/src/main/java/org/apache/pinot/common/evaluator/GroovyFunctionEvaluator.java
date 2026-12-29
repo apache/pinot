@@ -61,6 +61,7 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   private static final String ARGUMENTS_SEPARATOR = ",";
   private static GroovyStaticAnalyzerConfig _groovyStaticAnalyzerConfig;
   private static volatile boolean _ingestionGroovyDisabled;
+  private static volatile boolean _controllerIngestionGroovyDisabled;
 
   private final List<String> _arguments;
   private final int _numArguments;
@@ -80,7 +81,7 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
   }
 
   private GroovyFunctionEvaluator(String closure, boolean forQuery) {
-    Preconditions.checkState(forQuery || !_ingestionGroovyDisabled, "Groovy ingestion compilation is disabled");
+    Preconditions.checkState(forQuery || !isIngestionGroovyDisabled(), "Groovy ingestion compilation is disabled");
     _expression = closure;
     Matcher matcher = GROOVY_FUNCTION_PATTERN.matcher(closure);
     Preconditions.checkState(matcher.matches(), "Invalid transform expression: %s", closure);
@@ -118,10 +119,21 @@ public class GroovyFunctionEvaluator implements FunctionEvaluator {
     _ingestionGroovyDisabled = disabled;
   }
 
+  /// Same as [#setIngestionGroovyDisabled], for the controller. It is kept apart because the controller also accepts
+  /// a legacy cluster key. When a controller shares the JVM with a server or minion, ingestion Groovy is disabled if
+  /// either setting disables it, whichever is applied last.
+  public static void setControllerIngestionGroovyDisabled(boolean disabled) {
+    _controllerIngestionGroovyDisabled = disabled;
+  }
+
+  private static boolean isIngestionGroovyDisabled() {
+    return _ingestionGroovyDisabled || _controllerIngestionGroovyDisabled;
+  }
+
   /// Parses an ingestion Groovy script and checks if it is valid.
   /// @param script Groovy script to be parsed.
   public static void parseGroovyScript(String script) {
-    Preconditions.checkState(!_ingestionGroovyDisabled, "Groovy ingestion compilation is disabled");
+    Preconditions.checkState(!isIngestionGroovyDisabled(), "Groovy ingestion compilation is disabled");
     parseScript(script);
   }
 

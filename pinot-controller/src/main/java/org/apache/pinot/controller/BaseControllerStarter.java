@@ -1049,7 +1049,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
 
   private void applyIngestionGroovyPolicy(boolean disabled) {
     TableConfigUtils.setDisableGroovy(disabled);
-    GroovyFunctionEvaluator.setIngestionGroovyDisabled(disabled);
+    GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(disabled);
     _config.setClusterIngestionGroovyDisabled(disabled);
   }
 

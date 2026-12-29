@@ -29,6 +29,7 @@ import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.config.DefaultClusterConfigChangeHandler;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.helix.ExtraInstanceConfig;
+import org.apache.pinot.common.utils.config.IngestionGroovyConfigListener;
 import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
@@ -119,10 +120,19 @@ public class ControllerStarterStatelessTest extends ControllerTest {
         starter._clusterConfigChangeHandler.onClusterConfigChange(snapshot, null);
         assertEquals(starter.getConfig().isDisableIngestionGroovy(), policy.disabled(), policy.toString());
         assertThat(isIngestionGroovyRejected()).as(policy.toString()).isEqualTo(policy.disabled());
+
+        // A server or minion in the same JVM reads only the role-neutral key. The last callback must not win.
+        boolean disabledInSharedJvm = !"false".equals(policy.settings().get(INGESTION_GROOVY_DISABLED));
+        IngestionGroovyConfigListener.applyClusterConfig(policy.settings());
+        assertThat(isIngestionGroovyRejected()).as("%s, server last", policy).isEqualTo(disabledInSharedJvm);
+        starter._clusterConfigChangeHandler.onClusterConfigChange(snapshot, null);
+        assertThat(isIngestionGroovyRejected()).as("%s, controller last", policy).isEqualTo(disabledInSharedJvm);
+        GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
       }
     } finally {
       TableConfigUtils.setDisableGroovy(false);
       GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
+      GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(false);
       _controllerPort = 0;
       stopZk();
     }
@@ -158,7 +168,7 @@ public class ControllerStarterStatelessTest extends ControllerTest {
       verifyNoInteractions(starter._metricsRegistry);
     } finally {
       TableConfigUtils.setDisableGroovy(false);
-      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
+      GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(false);
     }
   }
 
