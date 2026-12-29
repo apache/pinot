@@ -78,7 +78,6 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -1474,8 +1473,9 @@ public class PinotTableRestletResourceTest extends ControllerTest {
     String request = input.toString();
     try {
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
-      assertThatThrownBy(() -> tableClient().recommendConfig(request)).isInstanceOf(PinotAdminException.class)
-          .hasMessageContaining("Groovy ingestion compilation is disabled");
+      PinotAdminException e =
+          expectThrows(PinotAdminException.class, () -> tableClient().recommendConfig(request));
+      assertTrue(e.getMessage().contains("Groovy ingestion compilation is disabled"), e.getMessage());
     } finally {
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
     }

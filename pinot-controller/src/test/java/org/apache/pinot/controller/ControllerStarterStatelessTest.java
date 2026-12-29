@@ -45,7 +45,6 @@ import static org.apache.pinot.controller.ControllerConf.DISABLE_GROOVY;
 import static org.apache.pinot.spi.utils.CommonConstants.Controller.CONFIG_OF_INSTANCE_ID;
 import static org.apache.pinot.spi.utils.CommonConstants.Groovy.INGESTION_GROOVY_DISABLED;
 import static org.apache.pinot.spi.utils.CommonConstants.Helix.CONTROLLER_INSTANCE;
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -108,25 +107,25 @@ public class ControllerStarterStatelessTest extends ControllerTest {
         config.put("other.flag", "false");
         runWithHelixMock(() -> starter.init(new PinotConfiguration(config)));
         assertEquals(starter.getConfig().isDisableIngestionGroovy(), policy.disabled(), policy.toString());
-        assertThat(isIngestionGroovyRejected()).as(policy.toString()).isEqualTo(policy.disabled());
+        assertEquals(isIngestionGroovyRejected(), policy.disabled(), policy.toString());
 
         // Replacing a previous snapshot may remove either or both keys.
         ClusterConfig snapshot = new ClusterConfig(getHelixClusterName());
         snapshot.getRecord().setSimpleField(INGESTION_GROOVY_DISABLED, Boolean.toString(!policy.disabled()));
         starter._clusterConfigChangeHandler.onClusterConfigChange(snapshot, null);
         assertEquals(starter.getConfig().isDisableIngestionGroovy(), !policy.disabled(), policy.toString());
-        assertThat(isIngestionGroovyRejected()).as(policy.toString()).isEqualTo(!policy.disabled());
+        assertEquals(isIngestionGroovyRejected(), !policy.disabled(), policy.toString());
         snapshot.getRecord().setSimpleFields(new HashMap<>(policy.settings()));
         starter._clusterConfigChangeHandler.onClusterConfigChange(snapshot, null);
         assertEquals(starter.getConfig().isDisableIngestionGroovy(), policy.disabled(), policy.toString());
-        assertThat(isIngestionGroovyRejected()).as(policy.toString()).isEqualTo(policy.disabled());
+        assertEquals(isIngestionGroovyRejected(), policy.disabled(), policy.toString());
 
         // A server or minion in the same JVM reads only the role-neutral key. The last callback must not win.
         boolean disabledInSharedJvm = !"false".equals(policy.settings().get(INGESTION_GROOVY_DISABLED));
         IngestionGroovyConfigListener.applyClusterConfig(policy.settings());
-        assertThat(isIngestionGroovyRejected()).as("%s, server last", policy).isEqualTo(disabledInSharedJvm);
+        assertEquals(isIngestionGroovyRejected(), disabledInSharedJvm, policy + ", server last");
         starter._clusterConfigChangeHandler.onClusterConfigChange(snapshot, null);
-        assertThat(isIngestionGroovyRejected()).as("%s, controller last", policy).isEqualTo(disabledInSharedJvm);
+        assertEquals(isIngestionGroovyRejected(), disabledInSharedJvm, policy + ", controller last");
         GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
       }
     } finally {
@@ -143,7 +142,7 @@ public class ControllerStarterStatelessTest extends ControllerTest {
       GroovyFunctionEvaluator.parseGroovyScript("Groovy({6 * 7})");
       return false;
     } catch (IllegalStateException e) {
-      assertThat(e).hasMessage("Groovy ingestion compilation is disabled");
+      assertEquals(e.getMessage(), "Groovy ingestion compilation is disabled");
       return true;
     }
   }
@@ -161,7 +160,7 @@ public class ControllerStarterStatelessTest extends ControllerTest {
     try {
       expectThrows(IllegalStateException.class, starter::subscribeToClusterConfig);
       assertTrue(starter.getConfig().isDisableIngestionGroovy());
-      assertThat(isIngestionGroovyRejected()).isTrue();
+      assertTrue(isIngestionGroovyRejected());
       verify(starter._helixParticipantManager).disconnect();
       verify(starter._helixControllerManager).disconnect();
       verify(starter._executorService).shutdownNow();

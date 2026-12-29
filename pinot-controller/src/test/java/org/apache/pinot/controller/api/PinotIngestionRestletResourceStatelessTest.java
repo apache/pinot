@@ -53,7 +53,6 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
@@ -229,13 +228,13 @@ public class PinotIngestionRestletResourceStatelessTest extends ControllerTest {
     try {
       setClusterIngestionGroovyConfig(null);
       String response = sendHttpPost(uri, 500);
-      assertThat(getError(response)).contains("Groovy ingestion compilation is disabled");
-      assertThat(_helixResourceManager.getSegmentsFor(tableNameWithType, false)).isEmpty();
+      assertTrue(getError(response).contains("Groovy ingestion compilation is disabled"), response);
+      assertEquals(_helixResourceManager.getSegmentsFor(tableNameWithType, false).size(), 0);
     } finally {
       setClusterIngestionGroovyConfig("false");
     }
     sendHttpPost(uri, 200);
-    assertThat(_helixResourceManager.getSegmentsFor(tableNameWithType, false)).hasSize(1);
+    assertEquals(_helixResourceManager.getSegmentsFor(tableNameWithType, false).size(), 1);
   }
 
   private static Map<String, String> getCsvBatchConfigMap() {
