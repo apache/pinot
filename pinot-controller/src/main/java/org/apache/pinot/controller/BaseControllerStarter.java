@@ -252,11 +252,8 @@ public abstract class BaseControllerStarter implements ServiceStartable {
       throws Exception {
     _config = new ControllerConf(pinotConfiguration.toMap());
     _clusterConfigChangeHandler = new DefaultClusterConfigChangeHandler();
-    _clusterConfigChangeHandler.registerClusterConfigChangeListener((changedConfigs, clusterConfigs) -> {
-      boolean disabled = CommonConstants.Groovy.isControllerIngestionGroovyDisabled(clusterConfigs);
-      TableConfigUtils.setDisableGroovy(disabled);
-      _config.setClusterIngestionGroovyDisabled(disabled);
-    });
+    _clusterConfigChangeHandler.registerClusterConfigChangeListener((changedConfigs, clusterConfigs) ->
+        applyIngestionGroovyPolicy(CommonConstants.Groovy.isControllerIngestionGroovyDisabled(clusterConfigs)));
     _helixZkURL = HelixConfig.getAbsoluteZkPathForHelix(_config.getZkStr());
     _helixClusterName = _config.getHelixClusterName();
     _controllerMode = _config.getControllerMode();
@@ -272,7 +269,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     _config.validateSegmentMetadataEntryLimits();
     _config.validateSegmentUploadArchiveLimits();
     SegmentUploadSourcePolicy.validateConfiguredSources(_config);
-    _config.setClusterIngestionGroovyDisabled(ingestionGroovyDisabled);
+    applyIngestionGroovyPolicy(ingestionGroovyDisabled);
 
     PinotInsecureMode.setPinotInInsecureMode(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_INSECURE_MODE, false));
     PinotMd5Mode.setPinotMd5Disabled(_config.getProperty(CommonConstants.CONFIG_OF_PINOT_MD5_DISABLED,
@@ -323,7 +320,6 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     // Initialize the table config tuner registry.
     TableConfigTunerRegistry.init(_config.getTableConfigTunerPackages());
 
-    TableConfigUtils.setDisableGroovy(_config.isDisableIngestionGroovy());
     TableConfigUtils.setEnforcePoolBasedAssignment(_config.isEnforcePoolBasedAssignmentEnabled());
 
     ControllerJobTypes.init(_config);
@@ -1051,12 +1047,15 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     }
   }
 
+  private void applyIngestionGroovyPolicy(boolean disabled) {
+    TableConfigUtils.setDisableGroovy(disabled);
+    GroovyFunctionEvaluator.setIngestionGroovyDisabled(disabled);
+    _config.setClusterIngestionGroovyDisabled(disabled);
+  }
+
   @VisibleForTesting
   void subscribeToClusterConfig() {
-    _clusterConfigChangeHandler.subscribe(_helixParticipantManager, () -> {
-      TableConfigUtils.setDisableGroovy(true);
-      _config.setClusterIngestionGroovyDisabled(true);
-    }, () -> {
+    _clusterConfigChangeHandler.subscribe(_helixParticipantManager, () -> applyIngestionGroovyPolicy(true), () -> {
       if (_helixControllerManager != null) {
         stopHelixController();
       }

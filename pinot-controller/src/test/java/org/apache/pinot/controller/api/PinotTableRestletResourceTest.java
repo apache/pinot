@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.Lists;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -77,6 +78,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -1458,6 +1460,26 @@ public class PinotTableRestletResourceTest extends ControllerTest {
     // Delete table - should succeed even with null task config
     String deleteResponse = deleteTable(tableName);
     assertEquals(deleteResponse, "{\"status\":\"Tables: [" + tableName + "_OFFLINE] deleted\"}");
+  }
+
+  @Test
+  public void testRecommenderHonorsGroovyPolicy()
+      throws Exception {
+    ObjectNode input;
+    try (InputStream inputStream = getClass().getClassLoader()
+        .getResourceAsStream("recommenderInput/BloomFilterInput.json")) {
+      input = (ObjectNode) JsonUtils.inputStreamToJsonNode(inputStream);
+    }
+    ((ObjectNode) input.get("schema").get("dimensionFieldSpecs").get(0)).put("transformFunction", "Groovy({6 * 7})");
+    String request = input.toString();
+    try {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+      assertThatThrownBy(() -> tableClient().recommendConfig(request)).isInstanceOf(PinotAdminException.class)
+          .hasMessageContaining("Groovy ingestion compilation is disabled");
+    } finally {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+    }
+    tableClient().recommendConfig(request);
   }
 
   @AfterMethod
