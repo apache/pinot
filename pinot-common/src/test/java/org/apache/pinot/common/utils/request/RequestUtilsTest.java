@@ -43,7 +43,6 @@ import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
@@ -57,8 +56,12 @@ public class RequestUtilsTest {
 
   @Test
   public void testIsGroovyFunction() {
-    assertThat(List.of("groovy", "GROOVY", "gr_oovy")).allMatch(RequestUtils::isGroovyFunction);
-    assertThat(List.of("groovyx", "lookup", "")).noneMatch(RequestUtils::isGroovyFunction);
+    for (String name : List.of("groovy", "GROOVY", "gr_oovy")) {
+      assertTrue(RequestUtils.isGroovyFunction(name), name);
+    }
+    for (String name : List.of("groovyx", "lookup", "")) {
+      assertFalse(RequestUtils.isGroovyFunction(name), name);
+    }
   }
 
   @Test

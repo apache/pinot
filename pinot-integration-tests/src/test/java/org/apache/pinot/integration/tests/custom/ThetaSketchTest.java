@@ -40,8 +40,8 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
 
 
 @Test(suiteName = "CustomClusterIntegrationTest")
@@ -555,8 +555,10 @@ public class ThetaSketchTest extends CustomDataQueryClusterIntegrationTest {
 
   private void assertGroovyTextFilterRefused(String query)
       throws Exception {
-    assertThat(postQuery(query).get("exceptions").toString())
-        .contains("Groovy is not allowed in the text filters", getTableName(), "disableGroovy");
+    String exceptions = postQuery(query).get("exceptions").toString();
+    for (String part : List.of("Groovy is not allowed in the text filters", getTableName(), "disableGroovy")) {
+      assertTrue(exceptions.contains(part), exceptions);
+    }
   }
 
   private void setDisableGroovy(@Nullable Boolean disableGroovy)

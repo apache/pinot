@@ -42,7 +42,6 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.fail;
@@ -359,10 +358,10 @@ public class HybridClusterIntegrationTest extends SharedHybridClusterIntegration
     String hybridQuery = aggregation + getTableName();
     String offlineQuery = aggregation + TableNameBuilder.OFFLINE.tableNameWithType(getTableName());
     String realtimeQuery = aggregation + TableNameBuilder.REALTIME.tableNameWithType(getTableName());
-    JsonNode expectedRows = postQuery("SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum) FROM " + getTableName())
-        .get("resultTable").get("rows");
+    String expectedRows = postQuery("SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum) FROM " + getTableName())
+        .get("resultTable").get("rows").toString();
     // Both tables allow Groovy in this cluster
-    assertThat(postQuery(hybridQuery).get("resultTable").get("rows")).isEqualTo(expectedRows);
+    assertEquals(postQuery(hybridQuery).get("resultTable").get("rows").toString(), expectedRows);
 
     TableConfig realtimeTableConfig = getRealtimeTableConfig();
     QueryConfig queryConfig = realtimeTableConfig.getQueryConfig();
@@ -370,7 +369,7 @@ public class HybridClusterIntegrationTest extends SharedHybridClusterIntegration
       updateQueryConfig(realtimeTableConfig, null);
       TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(realtimeQuery)), 100L, 60_000L,
           "Realtime table config change did not refuse Groovy in the text filter", null);
-      assertThat(postQuery(offlineQuery).get("exceptions")).isEmpty();
+      assertNoError(postQuery(offlineQuery));
       TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(hybridQuery)), 100L, 60_000L,
           "Hybrid query was not refused although only the offline table allows Groovy", null);
     } finally {
@@ -378,7 +377,7 @@ public class HybridClusterIntegrationTest extends SharedHybridClusterIntegration
     }
     TestUtils.waitForCondition(() -> postQuery(hybridQuery).get("exceptions").isEmpty(), 100L, 60_000L,
         "Hybrid query kept failing after both tables allowed Groovy", null);
-    assertThat(postQuery(hybridQuery).get("resultTable").get("rows")).isEqualTo(expectedRows);
+    assertEquals(postQuery(hybridQuery).get("resultTable").get("rows").toString(), expectedRows);
   }
 
   private static boolean isRefusedWithoutRows(JsonNode response) {

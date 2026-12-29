@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -100,7 +101,6 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.any;
@@ -621,10 +621,11 @@ public class QueryExecutorTest {
 
       setDisableGroovy(false);
       InstanceResponseBlock allowed = execute(query);
-      assertThat(allowed.getExceptions()).isEmpty();
+      assertEquals(allowed.getExceptions(), Map.of());
       InstanceResponseBlock unscripted =
           execute(thetaSketchQuery(function, "orderItemCount >= 0", OFFLINE_TABLE_NAME));
-      assertThat(thetaEstimate(allowed)).isPositive().isEqualTo(thetaEstimate(unscripted));
+      assertTrue(thetaEstimate(allowed) > 0);
+      assertEquals(thetaEstimate(allowed), thetaEstimate(unscripted));
     } finally {
       setDisableGroovy(null);
     }
@@ -653,8 +654,8 @@ public class QueryExecutorTest {
     instanceRequest.setSearchSegments(List.of());
     instanceRequest.setOptionalSegments(List.of("newSegment"));
     InstanceResponseBlock response = execute(instanceRequest);
-    assertThat(response.getExceptions()).isEmpty();
-    assertThat(thetaEstimate(response)).isZero();
+    assertEquals(response.getExceptions(), Map.of());
+    assertEquals(thetaEstimate(response), 0.0);
   }
 
   @Test
@@ -662,12 +663,12 @@ public class QueryExecutorTest {
     // The broker applies the setting to Groovy elsewhere in the query.
     InstanceResponseBlock visibleGroovy =
         execute("SELECT SUM(" + groovyCall("GROOVY") + ") FROM " + OFFLINE_TABLE_NAME + " WHERE orderItemCount > 0");
-    assertThat(visibleGroovy.getExceptions()).isEmpty();
+    assertEquals(visibleGroovy.getExceptions(), Map.of());
 
     InstanceResponseBlock plainFilter =
         execute(thetaSketchQuery("DISTINCT_COUNT_THETA_SKETCH", "orderItemCount > 0", OFFLINE_TABLE_NAME));
-    assertThat(plainFilter.getExceptions()).isEmpty();
-    assertThat(thetaEstimate(plainFilter)).isPositive();
+    assertEquals(plainFilter.getExceptions(), Map.of());
+    assertTrue(thetaEstimate(plainFilter) > 0);
   }
 
   @Test
@@ -689,8 +690,8 @@ public class QueryExecutorTest {
       setDisableGroovy(null);
       setLogicalTableDisableGroovy(logicalTableName, false);
       InstanceResponseBlock allowed = executeOnLogicalTable(query);
-      assertThat(allowed.getExceptions()).isEmpty();
-      assertThat(thetaEstimate(allowed)).isPositive();
+      assertEquals(allowed.getExceptions(), Map.of());
+      assertTrue(thetaEstimate(allowed) > 0);
     } finally {
       setDisableGroovy(null);
     }
@@ -714,10 +715,13 @@ public class QueryExecutorTest {
   }
 
   private static void assertGroovyTextFilterRefused(InstanceResponseBlock response, String tableName) {
-    assertThat(response.getResultsBlock()).isNull();
-    assertThat(response.getExceptions()).containsOnlyKeys(QueryErrorCode.QUERY_VALIDATION.getId());
-    assertThat(response.getExceptions().get(QueryErrorCode.QUERY_VALIDATION.getId()))
-        .contains("Groovy", tableName, "disableGroovy");
+    assertNull(response.getResultsBlock());
+    Map<Integer, String> exceptions = response.getExceptions();
+    assertEquals(exceptions.keySet(), Set.of(QueryErrorCode.QUERY_VALIDATION.getId()));
+    String message = exceptions.get(QueryErrorCode.QUERY_VALIDATION.getId());
+    for (String part : List.of("Groovy", tableName, "disableGroovy")) {
+      assertTrue(message.contains(part), message);
+    }
   }
 
   private static QueryConfig queryConfig(@Nullable Boolean disableGroovy) {

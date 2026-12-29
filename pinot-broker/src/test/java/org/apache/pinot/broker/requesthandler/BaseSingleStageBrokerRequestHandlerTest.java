@@ -133,7 +133,6 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -833,12 +832,12 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     BrokerResponseNative response = handleRequest(handler,
         "SELECT DISTINCT_COUNT_THETA_SKETCH(created_15min, '', '" + textFilter + "', '$1') FROM myTable", null);
     if (refusingTable == null) {
-      assertThat(response.getExceptions()).isEmpty();
-      assertThat(capturedRouteInfo.get()).isNotNull();
+      assertEquals(response.getExceptions(), List.of());
+      assertNotNull(capturedRouteInfo.get());
     } else {
       assertSingleException(response, QueryErrorCode.QUERY_VALIDATION, refusingTable);
-      assertThat(response.getResultTable()).isNull();
-      assertThat(capturedRouteInfo.get()).isNull();
+      assertNull(response.getResultTable());
+      assertNull(capturedRouteInfo.get());
     }
   }
 
