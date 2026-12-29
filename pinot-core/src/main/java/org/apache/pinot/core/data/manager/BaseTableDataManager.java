@@ -587,29 +587,12 @@ public abstract class BaseTableDataManager implements TableDataManager {
       throws Exception {
     String segmentName = zkMetadata.getSegmentName();
     _logger.info("Downloading and loading segment: {}", segmentName);
-    File indexDir = downloadSegment(zkMetadata);
-    ImmutableSegment immutableSegment = loadDownloadedSegment(indexDir, indexLoadingConfig, zkMetadata);
+    File indexDir = downloadSegment(zkMetadata, indexLoadingConfig);
+    ImmutableSegment immutableSegment =
+        ImmutableSegmentLoader.load(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
     addSegment(immutableSegment, zkMetadata);
     _logger.info("Downloaded and loaded segment: {} with CRC: {} on tier: {}", segmentName, zkMetadata.getCrc(),
         TierConfigUtils.normalizeTierName(zkMetadata.getTier()));
-  }
-
-  /// Loads a segment just downloaded to `indexDir`, reprocessing it in place if needed. The download has no
-  /// server-local state, so when the server syncs segments on load and the download fails to load, e.g. because its
-  /// reprocessed files cannot be synced, it is deleted. A later load then downloads it again, rather than finding what
-  /// reprocessing left of it, whose CRC still matches, and serving it without reprocessing or syncing it. A copy that
-  /// the loader already moved to another tier was synced by the move, and is left there.
-  protected ImmutableSegment loadDownloadedSegment(File indexDir, IndexLoadingConfig indexLoadingConfig,
-      SegmentZKMetadata zkMetadata)
-      throws Exception {
-    try {
-      return ImmutableSegmentLoader.load(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata);
-    } catch (Exception e) {
-      if (indexLoadingConfig.isSyncSegmentOnLoad()) {
-        FileUtils.deleteQuietly(indexDir);
-      }
-      throw e;
-    }
   }
 
   @Override
@@ -1731,6 +1714,14 @@ public abstract class BaseTableDataManager implements TableDataManager {
   /// encrypted, and this method takes care of decompressing and decrypting the segment.
   public File downloadSegment(SegmentZKMetadata zkMetadata)
       throws Exception {
+    return downloadSegment(zkMetadata, null);
+  }
+
+  /// Downloads an immutable segment into the index directory, like [#downloadSegment(SegmentZKMetadata)]. With
+  /// `indexLoadingConfig` given and the server syncing segments on load, the segment is also reprocessed to reflect it
+  /// before it is synced and moved into the index directory, so that loading it does not rewrite it in place.
+  public File downloadSegment(SegmentZKMetadata zkMetadata, @Nullable IndexLoadingConfig indexLoadingConfig)
+      throws Exception {
     String segmentName = zkMetadata.getSegmentName();
     String downloadUrl = zkMetadata.getDownloadUrl();
     Preconditions.checkState(downloadUrl != null,
@@ -1738,18 +1729,18 @@ public abstract class BaseTableDataManager implements TableDataManager {
     try {
       if (!CommonConstants.Segment.METADATA_URI_FOR_PEER_DOWNLOAD.equals(downloadUrl)) {
         try {
-          return downloadSegmentFromDeepStore(zkMetadata);
+          return downloadSegmentFromDeepStore(zkMetadata, indexLoadingConfig);
         } catch (Exception e) {
           if (_peerDownloadScheme != null) {
             _logger.warn("Caught exception while downloading segment: {} from: {}, trying to download from peers",
                 segmentName, downloadUrl, e);
-            return downloadSegmentFromPeers(zkMetadata);
+            return downloadSegmentFromPeers(zkMetadata, indexLoadingConfig);
           } else {
             throw e;
           }
         }
       } else {
-        return downloadSegmentFromPeers(zkMetadata);
+        return downloadSegmentFromPeers(zkMetadata, indexLoadingConfig);
       }
     } catch (Exception e) {
       _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DOWNLOAD_FAILURES, 1);
@@ -1757,12 +1748,29 @@ public abstract class BaseTableDataManager implements TableDataManager {
     }
   }
 
-  protected File downloadSegmentFromDeepStore(SegmentZKMetadata zkMetadata)
+  protected File downloadSegmentFromDeepStore(SegmentZKMetadata zkMetadata,
+      @Nullable IndexLoadingConfig indexLoadingConfig)
+      throws Exception {
+    String segmentName = zkMetadata.getSegmentName();
+    String downloadUrl = zkMetadata.getDownloadUrl();
+    File tempRootDir = getTmpSegmentDataDir("tmp-" + segmentName + "-" + UUID.randomUUID());
+    try {
+      File untarredSegmentDir = fetchSegmentFromDeepStore(zkMetadata, tempRootDir);
+      // Outside the download permits, as reprocessing can take long.
+      File indexDir = moveSegment(segmentName, untarredSegmentDir, indexLoadingConfig, zkMetadata);
+      _logger.info("Downloaded segment: {} from: {} to: {}", segmentName, downloadUrl, indexDir);
+      return indexDir;
+    } finally {
+      FileUtils.deleteQuietly(tempRootDir);
+    }
+  }
+
+  /// Fetches the segment from deep store and untars it under `tempRootDir`, holding the download permits.
+  private File fetchSegmentFromDeepStore(SegmentZKMetadata zkMetadata, File tempRootDir)
       throws Exception {
     String segmentName = zkMetadata.getSegmentName();
     String downloadUrl = zkMetadata.getDownloadUrl();
     _logger.info("Downloading segment: {} from: {}", segmentName, downloadUrl);
-    File tempRootDir = getTmpSegmentDataDir("tmp-" + segmentName + "-" + UUID.randomUUID());
     if (_segmentDownloadSemaphore != null) {
       long startTime = System.currentTimeMillis();
       _logger.info("Acquiring table level segment download semaphore for segment: {}, queue-length: {} ", segmentName,
@@ -1808,9 +1816,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
               segmentTarFile, segmentTarFile.length());
           untarredSegmentDir = untarSegment(segmentName, segmentTarFile, tempRootDir);
         }
-        File indexDir = moveSegment(segmentName, untarredSegmentDir);
-        _logger.info("Downloaded segment: {} from: {} to: {}", segmentName, downloadUrl, indexDir);
-        return indexDir;
+        return untarredSegmentDir;
       } catch (Exception e) {
         _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DOWNLOAD_FROM_REMOTE_FAILURES, 1);
         throw e;
@@ -1821,7 +1827,6 @@ public abstract class BaseTableDataManager implements TableDataManager {
         long downloadDuration = System.currentTimeMillis() - downloadStartTime;
         _serverMetrics.addTimedTableValue(_tableNameWithType, ServerTimer.SEGMENT_DOWNLOAD_FROM_DEEP_STORE_TIME_MS,
             downloadDuration, TimeUnit.MILLISECONDS);
-        FileUtils.deleteQuietly(tempRootDir);
       }
     } finally {
       if (_segmentDownloadSemaphore != null) {
@@ -1834,11 +1839,31 @@ public abstract class BaseTableDataManager implements TableDataManager {
 
   protected File downloadSegmentFromPeers(SegmentZKMetadata zkMetadata)
       throws Exception {
+    return downloadSegmentFromPeers(zkMetadata, null);
+  }
+
+  protected File downloadSegmentFromPeers(SegmentZKMetadata zkMetadata, @Nullable IndexLoadingConfig indexLoadingConfig)
+      throws Exception {
     String segmentName = zkMetadata.getSegmentName();
     Preconditions.checkState(_peerDownloadScheme != null, "Peer download is not enabled for table: %s",
         _tableNameWithType);
-    _logger.info("Downloading segment: {} from peers", segmentName);
     File tempRootDir = getTmpSegmentDataDir("tmp-" + segmentName + "-" + UUID.randomUUID());
+    try {
+      File untarredSegmentDir = fetchSegmentFromPeers(zkMetadata, tempRootDir);
+      // Outside the download permit, as reprocessing can take long.
+      File indexDir = moveSegment(segmentName, untarredSegmentDir, indexLoadingConfig, zkMetadata);
+      _logger.info("Downloaded segment: {} from peers to: {}", segmentName, indexDir);
+      return indexDir;
+    } finally {
+      FileUtils.deleteQuietly(tempRootDir);
+    }
+  }
+
+  /// Fetches the segment from peers and untars it under `tempRootDir`, holding the download permit.
+  private File fetchSegmentFromPeers(SegmentZKMetadata zkMetadata, File tempRootDir)
+      throws Exception {
+    String segmentName = zkMetadata.getSegmentName();
+    _logger.info("Downloading segment: {} from peers", segmentName);
     File segmentTarFile = new File(tempRootDir, segmentName + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION);
     if (_segmentOperationsThrottlerSet != null) {
       long startTime = System.currentTimeMillis();
@@ -1862,9 +1887,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
       }, segmentTarFile, zkMetadata.getCrypterName());
       _logger.info("Downloaded tarred segment: {} from peers to: {}, file length: {}", segmentName, segmentTarFile,
           segmentTarFile.length());
-      File indexDir = untarAndMoveSegment(segmentName, segmentTarFile, tempRootDir);
-      _logger.info("Downloaded segment: {} from peers to: {}", segmentName, indexDir);
-      return indexDir;
+      return untarSegment(segmentName, segmentTarFile, tempRootDir);
     } catch (Exception e) {
       _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.SEGMENT_DOWNLOAD_FROM_PEERS_FAILURES, 1);
       throw e;
@@ -1875,7 +1898,6 @@ public abstract class BaseTableDataManager implements TableDataManager {
       long downloadDuration = System.currentTimeMillis() - downloadStartTime;
       _serverMetrics.addTimedTableValue(_tableNameWithType, ServerTimer.SEGMENT_DOWNLOAD_FROM_PEERS_TIME_MS,
           downloadDuration, TimeUnit.MILLISECONDS);
-      FileUtils.deleteQuietly(tempRootDir);
     }
   }
 
@@ -1893,6 +1915,20 @@ public abstract class BaseTableDataManager implements TableDataManager {
       _serverMetrics.addMeteredTableValue(_tableNameWithType, ServerMeter.UNTAR_FAILURES, 1);
       throw e;
     }
+  }
+
+  /// Moves a downloaded segment into its index directory, like [#moveSegment(String, File)]. With
+  /// `indexLoadingConfig` given and the server syncing segments on load, the segment is first reprocessed where it was
+  /// downloaded, so that the move syncs the reprocessed segment before it is placed where it is loaded from: a failure
+  /// or crash part way through never leaves an unsynced segment there, which a later load would serve as it is.
+  protected File moveSegment(String segmentName, File untarredSegmentDir,
+      @Nullable IndexLoadingConfig indexLoadingConfig, SegmentZKMetadata zkMetadata)
+      throws Exception {
+    if (indexLoadingConfig != null && _syncSegmentOnLoad) {
+      ImmutableSegmentLoader.preprocessIfNeeded(untarredSegmentDir, indexLoadingConfig, _segmentOperationsThrottlerSet,
+          zkMetadata, false);
+    }
+    return moveSegment(segmentName, untarredSegmentDir);
   }
 
   protected File moveSegment(String segmentName, File untarredSegmentDir)

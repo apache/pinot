@@ -2161,39 +2161,87 @@ public class BaseTableDataManagerTest {
     assertTrue(existingFile.exists());
   }
 
-  /// A downloaded segment is reprocessed in place. If the reprocessed segment cannot be synced, the download is
-  /// deleted, so that a retry downloads, reprocesses and syncs it again, rather than serving the unsynced reprocessed
-  /// copy, which needs no more reprocessing and whose CRC still matches.
+  /// A downloaded segment that needs reprocessing is reprocessed where it was downloaded, and synced with the download
+  /// before it is moved to its directory. It is not rewritten in its directory, where a failure or crash part way
+  /// through would leave an unsynced segment that a later load serves as it is.
   @Test
-  public void testDownloadAndLoadSegmentReprocessSyncFailureDeletesDownload()
+  public void testDownloadAndLoadSegmentReprocessesBeforeMove()
       throws Exception {
     SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
     BaseTableDataManager tableDataManager = createTableManager();
     File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
-    // Require to add indices, so the downloaded segment is reprocessed while it is loaded.
+    IndexLoadingConfig indexLoadingConfig = createInvertedIndexLoadingConfig();
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      boolean[] synced = new boolean[1];
+      ArgumentMatcher<File> downloadedCopy = isDownloadedCopy(dataDir);
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(argThat(downloadedCopy)))
+          .thenAnswer(invocation -> {
+            File copy = invocation.getArgument(0);
+            assertTrue(hasInvertedIndex(copy, STRING_COLUMN), "The download must be reprocessed before it is synced");
+            assertFalse(dataDir.exists(), "The download must be synced before it is moved to its directory");
+            synced[0] = true;
+            return invocation.callRealMethod();
+          });
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(dataDir))
+          .thenThrow(new AssertionError("The segment must not be rewritten in its directory"));
+      tableDataManager.downloadAndLoadSegment(zkMetadata, indexLoadingConfig);
+      assertTrue(synced[0], "Downloaded segment directory must be synced");
+    }
+    assertEquals(tableDataManager.getNumSegments(), 1);
+    assertTrue(hasInvertedIndex(dataDir, STRING_COLUMN));
+    assertEquals(new SegmentMetadataImpl(dataDir).getTotalDocs(), 5);
+  }
+
+  /// If the reprocessed segment cannot be synced, it never reaches the segment's directory, even when it cannot be
+  /// deleted either. So a later load finds no unsynced segment there to serve as it is, as it would one that needs no
+  /// more reprocessing and whose CRC still matches.
+  @Test
+  public void testDownloadAndLoadSegmentReprocessSyncAndDeleteFailureNeverServesSegment()
+      throws Exception {
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    BaseTableDataManager tableDataManager = createTableManager();
+    File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
+    IndexLoadingConfig indexLoadingConfig = createInvertedIndexLoadingConfig();
+
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS);
+        MockedStatic<FileUtils> commonsFileUtils = mockStatic(FileUtils.class, CALLS_REAL_METHODS)) {
+      // Fail the sync of the reprocessed segment, wherever it is.
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(
+          argThat(dir -> isReprocessed(dir)))).thenThrow(new IOException("sync failed"));
+      commonsFileUtils.when(() -> FileUtils.deleteQuietly(any(File.class))).thenReturn(false);
+      IOException e = expectThrows(IOException.class,
+          () -> tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig));
+      assertEquals(ExceptionUtils.getRootCause(e).getMessage(), "sync failed");
+    }
+    assertEquals(tableDataManager.getNumSegments(), 0);
+    assertFalse(dataDir.exists());
+
+    // Once the sync succeeds, the segment is loaded with the new indices.
+    tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig);
+    assertEquals(tableDataManager.getNumSegments(), 1);
+    assertTrue(hasInvertedIndex(dataDir, STRING_COLUMN));
+    assertEquals(new SegmentMetadataImpl(dataDir).getTotalDocs(), 5);
+  }
+
+  /// Whether `dir` holds a segment reprocessed by the config of [#createInvertedIndexLoadingConfig].
+  private static boolean isReprocessed(File dir) {
+    try {
+      return dir != null && hasInvertedIndex(dir, STRING_COLUMN);
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  /// Requires inverted indices that a segment created by [#createRawSegment] lacks, so loading it reprocesses it.
+  private static IndexLoadingConfig createInvertedIndexLoadingConfig() {
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
         .setInvertedIndexColumns(List.of(STRING_COLUMN, LONG_COLUMN)).build();
     IndexLoadingConfig indexLoadingConfig = new IndexLoadingConfig(tableConfig, SCHEMA);
     indexLoadingConfig.setSegmentVersion(SegmentVersion.v3);
-
-    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
-        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
-      // Fail only the sync of the reprocessed segment in its directory: the download itself is synced elsewhere,
-      // before it is moved to the directory.
-      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.syncDirectoryRecursively(dataDir))
-          .thenThrow(new IOException("sync failed"));
-      IOException e = expectThrows(IOException.class,
-          () -> tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig));
-      assertEquals(e.getMessage(), "sync failed");
-    }
-    // The segment is not served, and the download is deleted.
-    assertEquals(tableDataManager.getNumSegments(), 0);
-    assertFalse(dataDir.exists());
-
-    // A retry downloads, reprocesses and syncs the segment again, and loads it with the new indices.
-    tableDataManager.addNewOnlineSegment(zkMetadata, indexLoadingConfig);
-    assertEquals(tableDataManager.getNumSegments(), 1);
-    assertTrue(hasInvertedIndex(dataDir, STRING_COLUMN));
+    return indexLoadingConfig;
   }
 
   @Test
