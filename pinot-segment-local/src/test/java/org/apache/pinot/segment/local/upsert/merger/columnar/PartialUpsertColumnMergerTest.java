@@ -41,6 +41,9 @@ public class PartialUpsertColumnMergerTest {
     IncrementMerger incrementMerger =
         (IncrementMerger) PartialUpsertColumnMergerFactory.getMerger(UpsertConfig.Strategy.INCREMENT);
     assertEquals(3, incrementMerger.merge(1, 2));
+    assertEquals(3L, incrementMerger.merge(1L, 2L));
+    assertEquals(10.75f, incrementMerger.merge(10.25f, 0.50f));
+    assertEquals(10.75d, incrementMerger.merge(10.25d, 0.50d));
   }
 
   @Test
