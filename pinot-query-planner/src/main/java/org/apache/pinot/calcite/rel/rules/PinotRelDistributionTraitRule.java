@@ -37,7 +37,6 @@ import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.logical.LogicalWindow;
-import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.tools.RelBuilderFactory;
 import org.apache.calcite.util.mapping.IntPair;
 import org.apache.calcite.util.mapping.Mapping;
@@ -48,6 +47,7 @@ import org.apache.pinot.calcite.rel.hint.PinotHintStrategyTable;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalAggregate;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalExchange;
 import org.apache.pinot.calcite.rel.logical.PinotLogicalTableScan;
+import org.apache.pinot.query.catalog.PinotTable;
 import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
 import org.slf4j.Logger;
@@ -197,10 +197,11 @@ public class PinotRelDistributionTraitRule extends RelOptRule {
           PinotHintStrategyTable.getHintOption(tableScan.getHints(), PinotHintOptions.TABLE_HINT_OPTIONS,
               PinotHintOptions.TableHintOptions.PARTITION_KEY);
       if (partitionKey != null) {
-        RelDataTypeField field = tableScan.getRowType().getField(partitionKey, true, true);
-        Preconditions.checkState(field != null, "Failed to find partition key: %s in table: %s", partitionKey,
+        // Like the partition column of the table config, the partition key is a physical column name
+        int keyIndex = PinotTable.getPhysicalColumnNames(tableScan).indexOf(partitionKey);
+        Preconditions.checkState(keyIndex >= 0, "Failed to find partition key: %s in table: %s", partitionKey,
             RelToPlanNodeConverter.getTableNameFromTableScan(tableScan));
-        return RelDistributions.hash(List.of(field.getIndex()));
+        return RelDistributions.hash(List.of(keyIndex));
       } else {
         return RelDistributions.of(RelDistribution.Type.RANDOM_DISTRIBUTED, RelDistributions.EMPTY);
       }

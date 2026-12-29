@@ -19,6 +19,9 @@
 package org.apache.pinot.query.mailbox;
 
 import com.google.protobuf.ByteString;
+import io.grpc.ClientCall;
+import io.grpc.ConnectivityState;
+import io.grpc.ManagedChannel;
 import io.grpc.stub.ClientCallStreamObserver;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -60,8 +63,12 @@ import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertTrue;
 
@@ -102,6 +109,34 @@ public class GrpcSendingMailboxTest {
         {new RuntimeException("ordinary cancellation"), QueryErrorCode.QUERY_CANCELLATION,
             "Cancelled by sender with exception: ordinary cancellation"},
         {null, QueryErrorCode.QUERY_CANCELLATION, "Cancelled by sender with exception: Unknown"}
+    };
+  }
+
+  /// Before it opens a stream, the mailbox refreshes a channel without a connection, so that the stream resolves the
+  /// receiver's hostname again. It leaves a connected or connecting channel alone.
+  @Test(dataProvider = "channelStates")
+  public void refreshesChannelWithoutConnectionBeforeStream(ConnectivityState state, boolean expectRefresh) {
+    ManagedChannel channel = mock(ManagedChannel.class);
+    when(channel.getState(false)).thenReturn(state);
+    doReturn(mock(ClientCall.class)).when(channel).newCall(any(), any());
+    ChannelManager channelManager = mock(ChannelManager.class);
+    when(channelManager.getChannel("localhost", 8421)).thenReturn(channel);
+    GrpcSendingMailbox mailbox = new GrpcSendingMailbox("test-mailbox", channelManager, "localhost", 8421,
+        Long.MAX_VALUE, new StatMap<>(MailboxSendOperator.StatKey.class), 4 * 1024 * 1024, true);
+
+    mailbox.getContentObserver();
+
+    verify(channelManager, times(expectRefresh ? 1 : 0)).refreshChannel("localhost", 8421);
+    verify(channel).newCall(any(), any());
+  }
+
+  @DataProvider(name = "channelStates")
+  public Object[][] channelStates() {
+    return new Object[][]{
+        {ConnectivityState.IDLE, true},
+        {ConnectivityState.TRANSIENT_FAILURE, true},
+        {ConnectivityState.READY, false},
+        {ConnectivityState.CONNECTING, false}
     };
   }
 

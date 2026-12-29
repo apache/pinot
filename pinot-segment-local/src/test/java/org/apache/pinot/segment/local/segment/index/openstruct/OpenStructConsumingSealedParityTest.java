@@ -127,7 +127,7 @@ public class OpenStructConsumingSealedParityTest {
       DataSource views = ds.getDataSource(KEY);
       assertNotNull(views);
       consumingValues = readAllValues(views);
-      consumingDefaultDocIds = (MutableRoaringBitmap) views.getInvertedIndex().getDocIds(0);
+      consumingDefaultDocIds = (MutableRoaringBitmap) views.getInvertedIndex().getDocIds(0, NUM_DOCS);
     }
 
     // --- Sealed side (same rows through the offline build) ---

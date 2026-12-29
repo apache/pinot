@@ -384,6 +384,8 @@ public class ControllerConf extends PinotConfiguration {
   /// directory to one table, or directoryURI for a staging area shared by all authorized uploaders.
   /// Match the stored raw table name exactly, including case, even when table lookup is case-insensitive.
   /// Percent-encode commas in directory URI paths as %2C.
+  /// Trust each configured HTTP(S) origin and its resolved private addresses. The origin receives any configured
+  /// segment fetcher credentials, so use a dedicated staging origin and credentials scoped to that origin.
   public static final String SEGMENT_UPLOAD_ALLOWED_SOURCES = "controller.segment.upload.allowedSources";
   /// Maximum bytes for both the expanded metadata TAR (including framing) and the total extracted file size of
   /// each batch segment upload. Defaults to 512 MiB. Larger batches return HTTP 413 and must be submitted as smaller

@@ -153,7 +153,7 @@ public class BitmapInvertedIndexCreatorTest implements PinotBuffersAfterMethodCh
     try (PinotDataBuffer dataBuffer = PinotDataBuffer.mapReadOnlyBigEndianFile(invertedIndex);
         BitmapInvertedIndexReader reader = new BitmapInvertedIndexReader(dataBuffer, CARDINALITY)) {
       for (int dictId = 0; dictId < CARDINALITY; dictId++) {
-        ImmutableRoaringBitmap bitmap = reader.getDocIds(dictId);
+        ImmutableRoaringBitmap bitmap = reader.getDocIds(dictId, NUM_DOCS);
         Set<Integer> expected = postingLists[dictId];
         Assert.assertEquals(bitmap.getCardinality(), expected.size());
         IntIterator intIterator = bitmap.getIntIterator();

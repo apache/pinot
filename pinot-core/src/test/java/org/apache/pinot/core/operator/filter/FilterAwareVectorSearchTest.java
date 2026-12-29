@@ -110,7 +110,7 @@ public class FilterAwareVectorSearchTest {
     // Verify the default method returns true
     FilterAwareVectorIndexReader mockReader = new FilterAwareVectorIndexReader() {
       @Override
-      public ImmutableRoaringBitmap getDocIds(float[] vector, int topK) {
+      public ImmutableRoaringBitmap getDocIds(float[] vector, int topK, int numDocs) {
         return new MutableRoaringBitmap();
       }
 
@@ -164,7 +164,7 @@ public class FilterAwareVectorSearchTest {
         "Explain should report FILTER_THEN_ANN when pre-filter search is used");
     // Verify the pre-filter overload was called, not the unfiltered one
     verify(mockReader).getDocIds(eq(queryVector), eq(2), any(ImmutableRoaringBitmap.class));
-    verify(mockReader, never()).getDocIds(queryVector, 2);
+    verify(mockReader, never()).getDocIds(eq(queryVector), eq(2), anyInt());
   }
 
   @Test
@@ -178,7 +178,7 @@ public class FilterAwareVectorSearchTest {
     unfilteredResult.add(1);
     unfilteredResult.add(2);
 
-    when(mockReader.getDocIds(queryVector, 3)).thenReturn(unfilteredResult);
+    when(mockReader.getDocIds(eq(queryVector), eq(3), anyInt())).thenReturn(unfilteredResult);
 
     MutableRoaringBitmap preFilter = new MutableRoaringBitmap();
     preFilter.add(0);
@@ -195,7 +195,7 @@ public class FilterAwareVectorSearchTest {
 
     // Without FilterAwareVectorIndexReader, it falls back to unfiltered search
     Assert.assertEquals(result.getCardinality(), 3);
-    verify(mockReader).getDocIds(queryVector, 3);
+    verify(mockReader).getDocIds(eq(queryVector), eq(3), anyInt());
   }
 
   @Test
@@ -208,7 +208,7 @@ public class FilterAwareVectorSearchTest {
     unfilteredResult.add(1);
 
     when(mockReader.supportsPreFilter()).thenReturn(false);
-    when(mockReader.getDocIds(queryVector, 2)).thenReturn(unfilteredResult);
+    when(mockReader.getDocIds(eq(queryVector), eq(2), anyInt())).thenReturn(unfilteredResult);
 
     MutableRoaringBitmap preFilter = new MutableRoaringBitmap();
     preFilter.add(0);
@@ -224,7 +224,7 @@ public class FilterAwareVectorSearchTest {
 
     Assert.assertEquals(result.getCardinality(), 2);
     // Should fall back to unfiltered since supportsPreFilter() returns false
-    verify(mockReader).getDocIds(queryVector, 2);
+    verify(mockReader).getDocIds(eq(queryVector), eq(2), anyInt());
     verify(mockReader, never()).getDocIds(eq(queryVector), anyInt(), any(ImmutableRoaringBitmap.class));
   }
 
@@ -237,7 +237,7 @@ public class FilterAwareVectorSearchTest {
     unfilteredResult.add(0);
     unfilteredResult.add(1);
 
-    when(mockReader.getDocIds(queryVector, 2)).thenReturn(unfilteredResult);
+    when(mockReader.getDocIds(eq(queryVector), eq(2), anyInt())).thenReturn(unfilteredResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 2);
@@ -249,7 +249,7 @@ public class FilterAwareVectorSearchTest {
     ImmutableRoaringBitmap result = operator.getBitmaps().reduce();
 
     Assert.assertEquals(result.getCardinality(), 2);
-    verify(mockReader).getDocIds(queryVector, 2);
+    verify(mockReader).getDocIds(eq(queryVector), eq(2), anyInt());
     verify(mockReader, never()).getDocIds(eq(queryVector), anyInt(), any(ImmutableRoaringBitmap.class));
   }
 
@@ -275,7 +275,7 @@ public class FilterAwareVectorSearchTest {
     ArgumentCaptor<ImmutableRoaringBitmap> filterCaptor = ArgumentCaptor.forClass(ImmutableRoaringBitmap.class);
     verify(mockReader).getDocIds(eq(queryVector), eq(2), filterCaptor.capture());
     Assert.assertEquals(filterCaptor.getValue(), bitmapOf(2, 3));
-    verify(mockReader, never()).getDocIds(queryVector, 2);
+    verify(mockReader, never()).getDocIds(eq(queryVector), eq(2), anyInt());
     Assert.assertTrue(operator.toExplainString().contains("requiredDocIdFilterApplied:true"));
     Assert.assertTrue(operator.toExplainString().contains("requiredDocIdFilterCardinality:2"));
     Assert.assertTrue(operator.toExplainString().contains("searchMode:FILTER_THEN_ANN"));
@@ -297,7 +297,7 @@ public class FilterAwareVectorSearchTest {
 
     Assert.assertTrue(operator.getBitmaps().reduce().isEmpty());
     // The reader is only asked about its capabilities, never to search.
-    verify(mockReader, never()).getDocIds(any(float[].class), anyInt());
+    verify(mockReader, never()).getDocIds(any(float[].class), anyInt(), anyInt());
     verify(mockReader, never()).getDocIds(any(float[].class), anyInt(), any(ImmutableRoaringBitmap.class));
     Assert.assertTrue(operator.toExplainString().contains("candidateGenerationSkipped:true"));
     Assert.assertTrue(operator.getExplainInfo().getAttributes().get("candidateGenerationSkipped").getBool());
@@ -328,7 +328,7 @@ public class FilterAwareVectorSearchTest {
     ArgumentCaptor<ImmutableRoaringBitmap> filterCaptor = ArgumentCaptor.forClass(ImmutableRoaringBitmap.class);
     verify(mockReader).getDocIds(eq(queryVector), eq(2), filterCaptor.capture());
     Assert.assertEquals(filterCaptor.getValue(), bitmapOf(3));
-    verify(mockReader, never()).getDocIds(queryVector, 2);
+    verify(mockReader, never()).getDocIds(eq(queryVector), eq(2), anyInt());
   }
 
   /// A reader that cannot do filtered search can never honor a required candidate scope. FilterPlanNode selects

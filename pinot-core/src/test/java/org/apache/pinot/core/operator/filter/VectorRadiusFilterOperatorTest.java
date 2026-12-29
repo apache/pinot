@@ -51,7 +51,8 @@ public class VectorRadiusFilterOperatorTest {
 
     VectorIndexReader mockVectorReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockVectorReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(candidateResult);
+    when(mockVectorReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt()))
+        .thenReturn(candidateResult);
 
     // Forward index provides actual vectors
     float[][] vectors = {
@@ -85,7 +86,8 @@ public class VectorRadiusFilterOperatorTest {
 
     VectorIndexReader mockVectorReader = mock(VectorIndexReader.class);
     float[] queryVector = {0.0f, 0.0f};
-    when(mockVectorReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(candidateResult);
+    when(mockVectorReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt()))
+        .thenReturn(candidateResult);
 
     // doc 0: distance = 1.0 (exactly at threshold)
     // doc 1: distance = 1.0 + epsilon (just outside threshold)
@@ -191,7 +193,7 @@ public class VectorRadiusFilterOperatorTest {
     ApproximateRadiusVectorIndexReader mockVectorReader = mock(ApproximateRadiusVectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
     when(mockVectorReader.getDocIdsWithinApproximateRadius(Mockito.eq(queryVector), Mockito.eq(0.5f),
-        Mockito.anyInt())).thenReturn(candidateResult);
+        Mockito.anyInt(), Mockito.anyInt())).thenReturn(candidateResult);
 
     float[][] vectors = {
         {1.0f, 0.0f},
@@ -209,8 +211,9 @@ public class VectorRadiusFilterOperatorTest {
     ImmutableRoaringBitmap result = operator.getBitmaps().reduce();
     Assert.assertEquals(result.getCardinality(), 2);
     Mockito.verify(mockVectorReader).getDocIdsWithinApproximateRadius(Mockito.eq(queryVector), Mockito.eq(0.5f),
+        Mockito.anyInt(), Mockito.anyInt());
+    Mockito.verify(mockVectorReader, Mockito.never()).getDocIds(Mockito.any(float[].class), Mockito.anyInt(),
         Mockito.anyInt());
-    Mockito.verify(mockVectorReader, Mockito.never()).getDocIds(Mockito.any(float[].class), Mockito.anyInt());
 
     String explain = operator.toExplainString();
     Assert.assertTrue(explain.contains("vector_index_approx_radius_with_scan"));

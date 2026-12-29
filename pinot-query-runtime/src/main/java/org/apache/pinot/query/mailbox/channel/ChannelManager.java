@@ -165,7 +165,8 @@ public class ChannelManager {
   /// If DNS still had the old IP address at that moment (a terminating pod stays in DNS for a while), the channel
   /// later reconnects to the old address, and when another server took that address over and listens on the same
   /// port, the connection succeeds and is never questioned again. Call this when the address is known to be stale or
-  /// suspect: the receiver rejected a stream as meant for someone else, or the server at the address has restarted.
+  /// suspect: the channel has no connection before a new stream, the receiver rejected a stream as meant for someone
+  /// else, or the server at the address has restarted.
   ///
   /// Moving the channel to IDLE, rather than replacing it, keeps the channel object that concurrent senders may
   /// already hold valid. The refreshes are limited to one a second, because a stale connection usually fails many

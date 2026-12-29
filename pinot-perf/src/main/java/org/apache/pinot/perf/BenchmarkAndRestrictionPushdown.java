@@ -196,25 +196,23 @@ public class BenchmarkAndRestrictionPushdown {
   /// DocIdSet is single-use.
   private BlockDocIdSet buildFilter() {
     if ("SINGLE_SCAN".equals(_shape)) {
-      return new AndDocIdSet(List.of(BitmapDocIdSet.create(_candidateDocIds, NUM_DOCS), newScanDocIdSet()), null,
-          getPushdown());
+      return new AndDocIdSet(List.of(BitmapDocIdSet.create(_candidateDocIds), newScanDocIdSet()), null, getPushdown());
     }
     BlockDocIdSet orDocIdSet;
     if ("INDEXED_OR".equals(_shape)) {
-      orDocIdSet = new OrDocIdSet(List.of(BitmapDocIdSet.create(_firstBranchDocIds, NUM_DOCS),
-          BitmapDocIdSet.create(_secondBranchDocIds, NUM_DOCS)), NUM_DOCS);
+      orDocIdSet = new OrDocIdSet(List.of(BitmapDocIdSet.create(_firstBranchDocIds),
+          BitmapDocIdSet.create(_secondBranchDocIds)));
     } else if ("SCAN_ONLY_OR".equals(_shape)) {
       // No index-based sibling inside the branches, so without the push-down the OR stays lazy and a LIMIT really
       // does stop early. This is the shape AUTO exists to protect.
-      orDocIdSet = new OrDocIdSet(List.of(newScanDocIdSet(), newScanDocIdSet()), NUM_DOCS);
+      orDocIdSet = new OrDocIdSet(List.of(newScanDocIdSet(), newScanDocIdSet()));
     } else {
       // The reported shape: a scan sits next to an index-based predicate inside an OR branch
       BlockDocIdSet branch = new AndDocIdSet(
-          List.of(BitmapDocIdSet.create(_firstBranchDocIds, NUM_DOCS), newScanDocIdSet()), null, getPushdown());
-      orDocIdSet =
-          new OrDocIdSet(List.of(branch, BitmapDocIdSet.create(_secondBranchDocIds, NUM_DOCS)), NUM_DOCS);
+          List.of(BitmapDocIdSet.create(_firstBranchDocIds), newScanDocIdSet()), null, getPushdown());
+      orDocIdSet = new OrDocIdSet(List.of(branch, BitmapDocIdSet.create(_secondBranchDocIds)));
     }
-    return new AndDocIdSet(List.of(BitmapDocIdSet.create(_candidateDocIds, NUM_DOCS), orDocIdSet), null, getPushdown());
+    return new AndDocIdSet(List.of(BitmapDocIdSet.create(_candidateDocIds), orDocIdSet), null, getPushdown());
   }
 
   /// STREAMING passes [#LIMIT] as the documents to read in both consume modes, so that the AND streams even when the

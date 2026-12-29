@@ -24,29 +24,24 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
 
-/// {@link NullValueVectorReader} backed by an OPEN_STRUCT key's presence bitmap.
+/// [NullValueVectorReader] backed by an OPEN_STRUCT key's presence bitmap.
 ///
-/// A document is null for a key when the key was never set on that document, i.e. when the
-/// document is absent from the presence bitmap.
+/// A document is null for a key when the key was never set on that document, i.e. when the document is absent from
+/// the presence bitmap.
 ///
-/// Reads the live presence bitmap rather than a snapshot: the bitmap is a
-/// {@link ThreadSafeMutableRoaringBitmap} and ingestion only ever appends docIds >= the numDocs
-/// captured by the enclosing DataSource, so the [0, numDocs) range this vector reports on is
-/// already frozen. That also makes the null bitmap invariant for this object's lifetime, so it is
-/// computed once and memoized — recomputing per block would clone the whole presence bitmap under
-/// the wrapper's monitor and stall the ingestion thread each time.
-///
-/// As with every other {@link NullValueVectorReader}, the returned bitmap is shared; callers must
-/// not mutate it.
+/// Reads the live presence bitmap rather than a snapshot: the bitmap is a [ThreadSafeMutableRoaringBitmap] and
+/// ingestion only ever appends docIds >= the number of documents a caller counted, so the [0, numDocs) range a null
+/// bitmap reports on is already frozen. That also makes the null bitmap of a number of documents invariant, so the last
+/// one computed is kept together with its number of documents and reused while callers ask for the same number:
+/// recomputing per block would clone the whole presence bitmap under the wrapper's monitor and stall the ingestion
+/// thread each time.
 public class PresenceBasedNullValueVector implements NullValueVectorReader {
   private final ThreadSafeMutableRoaringBitmap _presenceBitmap;
-  private final int _numDocs;
-  /// Benign race: concurrent computations observe the same frozen [0, numDocs) range and agree.
-  private volatile ImmutableRoaringBitmap _nullBitmap;
+  /// Benign race: concurrent computations for the same number of documents observe the same frozen range and agree.
+  private volatile NullBitmap _nullBitmap;
 
-  public PresenceBasedNullValueVector(ThreadSafeMutableRoaringBitmap presenceBitmap, int numDocs) {
+  public PresenceBasedNullValueVector(ThreadSafeMutableRoaringBitmap presenceBitmap) {
     _presenceBitmap = presenceBitmap;
-    _numDocs = numDocs;
   }
 
   @Override
@@ -55,19 +50,22 @@ public class PresenceBasedNullValueVector implements NullValueVectorReader {
   }
 
   @Override
-  public ImmutableRoaringBitmap getNullBitmap() {
-    ImmutableRoaringBitmap nullBitmap = _nullBitmap;
-    if (nullBitmap == null) {
+  public ImmutableRoaringBitmap getNullBitmap(int numDocs) {
+    NullBitmap nullBitmap = _nullBitmap;
+    if (nullBitmap == null || nullBitmap.numDocs() != numDocs) {
       MutableRoaringBitmap computed = new MutableRoaringBitmap();
-      if (_numDocs > 0) {
-        computed.add(0L, _numDocs);
+      if (numDocs > 0) {
+        computed.add(0L, numDocs);
       }
       // getMutableRoaringBitmap() clones under the wrapper's monitor, so the andNot below iterates a
       // private copy that the ingestion thread cannot mutate mid-walk.
       computed.andNot(_presenceBitmap.getMutableRoaringBitmap());
-      nullBitmap = computed;
+      nullBitmap = new NullBitmap(numDocs, computed);
       _nullBitmap = nullBitmap;
     }
-    return nullBitmap;
+    return nullBitmap.bitmap();
+  }
+
+  private record NullBitmap(int numDocs, ImmutableRoaringBitmap bitmap) {
   }
 }

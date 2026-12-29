@@ -369,7 +369,7 @@ public class StarTreeUtils {
       String column, boolean nullHandlingEnabled) {
     boolean alwaysTrueOverValues = negated ? predicateEvaluator.isAlwaysFalse() : predicateEvaluator.isAlwaysTrue();
     return alwaysTrueOverValues
-        && !(nullHandlingEnabled && FilterOperatorUtils.hasNulls(indexSegment.getDataSource(column)));
+        && !(nullHandlingEnabled && FilterOperatorUtils.hasNulls(indexSegment, indexSegment.getDataSource(column)));
   }
 
   /// Returns the result of an `IS_NULL` / `IS_NOT_NULL` predicate when it is the same for every row of the segment,
@@ -393,7 +393,7 @@ public class StarTreeUtils {
       return null;
     }
     DataSource dataSource = indexSegment.getDataSourceNullable(lhs.getIdentifier());
-    if (dataSource == null || FilterOperatorUtils.hasNulls(dataSource)) {
+    if (dataSource == null || FilterOperatorUtils.hasNulls(indexSegment, dataSource)) {
       return null;
     }
     return predicateType == Predicate.Type.IS_NOT_NULL;
@@ -578,7 +578,7 @@ public class StarTreeUtils {
     DataSource dataSource = indexSegment.getDataSourceNullable(column);
     Schema querySchema = queryContext.getSchema();
     if (dataSource == null || !indexSegment.getPhysicalColumnNames().contains(column)
-        || !dataSource.getDataSourceMetadata().isSingleValue() || FilterOperatorUtils.hasNulls(dataSource)
+        || !dataSource.getDataSourceMetadata().isSingleValue() || FilterOperatorUtils.hasNulls(indexSegment, dataSource)
         || querySchema == null || indexSegment.getDataSource(column, querySchema) != dataSource
         || indexSegment.getDataSource(column, segmentPolicy.schema()) != dataSource) {
       return null;
@@ -682,7 +682,7 @@ public class StarTreeUtils {
       LOGGER.debug("Cannot use star-tree index because {} column: '{}' does not exist", columnRole, column);
       return false;
     }
-    if (FilterOperatorUtils.hasNulls(dataSource)) {
+    if (FilterOperatorUtils.hasNulls(indexSegment, dataSource)) {
       LOGGER.debug("Cannot use star-tree index because {} column: '{}' has null values", columnRole, column);
       return false;
     }

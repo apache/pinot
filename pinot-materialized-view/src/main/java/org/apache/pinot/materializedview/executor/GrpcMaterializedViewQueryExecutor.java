@@ -91,13 +91,17 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
     Pair<String, Integer> broker = selectBroker();
     LOGGER.info("Selected broker gRPC endpoint: {}:{}", broker.getLeft(), broker.getRight());
 
-    BrokerGrpcQueryClient client = getOrCreateClient(broker.getLeft(), broker.getRight());
-    Broker.BrokerRequest brokerRequest = buildMaterializationRequest(sql, authHeaders, viewTableName);
     Context.CancellableContext callContext = Context.current().withCancellation();
     Context previousContext = callContext.attach();
     try {
-      return openQueryHandle(broker, sql, client.submit(brokerRequest), callContext);
-    } catch (IOException | RuntimeException | Error e) {
+      BrokerGrpcQueryClient client = getOrCreateClient(broker.getLeft(), broker.getRight());
+      Broker.BrokerRequest brokerRequest = buildMaterializationRequest(sql, authHeaders, viewTableName);
+      return openQueryHandle(broker, client.submit(brokerRequest), callContext);
+    } catch (Exception e) {
+      IOException failure = safeQueryExecutionFailure(e);
+      callContext.cancel(failure);
+      throw failure;
+    } catch (Error e) {
       callContext.cancel(e);
       throw e;
     } finally {
@@ -105,12 +109,13 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
     }
   }
 
-  private static QueryHandle openQueryHandle(Pair<String, Integer> broker, String sql,
+  private static QueryHandle openQueryHandle(Pair<String, Integer> broker,
       Iterator<Broker.BrokerResponse> responseIterator, Context.CancellableContext callContext)
       throws IOException {
-    Preconditions.checkState(responseIterator.hasNext(),
-        "gRPC broker %s:%d returned no response for query: %s. Check broker health and gRPC connectivity.",
-        broker.getLeft(), broker.getRight(), sql);
+    if (!responseIterator.hasNext()) {
+      throw new QueryResponseException("gRPC broker " + broker.getLeft() + ":" + broker.getRight()
+          + " returned no response. Check broker health and gRPC connectivity.");
+    }
     validateResponseMetadata(broker, responseIterator.next());
 
     // The broker gRPC protocol always sends the schema frame after metadata, even for queries
@@ -118,11 +123,11 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
     // (broker version mismatch, truncated stream, etc.) — fail loud with actionable diagnostics
     // so the operator can identify and fix the underlying issue rather than silently advancing
     // the watermark with no data.
-    Preconditions.checkState(responseIterator.hasNext(),
-        "gRPC broker %s:%d sent metadata but no schema frame for query: %s. "
-            + "Indicates a broker protocol error (version mismatch or truncated stream). "
-            + "Empty result sets still include a schema frame.",
-        broker.getLeft(), broker.getRight(), sql);
+    if (!responseIterator.hasNext()) {
+      throw new QueryResponseException("gRPC broker " + broker.getLeft() + ":" + broker.getRight()
+          + " sent metadata but no schema frame. Indicates a broker protocol error (version mismatch or "
+          + "truncated stream). Empty result sets still include a schema frame.");
+    }
     Broker.BrokerResponse schemaResponse = responseIterator.next();
     DataSchema dataSchema = DataSchema.fromBytes(schemaResponse.getPayload().asReadOnlyByteBuffer());
 
@@ -134,12 +139,12 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
       throws IOException {
     JsonNode metadataJson = JsonUtils.bytesToJsonNode(metadataResponse.getPayload().toByteArray());
     if (metadataJson.has("exceptions") && !metadataJson.get("exceptions").isEmpty()) {
-      throw new IOException("Query execution failed with exceptions: " + metadataJson.get("exceptions"));
+      throw new QueryResponseException("Broker returned one or more query execution exceptions");
     }
     String policyVersion =
         metadataResponse.getMetadataMap().get(CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION);
     if (!CommonConstants.Broker.Grpc.MATERIALIZED_VIEW_REFRESH_POLICY_VERSION_1.equals(policyVersion)) {
-      throw new IOException("gRPC broker " + broker.getLeft() + ":" + broker.getRight()
+      throw new QueryResponseException("gRPC broker " + broker.getLeft() + ":" + broker.getRight()
           + " did not acknowledge the required materialized-view refresh source policy");
     }
   }
@@ -181,6 +186,8 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
         while (_responseIterator.hasNext()) {
           _responseIterator.next();
         }
+      } catch (Exception e) {
+        throw safeQueryStreamFailure(e);
       } finally {
         _callContext.close();
       }
@@ -196,13 +203,17 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
 
       @Override
       public boolean hasNext() {
-        while (_currentFrameRows == null || _cursor >= _currentFrameRows.size()) {
-          if (!_responseIterator.hasNext()) {
-            return false;
+        try {
+          while (_currentFrameRows == null || _cursor >= _currentFrameRows.size()) {
+            if (!_responseIterator.hasNext()) {
+              return false;
+            }
+            decodeNextFrame();
           }
-          decodeNextFrame();
+          return true;
+        } catch (Exception e) {
+          throw safeQueryStreamFailure(e);
         }
-        return true;
       }
 
       @Override
@@ -214,7 +225,8 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
         return _currentFrameRows.get(_cursor++);
       }
 
-      private void decodeNextFrame() {
+      private void decodeNextFrame()
+          throws Exception {
         Broker.BrokerResponse dataResponse = _responseIterator.next();
         Map<String, String> responseMetadata = dataResponse.getMetadataMap();
         String compressionAlgorithm = responseMetadata.getOrDefault(
@@ -229,18 +241,8 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
         Preconditions.checkNotNull(rowSizeStr,
             "gRPC response metadata missing required 'rowSize' field");
         int rowSize = Integer.parseInt(rowSizeStr);
-        byte[] uncompressedPayload;
-        try {
-          uncompressedPayload = compressor.decompress(respBytes);
-        } catch (Exception e) {
-          throw new RuntimeException("Failed to decompress gRPC response payload", e);
-        }
-        ResultTable resultTable;
-        try {
-          resultTable = responseEncoder.decodeResultTable(uncompressedPayload, rowSize, _dataSchema);
-        } catch (IOException e) {
-          throw new RuntimeException("Failed to decode gRPC response frame", e);
-        }
+        byte[] uncompressedPayload = compressor.decompress(respBytes);
+        ResultTable resultTable = responseEncoder.decodeResultTable(uncompressedPayload, rowSize, _dataSchema);
         _currentFrameRows = resultTable.getRows();
         _cursor = 0;
         _framesDecoded++;
@@ -250,6 +252,28 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
         }
       }
     }
+  }
+
+  /// Locally constructed response failure with a safe, actionable diagnostic.
+  private static final class QueryResponseException extends IOException {
+    private QueryResponseException(String message) {
+      super(message);
+    }
+  }
+
+  @VisibleForTesting
+  static IOException safeQueryExecutionFailure(Throwable throwable) {
+    if (throwable instanceof QueryResponseException) {
+      return (QueryResponseException) throwable;
+    }
+    // Broker and transport messages can echo the submitted SQL. Task diagnostics serialize the cause chain.
+    return new IOException("gRPC query execution failed (exception type: " + throwable.getClass().getName() + ")");
+  }
+
+  @VisibleForTesting
+  static RuntimeException safeQueryStreamFailure(Throwable throwable) {
+    // Streaming failures have the same downstream serialization path as initial execution failures.
+    return new RuntimeException("gRPC query stream failed (exception type: " + throwable.getClass().getName() + ")");
   }
 
   /// Builds the gRPC [Broker.BrokerRequest] for a materialization query, forcing materialized-view
@@ -357,7 +381,7 @@ public class GrpcMaterializedViewQueryExecutor implements MaterializedViewQueryE
       try {
         client.close();
       } catch (Exception e) {
-        LOGGER.warn("Error closing gRPC client", e);
+        LOGGER.warn("Error closing gRPC client (exception type: {})", e.getClass().getName());
       }
     }
     _clientCache.clear();

@@ -73,7 +73,7 @@ public class VirtualColumnProviderFactory {
       return builtInProvider;
     }
     try {
-      return PluginManager.get().createInstance(virtualColumnProvider);
+      return PluginManager.get().createTypedInstance(virtualColumnProvider, VirtualColumnProvider.class);
     } catch (Exception e) {
       throw new IllegalStateException("Caught exception while creating instance of: " + virtualColumnProvider, e);
     }

@@ -25,7 +25,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.common.BlockDocIdSet;
-import org.apache.pinot.core.operator.dociditerators.BitmapBasedDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.BitmapDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.EmptyDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.OrDocIdIterator;
@@ -40,21 +39,19 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 /// The OrBlockDocIdSet will construct the BlockDocIdIterator based on the BlockDocIdIterators from the child
 /// BlockDocIdSets:
 ///
-/// - When there are more than one index-base BlockDocIdIterator (SortedDocIdIterator or BitmapBasedDocIdIterator),
-///   merge them and construct a BitmapDocIdIterator from the merged document ids. If there is no remaining
+/// - When there are more than one index-based BlockDocIdIterator (SortedDocIdIterator or BitmapDocIdIterator), merge
+///   them and construct a BitmapDocIdIterator from the merged document ids. If there is no remaining
 ///   BlockDocIdIterator, directly return the merged BitmapDocIdIterator; otherwise, construct and return an
 ///   OrDocIdIterator with the merged BitmapDocIdIterator and the remaining BlockDocIdIterators.
 /// - Otherwise, construct and return an OrDocIdIterator with all BlockDocIdIterators.
 public final class OrDocIdSet implements BlockDocIdSet {
   // Keep the scan based BlockDocIdSets to be accessed when collecting query execution stats
   private final AtomicReference<List<BlockDocIdSet>> _scanBasedDocIdSets = new AtomicReference<>();
-  private final int _numDocs;
   private List<BlockDocIdSet> _docIdSets;
   private volatile long _numEntriesScannedInFilter = 0L;
 
-  public OrDocIdSet(List<BlockDocIdSet> docIdSets, int numDocs) {
+  public OrDocIdSet(List<BlockDocIdSet> docIdSets) {
     _docIdSets = docIdSets;
-    _numDocs = numDocs;
   }
 
   @Override
@@ -63,7 +60,7 @@ public final class OrDocIdSet implements BlockDocIdSet {
     int numDocIdSets = _docIdSets.size();
     BlockDocIdIterator[] allDocIdIterators = new BlockDocIdIterator[numDocIdSets];
     List<SortedDocIdIterator> sortedDocIdIterators = new ArrayList<>();
-    List<BitmapBasedDocIdIterator> bitmapBasedDocIdIterators = new ArrayList<>();
+    List<BitmapDocIdIterator> bitmapDocIdIterators = new ArrayList<>();
     List<BlockDocIdIterator> remainingDocIdIterators = new ArrayList<>();
     long numEntriesScannedForNonScanBasedDocIdSets = 0L;
     List<BlockDocIdSet> scanBasedDocIdSets = new ArrayList<>();
@@ -75,8 +72,8 @@ public final class OrDocIdSet implements BlockDocIdSet {
       if (docIdIterator instanceof SortedDocIdIterator) {
         sortedDocIdIterators.add((SortedDocIdIterator) docIdIterator);
         numEntriesScannedForNonScanBasedDocIdSets += docIdSet.getNumEntriesScannedInFilter();
-      } else if (docIdIterator instanceof BitmapBasedDocIdIterator) {
-        bitmapBasedDocIdIterators.add((BitmapBasedDocIdIterator) docIdIterator);
+      } else if (docIdIterator instanceof BitmapDocIdIterator) {
+        bitmapDocIdIterators.add((BitmapDocIdIterator) docIdIterator);
         numEntriesScannedForNonScanBasedDocIdSets += docIdSet.getNumEntriesScannedInFilter();
       } else {
         remainingDocIdIterators.add(docIdIterator);
@@ -92,9 +89,9 @@ public final class OrDocIdSet implements BlockDocIdSet {
     _docIdSets = null;
 
     int numSortedDocIdIterators = sortedDocIdIterators.size();
-    int numBitmapBasedDocIdIterators = bitmapBasedDocIdIterators.size();
-    if (numSortedDocIdIterators + numBitmapBasedDocIdIterators > 1) {
-      // When there are more than one index-base BlockDocIdIterator (SortedDocIdIterator or BitmapBasedDocIdIterator),
+    int numBitmapDocIdIterators = bitmapDocIdIterators.size();
+    if (numSortedDocIdIterators + numBitmapDocIdIterators > 1) {
+      // When there are more than one index-based BlockDocIdIterator (SortedDocIdIterator or BitmapDocIdIterator),
       // merge them and construct a BitmapDocIdIterator from the merged document ids. If there is no remaining
       // BlockDocIdIterator, directly return the merged BitmapDocIdIterator; otherwise, construct and return an
       // OrDocIdIterator with the merged BitmapDocIdIterator and the remaining BlockDocIdIterators.
@@ -109,16 +106,16 @@ public final class OrDocIdSet implements BlockDocIdSet {
         }
       }
       MutableRoaringBitmap docIds = RoaringBitmapUtils.fromInclusiveRanges(docIdRanges);
-      for (BitmapBasedDocIdIterator bitmapBasedDocIdIterator : bitmapBasedDocIdIterators) {
-        docIds.or(bitmapBasedDocIdIterator.getDocIds());
+      for (BitmapDocIdIterator bitmapDocIdIterator : bitmapDocIdIterators) {
+        docIds.or(bitmapDocIdIterator.getDocIds());
       }
-      BitmapDocIdIterator bitmapDocIdIterator = new BitmapDocIdIterator(docIds, _numDocs);
+      BitmapDocIdIterator mergedDocIdIterator = new BitmapDocIdIterator(docIds);
       int numRemainingDocIdIterators = remainingDocIdIterators.size();
       if (numRemainingDocIdIterators == 0) {
-        return bitmapDocIdIterator;
+        return mergedDocIdIterator;
       } else {
         BlockDocIdIterator[] docIdIterators = new BlockDocIdIterator[numRemainingDocIdIterators + 1];
-        docIdIterators[0] = bitmapDocIdIterator;
+        docIdIterators[0] = mergedDocIdIterator;
         for (int i = 0; i < numRemainingDocIdIterators; i++) {
           docIdIterators[i + 1] = remainingDocIdIterators.get(i);
         }
@@ -178,17 +175,14 @@ public final class OrDocIdSet implements BlockDocIdSet {
     _scanBasedDocIdSets.set(docIdSets);
     _docIdSets = null;
     MutableRoaringBitmap docIdsToReturn = new MutableRoaringBitmap();
-    // NOTE: Bound the candidates like NotDocIdSet does. A bitmap branch is intersected through its raw bitmap, which
-    //       on a realtime segment can carry document ids beyond numDocs that the iterator() path would have dropped.
-    ImmutableRoaringBitmap boundedDocIds = NotDocIdSet.bound(docIds, _numDocs);
-    if (boundedDocIds.isEmpty()) {
+    if (docIds.isEmpty()) {
       // No branch is evaluated, so none of them will close its own iterator
       releaseFrom(docIdSets, 0);
       return docIdsToReturn;
     }
-    int numCandidates = boundedDocIds.getCardinality();
+    int numCandidates = docIds.getCardinality();
     int numDocIdSets = docIdSets.size();
-    ImmutableRoaringBitmap remainingDocIds = boundedDocIds;
+    ImmutableRoaringBitmap remainingDocIds = docIds;
     for (int i = 0; i < numDocIdSets; i++) {
       ImmutableRoaringBitmap matchingDocIds = docIdSets.get(i).applyAnd(remainingDocIds);
       if (matchingDocIds.isEmpty()) {
@@ -221,16 +215,14 @@ public final class OrDocIdSet implements BlockDocIdSet {
     // Publish the stats state before dropping the branches, see applyAnd()
     _scanBasedDocIdSets.set(docIdSets);
     _docIdSets = null;
-    // NOTE: Bound the candidates like applyAnd() does
-    ImmutableRoaringBitmap boundedDocIds = NotDocIdSet.bound(docIds, _numDocs);
-    if (boundedDocIds.isEmpty()) {
+    if (docIds.isEmpty()) {
       releaseFrom(docIdSets, 0);
       return EmptyDocIdIterator.getInstance();
     }
     int numDocIdSets = docIdSets.size();
     BlockDocIdIterator[] docIdIterators = new BlockDocIdIterator[numDocIdSets];
     for (int i = 0; i < numDocIdSets; i++) {
-      docIdIterators[i] = docIdSets.get(i).restrictedIterator(boundedDocIds);
+      docIdIterators[i] = docIdSets.get(i).restrictedIterator(docIds);
     }
     return new OrDocIdIterator(docIdIterators);
   }

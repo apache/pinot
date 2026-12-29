@@ -110,6 +110,16 @@ public class AuthenticationFilterTest {
   }
 
   @Test
+  public void testExtractTableNameWithMaterializedViewNameInPathParams() throws Exception {
+    MultivaluedMap<String, String> pathParams = new MultivaluedHashMap<>();
+    MultivaluedMap<String, String> queryParams = new MultivaluedHashMap<>();
+    pathParams.putSingle("materializedViewTableName", "mv_OFFLINE");
+
+    assertEquals(AuthenticationFilter.extractTableName(allTableQueryParamsMethod(), pathParams, queryParams),
+        "mv_OFFLINE");
+  }
+
+  @Test
   public void testExtractTableNameWithTableNameInQueryParams() throws Exception {
     MultivaluedMap<String, String> pathParams = new MultivaluedHashMap<>();
     MultivaluedMap<String, String> queryParams = new MultivaluedHashMap<>();
@@ -213,7 +223,7 @@ public class AuthenticationFilterTest {
     MultivaluedMap<String, String> queryParams = new MultivaluedHashMap<>();
 
     Method clusterMethod = AuthenticationFilterTest.class.getMethod("methodWithClusterAuthorization");
-    for (String key : List.of("tableName", "tableNameWithType", "schemaName")) {
+    for (String key : List.of("tableName", "tableNameWithType", "materializedViewTableName", "schemaName")) {
       queryParams.clear();
       queryParams.putSingle(key, "A");
       assertNull(AuthenticationFilter.extractTableName(clusterMethod, pathParams, queryParams),

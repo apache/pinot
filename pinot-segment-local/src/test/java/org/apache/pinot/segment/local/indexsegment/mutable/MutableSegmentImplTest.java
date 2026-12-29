@@ -152,7 +152,8 @@ public class MutableSegmentImplTest {
       DataSource dataSource = _mutableSegmentImpl.getDataSource(column);
       NullValueVectorReader nullValueVector = dataSource.getNullValueVector();
       Assert.assertNotNull(nullValueVector, "Expecting a null value vector for virtual column: " + column);
-      assertEquals(nullValueVector.getNullBitmap().getCardinality(), _mutableSegmentImpl.getNumDocsIndexed());
+      assertEquals(nullValueVector.getNullBitmap(_mutableSegmentImpl.getNumDocsIndexed()).getCardinality(),
+          _mutableSegmentImpl.getNumDocsIndexed());
     }
 
     // $totalDocs tracks the documents indexed so far, and is never null

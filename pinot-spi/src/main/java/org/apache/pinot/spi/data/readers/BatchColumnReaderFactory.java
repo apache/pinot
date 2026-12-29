@@ -24,9 +24,12 @@ import java.util.Set;
 
 /// Optional access to a columnar source in repeatable, ordered batches. Scans are synchronous and must not
 /// overlap each other or reads through the factory's whole-column readers.
+///
+/// A scan returns the number of documents, so its consumer does not need [#getTotalDocs()], which may have to read the
+/// whole source when the source does not store the number.
 public interface BatchColumnReaderFactory extends ColumnReaderFactory {
 
-  /// Whether a consumer can use [#scanBatches] instead of [#getAllColumnReaders()] for this factory.
+  /// Whether a consumer can use [#scanBatches] instead of [#getColumnReader(String)] for this factory.
   /// Both traversals must expose the same logical column values at the same global document IDs.
   default boolean supportsBatchScan() {
     return true;
@@ -36,7 +39,8 @@ public interface BatchColumnReaderFactory extends ColumnReaderFactory {
   /// Rows start at document zero on each scan. All columns of a batch cover the same rows. Repeated
   /// scans (e.g. statistics then indexing) must yield the same values, row order and global document
   /// IDs, but need not use the same batch boundaries.
-  /// @param columns columns to visit, which must be among the factory's selected columns
+  /// @param columns columns to visit, which must be columns [#getColumnReader(String)] has a reader for; none when only
+  ///                the number of rows is needed
   /// @return the total number of rows visited
   int scanBatches(Set<String> columns, ColumnBatchConsumer consumer)
       throws IOException;

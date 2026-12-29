@@ -22,14 +22,17 @@ import React, {useEffect, useState} from 'react';
 import {Button, Paper, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Dialog, DialogActions, Snackbar, DialogTitle} from '@material-ui/core';
 import Alert from '@material-ui/lab/Alert';
 import { makeStyles } from '@material-ui/core/styles';
+import type { CreateUserRequest, UpdateUserRequest, UserResponse } from '../Models';
 import PinotMethodUtils from '../utils/PinotMethodUtils';
+import { type EditableUser, toEditableUser, toUserUpdate } from '../utils/UserEditor.mjs';
 import '../styles/styles.css';
 import AddUser from "../components/User/AddUser";
 import UpdateUser from "../components/User/UpdateUser";
+import { getUserTableSelection } from "../components/User/UserTableSelection";
 import * as _ from "lodash";
 import AppLoader from "../components/AppLoader";
 
-const initialUser = {
+const initialUser: CreateUserRequest = {
     username: "",
     password: "",
     component: "",
@@ -37,7 +40,6 @@ const initialUser = {
     tables: [],
     permissions: ['READ']
 }
-const PERMISSIONS = ["READ", "CREATE", "UPDATE", "DELETE"];
 const columns = [
     { id: 'User', label: 'User'},
     { id: 'Component', label: 'Component'},
@@ -46,19 +48,18 @@ const columns = [
     { id: 'Tables', label: 'Tables'},
     { id: 'Actions', label: 'Actions'}
 ];
-let oldPassword = "";
 const UserPage = () => {
-    const [userList, setUserList] = useState([]);
+    const [userList, setUserList] = useState<EditableUser[]>([]);
     const [addUserPanel, setAddUserPanel] = useState(false);
     const [deleteUserPanel, setDeleteUserPanel] = useState(false);
-    const [updateUserPanel, setUpdateUserPanel] = useState(false);
+    const [editedUser, setEditedUser] = useState<UpdateUserRequest | null>(null);
     const [tableList, setTableList] = useState([]);
     const [userInfo, updateUserInfo] = useState(initialUser);
     const [errorTip, setErrorTip] = useState(null);
     const [showError, setShowError] = useState(false);
     const [successTip, setSuccessTip] = useState(null);
     const [showSuccess, setShowSuccess] = useState(false);
-    const [checkedUser, setCheckedUser] = useState(initialUser);
+    const [checkedUser, setCheckedUser] = useState<UserResponse>(initialUser);
     const [fetching, setFetching] = useState(false);
     const getUserList = async () => {
         setFetching(true);
@@ -74,25 +75,7 @@ const UserPage = () => {
         })
         setTableList(tableList);
         const userListResponse = await PinotMethodUtils.getUserList();
-        let userObj = userListResponse.users;
-        let userData = [];
-        for (let key in userObj) {
-            if(userObj.hasOwnProperty(key)){
-                userData.push(userObj[key]);
-            }
-        }
-        userData = userData.map(item => {
-            return {
-                component: item.component,
-                role: item.role,
-                username: item.username,
-                usernameWithComponent: item.usernameWithComponent,
-                tables: item.tables ? item.tables: ["ALL"],
-                permissions: item.permissions ? item.permissions : PERMISSIONS,
-                fineGrainedPermissions: item.fineGrainedPermissions,
-                password: item.password
-            }
-        })
+        const userData = Object.values(userListResponse.users ?? {}).map(toEditableUser);
         userData.sort((prev, next)=>{
             let prevUser = prev.username.toUpperCase();
             let nextUser = next.username.toUpperCase();
@@ -117,8 +100,8 @@ const UserPage = () => {
     };
 
     const submitAddUser = async()=>{
-        let addUserParam = _.cloneDeep(userInfo);
-        if(addUserParam.tables.includes('ALL')){
+        const addUserParam = _.cloneDeep(userInfo);
+        if(addUserParam.tables?.includes('ALL')){
             delete addUserParam.tables
         }
         const addUserResponse = await PinotMethodUtils.addUser(addUserParam);
@@ -150,33 +133,27 @@ const UserPage = () => {
         }
     }
 
-    const clickDeleteUser = (row)=>{
+    const clickDeleteUser = (row: UserResponse)=>{
         setCheckedUser(row);
         setDeleteUserPanel(true);
     }
 
-    const clickEditUser = (row)=>{
-        oldPassword = row.password;
-        updateUserInfo(row);
-        setUpdateUserPanel(true);
-    }
-
     const closeUpdateUserPanel = ()=>{
-        setUpdateUserPanel(false);
+        setEditedUser(null);
     }
 
     const submitUpdateUser = async()=>{
-        let updateUserParam = _.cloneDeep(userInfo);
-        if(updateUserParam.tables.includes('ALL')){
-            delete updateUserParam.tables
+        if (!editedUser) {
+            return;
         }
-        const passwordChanged = updateUserParam.password !== oldPassword ? true: false;
+        const updateUserParam = toUserUpdate(editedUser);
+        const passwordChanged = updateUserParam.password !== undefined;
         const updateUserResponse = await PinotMethodUtils.updateUser(updateUserParam, passwordChanged);
         if(updateUserResponse.code && updateUserResponse.code !== 200){
             setShowError(true);
             setErrorTip(updateUserResponse.error);
         }else{
-            setUpdateUserPanel(false);
+            closeUpdateUserPanel();
             setShowSuccess(true);
             setSuccessTip("Update user success");
             getUserList();
@@ -224,8 +201,9 @@ const UserPage = () => {
                         </TableRow>
                     </TableHead>
                     <TableBody className={classes.tableBody}>
-                        {userList.map((row) => (
-                            <TableRow key={row.usernameWithComponent}>
+                        {userList.map((row) => {
+                            const { selectedTables, excludedTables } = getUserTableSelection(row);
+                            return <TableRow key={`${row.username}_${row.component}`}>
                                 <TableCell component="th" scope="row">
                                     {row.username}
                                 </TableCell>
@@ -237,30 +215,33 @@ const UserPage = () => {
                                     })}
                                 </TableCell>
                                 <TableCell align="justify" style={{wordWrap: "break-word"}}>
-                                    {row.tables && row.tables.length > 0 && row.tables.map(table =>{
+                                    {selectedTables.map(table =>{
                                         return <span className={classes.tableColItemStyle} key={table}>{table}</span>
                                     })}
+                                    {excludedTables.length > 0 && (
+                                        <div>Excluded tables: {excludedTables.join(', ')}</div>
+                                    )}
                                 </TableCell>
                                 <TableCell align="justify" style={{minWidth: '200px'}}>
-                                    <Button variant="outlined" size="small" style={{marginRight: '10px', borderRadius: '16px'}} onClick={()=>clickEditUser(row)}>Edit</Button>&nbsp;
+                                    <Button variant="outlined" size="small" style={{marginRight: '10px', borderRadius: '16px'}} onClick={()=>setEditedUser(row)}>Edit</Button>&nbsp;
                                     <Button variant="outlined" onClick={()=>clickDeleteUser(row)} size="small" className={classes.delButton}>Delete</Button>
                                 </TableCell>
-                            </TableRow>
-                        ))}
+                            </TableRow>;
+                        })}
                     </TableBody>
                 </Table>
             </TableContainer>}
             <Dialog open={addUserPanel} onClose={closeAddUserPanel}>
                 <DialogTitle>Add User</DialogTitle>
-                <AddUser tableList={tableList} userProp={userInfo} setUserInfo={(userInfo) =>{updateUserInfo(userInfo)}}/>
+                <AddUser tableList={tableList} userProp={userInfo} setUserInfo={updateUserInfo}/>
                 <DialogActions>
                     <Button onClick={closeAddUserPanel} size="small">Cancel</Button>
                     <Button onClick={submitAddUser} size="small">Submit</Button>
                 </DialogActions>
             </Dialog>
-            <Dialog open={updateUserPanel} onClose={closeUpdateUserPanel}>
+            <Dialog open={!!editedUser} onClose={closeUpdateUserPanel}>
                 <DialogTitle>Edit User</DialogTitle>
-                <UpdateUser tableList={tableList} userProp={userInfo} setUserInfo={(userInfo) =>{updateUserInfo(userInfo)}}/>
+                {editedUser && <UpdateUser tableList={tableList} userProp={editedUser} setUserInfo={setEditedUser}/>}
                 <DialogActions>
                     <Button onClick={closeUpdateUserPanel} size="small">Cancel</Button>
                     <Button onClick={submitUpdateUser} size="small">Submit</Button>

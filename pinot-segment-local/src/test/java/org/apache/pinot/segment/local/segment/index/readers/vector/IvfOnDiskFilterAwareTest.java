@@ -174,7 +174,7 @@ public class IvfOnDiskFilterAwareTest {
         createReaderConfig(dimension, nlist, VectorIndexConfig.VectorDistanceFunction.EUCLIDEAN);
     try (IvfOnDiskVectorIndexReader reader = new IvfOnDiskVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, readerConfig, "test-vector"), readerConfig)) {
-      reader.getDocIds(vectors[0], 5);
+      reader.getDocIds(vectors[0], 5, numVectors);
 
       MutableRoaringBitmap preFilter = new MutableRoaringBitmap();
       preFilter.add(0);
@@ -206,7 +206,7 @@ public class IvfOnDiskFilterAwareTest {
     try (IvfOnDiskVectorIndexReader reader = new IvfOnDiskVectorIndexReader(COLUMN_NAME,
         IvfCombinedBuffers.mapCombined(_tempDir, COLUMN_NAME, readerConfig, "test-vector"), readerConfig)) {
       reader.setNprobe(nlist);
-      ImmutableRoaringBitmap result = reader.getDocIds(vectors[0], 5);
+      ImmutableRoaringBitmap result = reader.getDocIds(vectors[0], 5, numVectors);
       Assert.assertTrue(result.contains(0), "Quantized IVF_ON_DISK search should still retrieve the stored vector");
       Assert.assertEquals(reader.getIndexDebugInfo().get("quantizer"), VectorQuantizerType.SQ8.name());
     }

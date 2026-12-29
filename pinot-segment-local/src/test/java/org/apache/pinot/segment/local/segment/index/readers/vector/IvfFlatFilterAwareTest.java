@@ -256,7 +256,7 @@ public class IvfFlatFilterAwareTest {
       float[] queryVector = vectors[0];
       int topK = 5;
 
-      ImmutableRoaringBitmap unfilteredResult = reader.getDocIds(queryVector, topK);
+      ImmutableRoaringBitmap unfilteredResult = reader.getDocIds(queryVector, topK, numVectors);
       ImmutableRoaringBitmap filteredResult = reader.getDocIds(queryVector, topK, fullFilter);
 
       Assert.assertEquals(filteredResult.getCardinality(), unfilteredResult.getCardinality(),

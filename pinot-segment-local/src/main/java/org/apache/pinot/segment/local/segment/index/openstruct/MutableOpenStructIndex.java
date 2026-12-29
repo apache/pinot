@@ -366,7 +366,7 @@ public class MutableOpenStructIndex implements OpenStructIndexReader<ForwardInde
 
   @Nullable
   @Override
-  public ColumnMetadata getColumnMetadata(String key) {
+  public ColumnMetadata getColumnMetadata(String key, int numDocs) {
     MutableKeyColumn col = _keyColumns.get(key);
     if (col == null) {
       return null;
@@ -380,8 +380,8 @@ public class MutableOpenStructIndex implements OpenStructIndexReader<ForwardInde
     // A multi-value key must carry a real max length: the scan iterators allocate their matcher buffers from it,
     // so UNAVAILABLE (-1) throws NegativeArraySizeException before a RANGE predicate is ever evaluated. A
     // consuming key has no range index, so RANGE always reaches the scan.
-    return spec.isSingleValueField() ? new SimpleColumnMetadata(spec, _capacity)
-        : new SimpleColumnMetadata(spec, _capacity, MutableKeyColumn.MAX_NUM_MULTI_VALUES);
+    return spec.isSingleValueField() ? new SimpleColumnMetadata(spec, numDocs)
+        : new SimpleColumnMetadata(spec, numDocs, MutableKeyColumn.MAX_NUM_MULTI_VALUES);
   }
 
   @Override

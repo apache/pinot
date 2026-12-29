@@ -95,7 +95,7 @@ public class VectorCompoundQueryTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(queryVector, 2)).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.eq(2), Mockito.anyInt())).thenReturn(annResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 2);
@@ -121,7 +121,7 @@ public class VectorCompoundQueryTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt())).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.anyInt(), Mockito.anyInt())).thenReturn(annResult);
 
     float[][] vectors = {
         {1.0f, 0.0f},   // distance 0.0 -> within
@@ -184,7 +184,7 @@ public class VectorCompoundQueryTest {
 
     VectorIndexReader mockReader = mock(VectorIndexReader.class);
     float[] queryVector = {1.0f, 0.0f};
-    when(mockReader.getDocIds(queryVector, 2)).thenReturn(annResult);
+    when(mockReader.getDocIds(Mockito.eq(queryVector), Mockito.eq(2), Mockito.anyInt())).thenReturn(annResult);
 
     ExpressionContext lhs = ExpressionContext.forIdentifier("embedding");
     VectorSimilarityPredicate predicate = new VectorSimilarityPredicate(lhs, queryVector, 2);

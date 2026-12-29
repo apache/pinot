@@ -62,9 +62,9 @@ import static org.testng.Assert.expectThrows;
 ///
 /// Every server is addressed by its own hostname and one pinned mailbox port, as on Kubernetes with fixed ports. When
 /// two server pods restart together they can swap nodes and take each other's pod IPs. gRPC resolves a hostname again
-/// only when a connection fails or is lost, so a sender whose channel to server A last resolved while A's old IP was
-/// still in DNS reconnects to that IP later. If server B now holds it and listens on the same port, the connection
-/// works, and B used to accept the stream as its own.
+/// only when a connection fails or is lost, and the sender also before a stream on a channel without a connection. So
+/// a sender whose channel to server A connected again while A's old IP was still in DNS keeps that IP. If server B now
+/// holds it and listens on the same port, the connection works, and B used to accept the stream as its own.
 ///
 /// [TestDnsNameResolverProvider] plays DNS, a [TcpRelay] plays the IP address that moves from A to B, and loopback
 /// ports play the other IP addresses.
@@ -240,9 +240,51 @@ public class MailboxMisdeliveryTest {
     }, 10_000L, "Server B with the check disabled did not accept the stream");
   }
 
+  /// A restarts at a new address on the same hostname and pinned port, as a Kubernetes pod with a fixed port does,
+  /// and nothing uses its old address X any more. The sender's channel resolved A's hostname while DNS still returned
+  /// X, but the first send after the restart resolves it again, and reaches A instead of failing on X.
+  @Test
+  public void testSendResolvesAgainAfterReceiverMoved()
+      throws Exception {
+    MailboxService sender = sendToServerAThenStopIt();
+    _addressX.close();
+    _addressX = null;
+    int portY = QueryTestUtils.getAvailablePort();
+    MailboxService restartedServerA = startMailboxService(SERVER_A, portY, SERVER_A_ID, true);
+    _dns.map(SERVER_A, portY);
+
+    String mailboxId = nextMailboxId();
+    sendBlockAndEos(sender, mailboxId, SERVER_A_ID_HASH);
+    assertReceivesBlockAndEos(restartedServerA, mailboxId);
+  }
+
   /// Puts the test in the state of the incident: the sender's channel to A points to A's old address X, which server
   /// B has taken over, while A runs again at a new address that DNS now returns.
   private Swap swapAddresses(boolean serverBRejectsMisrouted)
+      throws Exception {
+    MailboxService sender = sendToServerAThenStopIt();
+
+    // B takes over address X, on the same pinned port, and the channel connects to it while DNS still returns X, for
+    // example for a send before A came back.
+    MailboxService serverB =
+        startMailboxService(SERVER_B, QueryTestUtils.getAvailablePort(), SERVER_B_ID, serverBRejectsMisrouted);
+    _addressX.switchTo(serverB.getPort());
+    ManagedChannel channel = sender.getChannelManager().getChannel(SERVER_A, PINNED_MAILBOX_PORT);
+    channel.getState(true);
+    TestUtils.waitForCondition(aVoid -> channel.getState(false) == ConnectivityState.READY, 10_000L,
+        "The channel did not connect to address X");
+
+    // A comes back at another address, and DNS returns that one from now on, but the connected channel has no reason
+    // to ask again.
+    int portY = QueryTestUtils.getAvailablePort();
+    MailboxService restartedServerA = startMailboxService(SERVER_A, portY, SERVER_A_ID, true);
+    _dns.map(SERVER_A, portY);
+    return new Swap(sender, serverB, restartedServerA);
+  }
+
+  /// Starts server A behind address X and a sender, sends to A, then stops A. Returns the sender, whose channel to A
+  /// lost its connection.
+  private MailboxService sendToServerAThenStopIt()
       throws Exception {
     int portA = QueryTestUtils.getAvailablePort();
     MailboxService serverA = startMailboxService(SERVER_A, portA, SERVER_A_ID, true);
@@ -262,16 +304,7 @@ public class MailboxMisdeliveryTest {
     TestUtils.waitForCondition(
         aVoid -> channel.getState(false) != ConnectivityState.READY && _dns.getNumResolutions() > numResolutions,
         10_000L, "The channel did not notice that server A went away");
-
-    // B takes over address X, on the same pinned port. A comes back at another address, and DNS returns that one from
-    // now on, but the channel has no reason to ask again.
-    MailboxService serverB =
-        startMailboxService(SERVER_B, QueryTestUtils.getAvailablePort(), SERVER_B_ID, serverBRejectsMisrouted);
-    _addressX.switchTo(serverB.getPort());
-    int portY = QueryTestUtils.getAvailablePort();
-    MailboxService restartedServerA = startMailboxService(SERVER_A, portY, SERVER_A_ID, true);
-    _dns.map(SERVER_A, portY);
-    return new Swap(sender, serverB, restartedServerA);
+    return sender;
   }
 
   private static class Swap {

@@ -9,10 +9,10 @@
     "prebuild": "mkdir -p app/public/images && cp favicon.ico app/public/images/favicon.ico",
     "build": "vite build",
     "build-dev": "vite build --mode development",
-    "build-ci": "if [ \"$CI\" = true ]; then npm run build; else npm run build-dev; fi",
+    "build-ci": "npm test && if [ \"$CI\" = true ]; then npm run build; else npm run build-dev; fi",
     "preview": "vite preview",
     "lint": "eslint 'app/**/*.{js,ts,tsx,jsx}' --quiet --fix",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/*.test.mjs"
   },
   "husky": {
     "hooks": {
@@ -60,7 +60,7 @@
     "@types/react-dom": "16.9.16",
     "@types/react-router": "5.1.20",
     "@types/react-router-dom": "5.3.3",
-    "axios": "1.20.0",
+    "axios": "1.22.0",
     "clsx": "1.1.1",
     "codemirror": "5.65.5",
     "cross-fetch": "3.1.5",

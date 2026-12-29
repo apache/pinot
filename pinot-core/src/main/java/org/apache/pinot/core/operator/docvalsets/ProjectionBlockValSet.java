@@ -59,7 +59,9 @@ public class ProjectionBlockValSet implements BlockValSet {
   public RoaringBitmap getNullBitmap() {
     if (!_nullBitmapSet) {
       NullValueVectorReader nullValueReader = _dataSource.getNullValueVector();
-      ImmutableRoaringBitmap nullBitmap = nullValueReader != null ? nullValueReader.getNullBitmap() : null;
+      ImmutableRoaringBitmap nullBitmap = nullValueReader != null
+          ? nullValueReader.getNullBitmap(_dataSource.getDataSourceMetadata().getNumDocs())
+          : null;
       if (nullBitmap != null && !nullBitmap.isEmpty()) {
         // Project null bitmap.
         RoaringBitmap projectedNullBitmap = new RoaringBitmap();

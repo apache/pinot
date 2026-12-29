@@ -372,8 +372,9 @@ public class TextScoreGlobalStatsQueriesTest extends BaseQueriesTest {
   /// Per-segment scores of the union index, keyed by union doc id; non-matches are absent (0)
   private Int2FloatMap unionScores(String column, String query) {
     DataSource dataSource = _unionSegment.getDataSource(column, SCHEMA);
-    return dataSource.getTextIndex() != null ? dataSource.getTextIndex().getDocScores(query, (String) null)
-        : dataSource.getMultiColumnTextIndex().getDocScores(column, query, (String) null);
+    int numDocs = dataSource.getDataSourceMetadata().getNumDocs();
+    return dataSource.getTextIndex() != null ? dataSource.getTextIndex().getDocScores(query, null, numDocs)
+        : dataSource.getMultiColumnTextIndex().getDocScores(column, query, (String) null, numDocs);
   }
 
   private TextScoreStats unionStats(String column, String query, String options) {

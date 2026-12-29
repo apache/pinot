@@ -195,7 +195,7 @@ public class HnswVectorIndexCreatorTest {
       // Compare the readers after exhaustive graph traversal, including visits to upper levels.
       reader.setUseRelativeDistance(false);
       for (int i = 0; i < vectors.length; i++) {
-        int[] matches = reader.getDocIds(vectors[i], 1).toArray();
+        int[] matches = reader.getDocIds(vectors[i], 1, vectors.length).toArray();
         assertEquals(matches.length, 1);
         nearestDocs[i] = matches[0];
       }
@@ -218,7 +218,7 @@ public class HnswVectorIndexCreatorTest {
       throws IOException {
     // Use VectorIndex reader to validate that reads work
     try (HnswVectorIndexReader reader = new HnswVectorIndexReader("foo", INDEX_DIR, 4, _config)) {
-      int[] matchedDocIds = reader.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3).toArray();
+      int[] matchedDocIds = reader.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3, 4).toArray();
       // Expect to get 3 matching docIds since topK = 3 is used
       Assert.assertEquals(matchedDocIds.length, 3);
       Assert.assertEquals(matchedDocIds[0], 0);
@@ -232,7 +232,7 @@ public class HnswVectorIndexCreatorTest {
       throws IOException {
     // Use VectorIndex reader to validate that reads work
     try (HnswVectorIndexReader reader = new HnswVectorIndexReader("foo", INDEX_DIR, 4, _config)) {
-      int[] matchedDocIds = reader.getDocIds(new float[]{1.0F, 2.0F, 3.0F, 4.0F, 5.0F}, 1).toArray();
+      int[] matchedDocIds = reader.getDocIds(new float[]{1.0F, 2.0F, 3.0F, 4.0F, 5.0F}, 1, 4).toArray();
       // Expect to get 1 matching docId since topK = 1 is used
       Assert.assertEquals(matchedDocIds.length, 1);
       Assert.assertEquals(matchedDocIds[0], 2);
@@ -247,7 +247,7 @@ public class HnswVectorIndexCreatorTest {
     allowedDocIds.add(3);
     try (HnswVectorIndexReader reader = new HnswVectorIndexReader("foo", INDEX_DIR, 4, _config)) {
       float[] queryVector = {5.0F, 42.0F, 54.33333F, 42.24F, 1001.045F};
-      Assert.assertEquals(reader.getDocIds(queryVector, 1).toArray(), new int[]{0},
+      Assert.assertEquals(reader.getDocIds(queryVector, 1, 4).toArray(), new int[]{0},
           "The nearest physical document should be outside the allowed set");
       int[] matchedDocIds = reader.getDocIds(queryVector, 2, allowedDocIds).toArray();
       Assert.assertEquals(matchedDocIds, new int[]{1, 3});
@@ -289,7 +289,7 @@ public class HnswVectorIndexCreatorTest {
       throws IOException {
     try (HnswVectorIndexReader reader = new HnswVectorIndexReader("foo", INDEX_DIR, 4, _config)) {
       reader.setEfSearch(1);
-      int[] matchedDocIds = reader.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3).toArray();
+      int[] matchedDocIds = reader.getDocIds(new float[]{5.0F, 42.0F, 54.33333F, 42.24F, 3413.4F}, 3, 4).toArray();
       Assert.assertEquals(matchedDocIds.length, 1,
           "efSearch=1 should cap the Lucene HNSW visit budget and reduce the returned result set");
       Assert.assertEquals(reader.getIndexDebugInfo().get("effectiveEfSearch"), 1);
@@ -302,7 +302,7 @@ public class HnswVectorIndexCreatorTest {
     try (HnswVectorIndexReader reader = new HnswVectorIndexReader("foo", INDEX_DIR, 4, _config)) {
       reader.setUseBoundedQueue(false);
       IllegalArgumentException error = Assert.expectThrows(IllegalArgumentException.class,
-          () -> reader.getDocIds(new float[]{1.0F, 2.0F, 3.0F, 4.0F, 5.0F}, 2));
+          () -> reader.getDocIds(new float[]{1.0F, 2.0F, 3.0F, 4.0F, 5.0F}, 2, 4));
       Assert.assertTrue(error.getMessage().contains("vectorEfSearch"));
     }
   }
@@ -376,7 +376,7 @@ public class HnswVectorIndexCreatorTest {
       assertEquals(reader.getIndexDebugInfo().get("luceneSegments"), expectedLeaves);
       for (int docId = 0; docId < numDocs; docId += 37) {
         // k widens the HNSW search beam; with k = 1 the approximate search can miss even an exact match
-        assertTrue(reader.getDocIds(vectors[docId], 10).contains(docId), "Doc " + docId + " not found");
+        assertTrue(reader.getDocIds(vectors[docId], 10, numDocs).contains(docId), "Doc " + docId + " not found");
       }
     }
     File index = new File(indexDir, "bar" + V1Constants.Indexes.VECTOR_V912_HNSW_INDEX_FILE_EXTENSION);
@@ -468,12 +468,12 @@ public class HnswVectorIndexCreatorTest {
         MutableRoaringBitmap allowed = new MutableRoaringBitmap();
         allowed.add(10L, 60L);
         if (distanceFunction.equals("EUCLIDEAN")) {
-          Assert.assertNull(reader.getCosineDistances(query, 5));
+          Assert.assertNull(reader.getCosineDistances(query, 5, vectors.length));
           Assert.assertNull(reader.getCosineDistances(query, 5, allowed));
           continue;
         }
-        Int2FloatMap distances = reader.getCosineDistances(query, 20);
-        Assert.assertEquals(sortedDocIds(distances), reader.getDocIds(query, 20).toArray());
+        Int2FloatMap distances = reader.getCosineDistances(query, 20, vectors.length);
+        Assert.assertEquals(sortedDocIds(distances), reader.getDocIds(query, 20, vectors.length).toArray());
         assertCosineDistances(distances, vectors, query);
 
         Int2FloatMap filtered = reader.getCosineDistances(query, 5, allowed);
@@ -485,7 +485,7 @@ public class HnswVectorIndexCreatorTest {
         Assert.assertTrue(reader.getCosineDistances(query, 5, new MutableRoaringBitmap()).isEmpty());
 
         // Stateless: a later search does not see the documents of an earlier one.
-        Assert.assertEquals(reader.getCosineDistances(query, 3).size(), 3);
+        Assert.assertEquals(reader.getCosineDistances(query, 3, vectors.length).size(), 3);
       }
     }
   }
@@ -511,10 +511,10 @@ public class HnswVectorIndexCreatorTest {
       try (HnswVectorIndexReader reader =
           new HnswVectorIndexReader("baz", indexDir, vectors.length, hnswConfig(builtAndLoaded[1]))) {
         if (builtAndLoaded[0].equals("EUCLIDEAN")) {
-          Assert.assertNull(reader.getCosineDistances(query, 4));
+          Assert.assertNull(reader.getCosineDistances(query, 4, vectors.length));
           Assert.assertNull(reader.getCosineDistances(query, 4, MutableRoaringBitmap.bitmapOf(0, 1)));
         } else {
-          assertCosineDistances(reader.getCosineDistances(query, 4), vectors, query);
+          assertCosineDistances(reader.getCosineDistances(query, 4, vectors.length), vectors, query);
         }
       }
     }

@@ -152,12 +152,19 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
   /// checks too. It resolves the option like [AggregateOperator], from the aggregate at the leaf-stage boundary. A
   /// leaf without an aggregate has no group limit.
   private static boolean isErrorOnNumGroupsLimit(OpChainExecutionContext context) {
+    PlanNode leafAggregate = getLeafAggregateBoundary(context);
+    return leafAggregate != null
+        && AggregateOperator.getErrorOnNumGroupsLimit(leafAggregate.getNodeHint(), context.getOpChainMetadata());
+  }
+
+  @Nullable
+  private static PlanNode getLeafAggregateBoundary(OpChainExecutionContext context) {
     ServerPlanRequestContext leafStageContext = context.getLeafStageContext();
     PlanNode boundaryNode = leafStageContext != null ? leafStageContext.getLeafStageBoundaryNode() : null;
-    if (!(boundaryNode instanceof AggregateNode) && !(boundaryNode instanceof MvAggregateNode)) {
-      return false;
+    if (boundaryNode instanceof AggregateNode || boundaryNode instanceof MvAggregateNode) {
+      return boundaryNode;
     }
-    return AggregateOperator.getErrorOnNumGroupsLimit(boundaryNode.getNodeHint(), context.getOpChainMetadata());
+    return null;
   }
 
   public List<ServerQueryRequest> getRequests() {
@@ -675,16 +682,17 @@ public class LeafOperator extends MultiStageOperator implements ExplainableOpera
     }
   }
 
-  /// The message names the limit of the leaf and how to raise it. The leaf takes its limit from the `numGroupsLimit`
-  /// query option or the server config, never from the `num_groups_limit` hint, which only the intermediate stage
-  /// reads. So a query that raised the limit with the hint can still fail here.
+  /// The message names the limit of the leaf and how to raise it. The leaf takes its limit from the `num_groups_limit`
+  /// hint of its boundary aggregate, else the `numGroupsLimit` query option or the server config.
   private ErrorMseBlock numGroupsLimitErrorBlock() {
-    Integer numGroupsLimit = QueryOptionsUtils.getNumGroupsLimit(_context.getOpChainMetadata());
+    PlanNode leafAggregate = getLeafAggregateBoundary(_context);
+    Integer numGroupsLimit = leafAggregate != null
+        ? AggregateOperator.getNumGroupsLimit(leafAggregate.getNodeHint(), _context.getOpChainMetadata())
+        : QueryOptionsUtils.getNumGroupsLimit(_context.getOpChainMetadata());
     String limit = numGroupsLimit != null ? numGroupsLimit + " groups" : "the server default number of groups";
     return ErrorMseBlock.fromError(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED,
         AggregateOperator.numGroupsLimitReachedMessage(_operatorId) + ". The leaf stage stops at " + limit
-            + " per segment. Raise it with the numGroupsLimit query option: the num_groups_limit hint only applies "
-            + "to the intermediate stage");
+            + " per segment. Raise it with the numGroupsLimit query option or the num_groups_limit hint");
   }
 
   private void terminateAndClearResultsBlocks() {

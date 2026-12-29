@@ -30,13 +30,16 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 /// apply a correctness fallback when candidate limits are saturated.
 public interface ApproximateRadiusVectorIndexReader extends VectorIndexReader {
 
-  /// Returns candidate document IDs whose backend-computed distance is within the threshold.
+  /// Returns candidate document IDs whose backend-computed distance is within the threshold, among the first `numDocs`
+  /// documents, see [org.apache.pinot.segment.spi.index.IndexReader].
   ///
   /// The backend may cap the number of candidates at `maxCandidates` for safety.
   ///
   /// @param vector query vector
   /// @param threshold distance threshold
   /// @param maxCandidates maximum number of candidate docs to return
+  /// @param numDocs number of documents the caller counted
   /// @return candidate doc IDs within threshold according to backend approximation
-  ImmutableRoaringBitmap getDocIdsWithinApproximateRadius(float[] vector, float threshold, int maxCandidates);
+  ImmutableRoaringBitmap getDocIdsWithinApproximateRadius(float[] vector, float threshold, int maxCandidates,
+      int numDocs);
 }

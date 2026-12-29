@@ -77,7 +77,7 @@ public class DocIdSetOperatorScanCostTest {
       MutableRoaringBitmap candidates = new MutableRoaringBitmap();
       candidates.add(0L, NUM_DOCS);
       CountingScanDocIdSet scan = new CountingScanDocIdSet(MAX_DOCS_PER_BLOCK);
-      AndDocIdSet filter = new AndDocIdSet(List.of(BitmapDocIdSet.create(candidates, NUM_DOCS), scan), null,
+      AndDocIdSet filter = new AndDocIdSet(List.of(BitmapDocIdSet.create(candidates), scan), null,
           AndRestrictionPushdown.streaming(MAX_DOCS_PER_BLOCK));
       DocIdSetOperator operator = new DocIdSetOperator(new FixedFilterOperator(filter), MAX_DOCS_PER_BLOCK);
 
@@ -104,7 +104,7 @@ public class DocIdSetOperatorScanCostTest {
     MutableRoaringBitmap candidates = new MutableRoaringBitmap();
     candidates.add(0L, NUM_DOCS);
     CountingScanDocIdSet scan = new CountingScanDocIdSet(MAX_DOCS_PER_BLOCK);
-    AndDocIdSet filter = new AndDocIdSet(List.of(BitmapDocIdSet.create(candidates, NUM_DOCS), scan), null,
+    AndDocIdSet filter = new AndDocIdSet(List.of(BitmapDocIdSet.create(candidates), scan), null,
         AndRestrictionPushdown.streaming(MAX_DOCS_PER_BLOCK));
     try (MockedStatic<QueryKillingManager> killingManager = mockStatic(QueryKillingManager.class);
         QueryThreadContext ignored = QueryThreadContext.openForSseTest();
@@ -135,7 +135,7 @@ public class DocIdSetOperatorScanCostTest {
       MutableRoaringBitmap candidates = new MutableRoaringBitmap();
       candidates.add(0L, NUM_DOCS);
       CountingScanDocIdSet scan = new CountingScanDocIdSet(NUM_DOCS);
-      AndDocIdSet filter = new AndDocIdSet(List.of(BitmapDocIdSet.create(candidates, NUM_DOCS), scan), null,
+      AndDocIdSet filter = new AndDocIdSet(List.of(BitmapDocIdSet.create(candidates), scan), null,
           AndRestrictionPushdown.streaming(MAX_DOCS_PER_BLOCK));
       DocIdSetOperator operator = new DocIdSetOperator(new FixedFilterOperator(filter), MAX_DOCS_PER_BLOCK);
 

@@ -107,7 +107,7 @@ public class ExactVectorScanFilterOperator extends BaseFilterOperator {
     if (_matches == null) {
       _matches = computeExactTopK();
     }
-    return BitmapDocIdSet.create(_matches, _numDocs);
+    return BitmapDocIdSet.create(_matches);
   }
 
   @Override
@@ -242,13 +242,7 @@ public class ExactVectorScanFilterOperator extends BaseFilterOperator {
       } else {
         IntIterator iterator = allowedDocIds.getIntIterator();
         while (iterator.hasNext()) {
-          int docId = iterator.next();
-          // Query planning can race with later segment changes. Never read beyond the numDocs watermark captured by
-          // FilterPlanNode, even if a supplied bitmap contains larger document IDs.
-          if (docId < 0 || docId >= numDocs) {
-            break;
-          }
-          scoreDocument(rawReader, context, docId, queryVector, topK, distanceFunction, distanceThreshold,
+          scoreDocument(rawReader, context, iterator.next(), queryVector, topK, distanceFunction, distanceThreshold,
               maxHeap, result);
         }
       }
