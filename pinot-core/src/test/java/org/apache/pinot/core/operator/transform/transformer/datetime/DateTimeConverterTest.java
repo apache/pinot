@@ -168,6 +168,21 @@ public class DateTimeConverterTest {
           "1:MILLISECONDS:EPOCH", "1:MILLISECONDS:EPOCH", "2:HOURS", "America/New_York", input, expected
       });
     }
+    {
+      // Test 1 hour buckets on the day when the clock moves from 02:00 back to 01:30 on Lord Howe Island. The second
+      // 01:30 belongs to the bucket that started at the only 01:00.
+      long[] input = {
+          1743865200000L /* 20250406T01:30:00+10:30 */, 1743866100000L /* 20250406T01:45:00+10:30 */,
+          1743867900000L /* 20250406T02:15:00+10:30 */
+      };
+      long[] expected = {
+          1743861600000L /* 20250406T01:00:00+11:00 */, 1743861600000L /* 20250406T01:00:00+11:00 */,
+          1743867000000L /* 20250406T02:00:00+10:30 */
+      };
+      entries.add(new Object[]{
+          "1:MILLISECONDS:EPOCH", "1:MILLISECONDS:EPOCH", "1:HOURS", "Australia/Lord_Howe", input, expected
+      });
+    }
 
     /*************** Epoch to SDF ***************/
     {
