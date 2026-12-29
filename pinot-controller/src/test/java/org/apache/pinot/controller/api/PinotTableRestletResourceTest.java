@@ -21,7 +21,11 @@ package org.apache.pinot.controller.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.Lists;
+import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -39,6 +43,7 @@ import org.apache.pinot.client.admin.TableAdminClient;
 import org.apache.pinot.client.admin.TaskAdminClient;
 import org.apache.pinot.client.admin.ZookeeperAdminClient;
 import org.apache.pinot.common.restlet.resources.RebalanceResult;
+import org.apache.pinot.controller.api.resources.CopyTablePayload;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.controller.helix.core.minion.ClusterInfoAccessor;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
@@ -61,6 +66,7 @@ import org.apache.pinot.spi.config.table.assignment.InstanceTagPoolConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -77,6 +83,8 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
@@ -1458,6 +1466,46 @@ public class PinotTableRestletResourceTest extends ControllerTest {
     // Delete table - should succeed even with null task config
     String deleteResponse = deleteTable(tableName);
     assertEquals(deleteResponse, "{\"status\":\"Tables: [" + tableName + "_OFFLINE] deleted\"}");
+  }
+
+  @Test
+  public void testCopyTableRejectsSchemaGroovyWhenDisabled()
+      throws Exception {
+    String tableName = "copyGroovySchemaTable";
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(tableName)
+        .addSingleValueDimension("answer", DataType.INT)
+        .addDateTime("timeColumn", DataType.INT, "1:DAYS:EPOCH", "1:DAYS")
+        .build();
+    schema.getFieldSpecFor("answer").setTransformFunction("Groovy({6 * 7})");
+    Map<String, String> sourceResponses = Map.of(
+        "/tables/" + tableName + "/schema", schema.toSingleLineJsonString(),
+        "/tables/" + tableName, JsonUtils.newObjectNode()
+            .set("REALTIME", getRealtimeTableBuilder(tableName).build().toJsonNode()).toString(),
+        "/tables/" + tableName + "/consumerWatermarks", "{\"watermarks\":[]}");
+    HttpServer sourceController = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    sourceController.createContext("/", exchange -> {
+      byte[] body = sourceResponses.get(exchange.getRequestURI().getPath()).getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(200, body.length);
+      exchange.getResponseBody().write(body);
+      exchange.close();
+    });
+    sourceController.start();
+    try {
+      String payload = JsonUtils.objectToString(
+          new CopyTablePayload("http://localhost:" + sourceController.getAddress().getPort(), null, "DefaultTenant",
+              "DefaultTenant", null));
+      String copyUrl = DEFAULT_INSTANCE.getControllerBaseApiUrl() + "/tables/" + tableName + "/copy";
+      assertThat(ControllerTest.sendPostRequest(copyUrl + "?dryRun=true", payload)).contains("Dry run");
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+      for (boolean dryRun : new boolean[]{true, false}) {
+        assertThatThrownBy(() -> ControllerTest.sendPostRequest(copyUrl + "?dryRun=" + dryRun, payload))
+            .hasMessageContaining("Invalid copied table config");
+      }
+      assertThat(DEFAULT_INSTANCE.getHelixResourceManager().getSchema(tableName)).isNull();
+    } finally {
+      sourceController.stop(0);
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+    }
   }
 
   @AfterMethod

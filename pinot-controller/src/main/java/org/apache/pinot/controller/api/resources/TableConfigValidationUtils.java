@@ -68,7 +68,8 @@ public final class TableConfigValidationUtils {
   public static final String VALIDATION_TYPES_TO_SKIP_DESCRIPTION =
       "Comma separated list of validation type(s) to skip. Supported types: "
           + "(ALL|TASK|UPSERT|DEDUP|INSTANCE_ASSIGNMENT|TENANT|MINION_INSTANCES). TENANT and MINION_INSTANCES apply "
-          + "only to validating and tuning table configs, as creating or updating a table always validates them";
+          + "only to validating and tuning table configs, as creating or updating a table always validates them. "
+          + "Disabled ingestion Groovy is always rejected";
 
   /// Parses the `validationTypesToSkip` request parameter, rejecting an unknown validation type as a bad request.
   /// Returns `null` when the parameter is not set or blank.

@@ -54,6 +54,7 @@ import org.apache.pinot.common.utils.config.TagNameUtils;
 import org.apache.pinot.segment.local.aggregator.ValueAggregator;
 import org.apache.pinot.segment.local.aggregator.ValueAggregatorFactory;
 import org.apache.pinot.segment.local.recordtransformer.SchemaConformingTransformer;
+import org.apache.pinot.segment.local.recordtransformer.enricher.function.CustomFunctionEnricherFactory;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.startree.StarTreeBuilderUtils;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
@@ -66,6 +67,7 @@ import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextMetadata;
 import org.apache.pinot.segment.spi.index.startree.AggregationFunctionColumnPair;
 import org.apache.pinot.spi.annotations.FunctionVolatility;
+import org.apache.pinot.spi.config.ConfigUtils;
 import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
 import org.apache.pinot.spi.config.table.DedupConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
@@ -179,7 +181,10 @@ public final class TableConfigUtils {
   /// 5. Field Config List
   /// 6. Instance pool and replica group, if enabled
   ///
-  /// The validation types in `skipTypes` are skipped, or none when it is `null`, see [ValidationType].
+  /// The validation types in `skipTypes` are skipped, or none when it is `null`, see [ValidationType]. While ingestion
+  /// Groovy is disabled, a Groovy expression is rejected whatever is skipped, also when a `${name:default}` template
+  /// holds it. No other template is resolved, because callers may pass a config that was resolved when it was read, in
+  /// which an escaped `$${name}` already reads as `${name}`.
   ///
   /// TODO: Add more validations for each section (e.g. validate conditions are met for aggregateMetrics)
   public static void validate(TableConfig tableConfig, Schema schema, @Nullable EnumSet<ValidationType> skipTypes) {
@@ -202,10 +207,65 @@ public final class TableConfigUtils {
     }
   }
 
+  private static void rejectDisabledGroovy(TableConfig tableConfig) {
+    if (!_disableGroovy) {
+      return;
+    }
+    IngestionConfig ingestionConfig = tableConfig.getIngestionConfig();
+    if (ingestionConfig != null) {
+      FilterConfig filterConfig = ingestionConfig.getFilterConfig();
+      if (filterConfig != null && isGroovy(filterConfig.getFilterFunction())) {
+        throw new IllegalStateException(
+            "Groovy filter functions are disabled for table config. Found '" + filterConfig.getFilterFunction() + "'");
+      }
+      rejectGroovyTransforms(ingestionConfig.getTransformConfigs(),
+          "Groovy transform functions are disabled for table config. Found '%s' for column '%s'");
+      if (ingestionConfig.getEnrichmentConfigs() != null) {
+        ingestionConfig.getEnrichmentConfigs().forEach(TableConfigUtils::rejectGroovyEnrichment);
+      }
+    }
+    UpsertConfig upsertConfig = tableConfig.getUpsertConfig();
+    if (upsertConfig != null) {
+      rejectGroovyTransforms(upsertConfig.getPostPartialUpsertTransformConfigs(),
+          "Groovy transform functions are disabled. Found '%s' for column '%s' in postPartialUpsertTransformConfigs");
+    }
+  }
+
+  private static void rejectGroovyTransforms(@Nullable List<TransformConfig> transformConfigs, String errorFormat) {
+    if (transformConfigs == null) {
+      return;
+    }
+    for (TransformConfig transformConfig : transformConfigs) {
+      Preconditions.checkState(!isGroovy(transformConfig.getTransformFunction()), errorFormat,
+          transformConfig.getTransformFunction(), transformConfig.getColumnName());
+    }
+  }
+
+  private static void rejectGroovyEnrichment(EnrichmentConfig enrichmentConfig) {
+    JsonNode properties = enrichmentConfig.getProperties();
+    String enricherType = resolveTemplate(enrichmentConfig.getEnricherType());
+    if (properties == null || !CustomFunctionEnricherFactory.TYPE.equals(enricherType)) {
+      return;
+    }
+    for (JsonNode function : properties.path("fieldToFunctionMap")) {
+      Preconditions.checkArgument(!isGroovy(function.textValue()), "Groovy expression is not allowed for enrichment");
+    }
+  }
+
+  private static boolean isGroovy(@Nullable String expression) {
+    return expression != null && FunctionEvaluatorFactory.isGroovyExpression(resolveTemplate(expression));
+  }
+
+  private static String resolveTemplate(String value) {
+    return ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(new FilterConfig(value)).getFilterFunction();
+  }
+
   private static void validateEffectiveTableConfig(TableConfig tableConfig, Schema schema,
       @Nullable EnumSet<ValidationType> skipTypes, @Nullable TableConfig existingTableConfig) {
     // Sanitize the table config before validation
     sanitize(tableConfig);
+
+    rejectDisabledGroovy(tableConfig);
 
     if (ValidationType.ALL.isSkipped(skipTypes)) {
       return;
@@ -2582,7 +2642,7 @@ public final class TableConfigUtils {
   /// Validation types that can be skipped through the `validationTypesToSkip` parameter. A type is skipped when the
   /// types to skip contain it or `ALL`, see [#isSkipped].
   public enum ValidationType {
-    /// Every type below, and the whole table config validation in [TableConfigUtils#validate]
+    /// Every type below, and the table config validation in [TableConfigUtils#validate] except its Groovy policy check
     ALL,
     /// Validation of the task configs
     TASK,

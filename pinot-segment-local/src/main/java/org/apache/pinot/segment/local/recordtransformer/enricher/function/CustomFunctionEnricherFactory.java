@@ -30,7 +30,7 @@ import org.apache.pinot.spi.utils.JsonUtils;
 
 @AutoService(RecordEnricherFactory.class)
 public class CustomFunctionEnricherFactory implements RecordEnricherFactory {
-  private static final String TYPE = "generateColumn";
+  public static final String TYPE = "generateColumn";
 
   @Override
   public String getEnricherType() {
