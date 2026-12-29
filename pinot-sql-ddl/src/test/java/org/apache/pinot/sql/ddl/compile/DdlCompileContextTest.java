@@ -45,7 +45,7 @@ public class DdlCompileContextTest {
     DdlCompilationException ex = assertThatExceptionOfType(DdlCompilationException.class)
         .isThrownBy(() -> DdlCompiler.compile("DROP TABLE foo", null))
         .actual();
-    org.assertj.core.api.Assertions.assertThat(ex.getMessage())
+    assertThat(ex.getMessage())
         .contains("DdlCompileContext must not be null")
         .contains("DdlCompileContext.STATELESS");
   }
