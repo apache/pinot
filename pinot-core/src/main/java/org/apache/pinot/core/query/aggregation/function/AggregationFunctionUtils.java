@@ -189,6 +189,21 @@ public class AggregationFunctionUtils {
     return false;
   }
 
+  /// Returns whether any of the functions has a text filter argument that calls Groovy. Such filters require
+  /// `disableGroovy` to be `false` in the query config of the queried table.
+  public static boolean hasGroovyInTextFilters(@Nullable AggregationFunction[] aggregationFunctions) {
+    if (aggregationFunctions == null) {
+      return false;
+    }
+    for (AggregationFunction aggregationFunction : aggregationFunctions) {
+      if (aggregationFunction instanceof DistinctCountThetaSketchAggregationFunction thetaSketchFunction
+          && thetaSketchFunction.hasGroovyInTextFilters()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Creates a map from expression required by the [AggregationFunction] to [BlockValSet] fetched from the
   /// [ValueBlock].
   public static Map<ExpressionContext, BlockValSet> getBlockValSetMap(AggregationFunction aggregationFunction,

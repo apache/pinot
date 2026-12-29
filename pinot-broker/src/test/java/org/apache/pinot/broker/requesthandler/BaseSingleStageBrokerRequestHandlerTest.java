@@ -133,6 +133,7 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -569,6 +570,12 @@ public class BaseSingleStageBrokerRequestHandlerTest {
 
   private BaseSingleStageBrokerRequestHandler createHybridHandlerWithTimeBoundary(
       AtomicReference<TableRouteInfo> capturedRouteInfo, PinotConfiguration config) {
+    return createHybridHandlerWithTimeBoundary(capturedRouteInfo, config, null, null);
+  }
+
+  private BaseSingleStageBrokerRequestHandler createHybridHandlerWithTimeBoundary(
+      AtomicReference<TableRouteInfo> capturedRouteInfo, PinotConfiguration config,
+      @Nullable QueryConfig offlineQueryConfig, @Nullable QueryConfig realtimeQueryConfig) {
     String offlineTableName = "myTable_OFFLINE";
     String realtimeTableName = "myTable_REALTIME";
 
@@ -587,6 +594,8 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     TenantConfig tenant = new TenantConfig("tier_BROKER", "tier_SERVER", null);
     when(offlineTableCfg.getTenantConfig()).thenReturn(tenant);
     when(realtimeTableCfg.getTenantConfig()).thenReturn(tenant);
+    when(offlineTableCfg.getQueryConfig()).thenReturn(offlineQueryConfig);
+    when(realtimeTableCfg.getQueryConfig()).thenReturn(realtimeQueryConfig);
     when(tableCache.getTableConfig(offlineTableName)).thenReturn(offlineTableCfg);
     when(tableCache.getTableConfig(realtimeTableName)).thenReturn(realtimeTableCfg);
 
@@ -795,6 +804,41 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       verify(routingManager, never()).getRoutingTable(any(), anyLong());
     } finally {
       handler.shutDown();
+    }
+  }
+
+  @DataProvider
+  public Object[][] hybridGroovyTextFilterSettings() {
+    String groovy = "GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'') = 42";
+    String plain = "created_15min > 0";
+    // Offline and realtime 'disableGroovy', text filter, and the table that refuses the query
+    return new Object[][]{
+        {false, null, groovy, "myTable_REALTIME"},
+        {false, true, groovy, "myTable_REALTIME"},
+        {null, false, groovy, "myTable_OFFLINE"},
+        {false, false, groovy, null},
+        {false, null, plain, null}
+    };
+  }
+
+  @Test(dataProvider = "hybridGroovyTextFilterSettings")
+  public void testHybridTableNeedsSameGroovyTextFilterSetting(@Nullable Boolean offlineDisableGroovy,
+      @Nullable Boolean realtimeDisableGroovy, String textFilter, @Nullable String refusingTable)
+      throws Exception {
+    AtomicReference<TableRouteInfo> capturedRouteInfo = new AtomicReference<>();
+    BaseSingleStageBrokerRequestHandler handler =
+        createHybridHandlerWithTimeBoundary(capturedRouteInfo, new PinotConfiguration(),
+            new QueryConfig(null, offlineDisableGroovy, null, null, null, null),
+            new QueryConfig(null, realtimeDisableGroovy, null, null, null, null));
+    BrokerResponseNative response = handleRequest(handler,
+        "SELECT DISTINCT_COUNT_THETA_SKETCH(created_15min, '', '" + textFilter + "', '$1') FROM myTable", null);
+    if (refusingTable == null) {
+      assertThat(response.getExceptions()).isEmpty();
+      assertThat(capturedRouteInfo.get()).isNotNull();
+    } else {
+      assertSingleException(response, QueryErrorCode.QUERY_VALIDATION, refusingTable);
+      assertThat(response.getResultTable()).isNull();
+      assertThat(capturedRouteInfo.get()).isNull();
     }
   }
 

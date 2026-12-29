@@ -89,7 +89,7 @@ public class RlsFiltersRewriter implements QueryRewriter {
     if (function == null) {
       return;
     }
-    if (function.getOperator().equalsIgnoreCase("groovy")) {
+    if (RequestUtils.isGroovyFunction(function.getOperator())) {
       throw new IllegalArgumentException("Groovy transform functions are disabled for row filters");
     }
     for (Expression operand : function.getOperands()) {

@@ -21,11 +21,14 @@ package org.apache.pinot.integration.tests;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 import org.apache.helix.model.ExternalView;
 import org.apache.helix.model.IdealState;
 import org.apache.pinot.broker.broker.helix.BaseBrokerStarter;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.integration.tests.SharedHybridClusterIntegrationTestSuite.HybridScenarioLease;
+import org.apache.pinot.spi.config.table.QueryConfig;
+import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.exception.QueryErrorCode;
@@ -39,6 +42,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.fail;
@@ -344,6 +348,48 @@ public class HybridClusterIntegrationTest extends SharedHybridClusterIntegration
     // dropResults=true - resultTable must be in the response (it is a query plan)
     jsonNode = postQueryWithOptions(query, "dropResults=true");
     Assert.assertTrue(jsonNode.has(resultTag));
+  }
+
+  @Test(dataProvider = "useBothQueryEngines")
+  public void testGroovyInTextFilterNeedsBothTablesOptIn(boolean useMultiStageQueryEngine)
+      throws Exception {
+    setUseMultiStageQueryEngine(useMultiStageQueryEngine);
+    String aggregation = "SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum, '', "
+        + "'GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'') = 42', '$1') FROM ";
+    String hybridQuery = aggregation + getTableName();
+    String offlineQuery = aggregation + TableNameBuilder.OFFLINE.tableNameWithType(getTableName());
+    String realtimeQuery = aggregation + TableNameBuilder.REALTIME.tableNameWithType(getTableName());
+    JsonNode expectedRows = postQuery("SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum) FROM " + getTableName())
+        .get("resultTable").get("rows");
+    // Both tables allow Groovy in this cluster
+    assertThat(postQuery(hybridQuery).get("resultTable").get("rows")).isEqualTo(expectedRows);
+
+    TableConfig realtimeTableConfig = getRealtimeTableConfig();
+    QueryConfig queryConfig = realtimeTableConfig.getQueryConfig();
+    try {
+      updateQueryConfig(realtimeTableConfig, null);
+      TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(realtimeQuery)), 100L, 60_000L,
+          "Realtime table config change did not refuse Groovy in the text filter", null);
+      assertThat(postQuery(offlineQuery).get("exceptions")).isEmpty();
+      TestUtils.waitForCondition(() -> isRefusedWithoutRows(postQuery(hybridQuery)), 100L, 60_000L,
+          "Hybrid query was not refused although only the offline table allows Groovy", null);
+    } finally {
+      updateQueryConfig(realtimeTableConfig, queryConfig);
+    }
+    TestUtils.waitForCondition(() -> postQuery(hybridQuery).get("exceptions").isEmpty(), 100L, 60_000L,
+        "Hybrid query kept failing after both tables allowed Groovy", null);
+    assertThat(postQuery(hybridQuery).get("resultTable").get("rows")).isEqualTo(expectedRows);
+  }
+
+  private static boolean isRefusedWithoutRows(JsonNode response) {
+    return response.get("exceptions").toString().contains("Groovy is not allowed in the text filters")
+        && !response.has("resultTable") && response.get("numRowsResultSet").asInt() == 0;
+  }
+
+  private void updateQueryConfig(TableConfig tableConfig, @Nullable QueryConfig queryConfig)
+      throws Exception {
+    tableConfig.setQueryConfig(queryConfig);
+    updateTableConfig(tableConfig);
   }
 
   @Test(dataProvider = "useBothQueryEngines")

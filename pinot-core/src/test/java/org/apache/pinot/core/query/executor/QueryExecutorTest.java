@@ -638,6 +638,13 @@ public class QueryExecutorTest {
         OFFLINE_TABLE_NAME);
   }
 
+  @Test
+  public void testGroovyInBothSketchColumnAndTextFilterNeedsTableOptIn() {
+    String groovy = groovyCall("GROOVY");
+    assertGroovyTextFilterRefused(execute("SELECT DISTINCT_COUNT_THETA_SKETCH(" + groovy + ", '', '"
+        + groovy.replace("'", "''") + " = 42', '$1') FROM " + OFFLINE_TABLE_NAME), OFFLINE_TABLE_NAME);
+  }
+
   /// A server that has not set up the table has no table config to read and no segment to query.
   @Test
   public void testGroovyTextFilterOnTableNotOnServer() {
@@ -645,7 +652,9 @@ public class QueryExecutorTest {
         thetaSketchQuery("DISTINCT_COUNT_THETA_SKETCH", groovyCall("GROOVY") + " = 42", "otherTable_OFFLINE"), null);
     instanceRequest.setSearchSegments(List.of());
     instanceRequest.setOptionalSegments(List.of("newSegment"));
-    assertThat(execute(instanceRequest).getExceptions()).isEmpty();
+    InstanceResponseBlock response = execute(instanceRequest);
+    assertThat(response.getExceptions()).isEmpty();
+    assertThat(thetaEstimate(response)).isZero();
   }
 
   @Test

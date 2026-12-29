@@ -93,6 +93,7 @@ import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.common.utils.request.RequestUtils.CrossTableFunction;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.core.query.reduce.BaseGapfillProcessor;
 import org.apache.pinot.core.query.reduce.GapfillProcessorFactory;
@@ -973,6 +974,17 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     // calculation was successful or not.
     offlineBrokerRequest = routeInfo.getOfflineBrokerRequest();
     realtimeBrokerRequest = routeInfo.getRealtimeBrokerRequest();
+
+    if (offlineBrokerRequest != null && realtimeBrokerRequest != null) {
+      try {
+        validateHybridGroovyTextFilters(offlineBrokerRequest, offlineTableQueryConfig, realtimeBrokerRequest,
+            realtimeTableQueryConfig);
+      } catch (Exception e) {
+        requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
+        _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
+        return new BrokerResponseNative(QueryErrorCode.QUERY_VALIDATION, e.getMessage());
+      }
+    }
 
     List<QueryProcessingException> errorMsgs = new ArrayList<>();
 
@@ -2382,7 +2394,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     if (function == null) {
       return;
     }
-    if (function.getOperator().equals("groovy")) {
+    if (RequestUtils.isGroovyFunction(function.getOperator())) {
       if (policy._disabledReason != null) {
         throw new BadQueryRequestException(policy._disabledReason);
       }
@@ -2394,6 +2406,29 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     for (Expression operandExpression : function.getOperands()) {
       validateGroovyScript(operandExpression, policy, subqueries);
     }
+  }
+
+  /// Rejects Groovy in aggregation text filters when only one side of a hybrid query allows it. The servers of the
+  /// other side would refuse the query, and the response would be partial. The servers apply the setting in all other
+  /// cases.
+  private static void validateHybridGroovyTextFilters(BrokerRequest offlineBrokerRequest,
+      @Nullable QueryConfig offlineQueryConfig, BrokerRequest realtimeBrokerRequest,
+      @Nullable QueryConfig realtimeQueryConfig) {
+    boolean offlineAllowsGroovy = allowsGroovyInTextFilters(offlineQueryConfig);
+    if (offlineAllowsGroovy == allowsGroovyInTextFilters(realtimeQueryConfig)) {
+      return;
+    }
+    PinotQuery refusedQuery = (offlineAllowsGroovy ? realtimeBrokerRequest : offlineBrokerRequest).getPinotQuery();
+    QueryContext queryContext = QueryContextConverterUtils.getQueryContext(refusedQuery);
+    if (AggregationFunctionUtils.hasGroovyInTextFilters(queryContext.getAggregationFunctions())) {
+      throw new BadQueryRequestException(
+          "Groovy is not allowed in the text filters of aggregations on table: " + queryContext.getTableName()
+              + " because its query config does not set 'disableGroovy' to false");
+    }
+  }
+
+  private static boolean allowsGroovyInTextFilters(@Nullable QueryConfig queryConfig) {
+    return queryConfig != null && Boolean.FALSE.equals(queryConfig.getDisableGroovy());
   }
 
   private static void groovySecureAnalysis(Function function) {
