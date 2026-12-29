@@ -26,12 +26,8 @@ import org.apache.pinot.spi.data.DateTimeFieldSpec;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 
 
 /// End-to-end compiler tests for `CREATE MATERIALIZED VIEW` → `(Schema, OFFLINE TableConfig)`.
@@ -51,17 +47,17 @@ public class DdlCompilerMaterializedViewTest {
             + " REFRESH EVERY 1 DAY"
             + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
             + " AS SELECT ts, carrier FROM src");
-    assertEquals(c.getOperation(), DdlOperation.CREATE_MATERIALIZED_VIEW);
-    assertEquals(c.getTableConfig().getTableType(), TableType.OFFLINE);
-    assertEquals(c.getTableConfig().getTableName(), "mv_OFFLINE");
-    assertEquals(c.getSchema().getSchemaName(), "mv");
+    assertThat(c.getOperation()).isEqualTo(DdlOperation.CREATE_MATERIALIZED_VIEW);
+    assertThat(c.getTableConfig().getTableType()).isEqualTo(TableType.OFFLINE);
+    assertThat(c.getTableConfig().getTableName()).isEqualTo("mv_OFFLINE");
+    assertThat(c.getSchema().getSchemaName()).isEqualTo("mv");
 
     Map<String, String> mv = materializedViewTaskConfig(c.getTableConfig());
-    assertEquals(mv.get(MaterializedViewTask.DEFINED_SQL_KEY), "SELECT ts, carrier FROM src");
-    assertEquals(mv.get(MaterializedViewPropertyRouter.SCHEDULE_KEY), "0 0 0 * * ?");
-    assertEquals(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY), "1d");
-    assertEquals(c.getTableConfig().getValidationConfig().getTimeColumnName(), "ts");
-    assertTrue(c.getSchema().getFieldSpecFor("ts") instanceof DateTimeFieldSpec);
+    assertThat(mv.get(MaterializedViewTask.DEFINED_SQL_KEY)).isEqualTo("SELECT ts, carrier FROM src");
+    assertThat(mv.get(MaterializedViewPropertyRouter.SCHEDULE_KEY)).isEqualTo("0 0 0 * * ?");
+    assertThat(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY)).isEqualTo("1d");
+    assertThat(c.getTableConfig().getValidationConfig().getTimeColumnName()).isEqualTo("ts");
+    assertThat(c.getSchema().getFieldSpecFor("ts") instanceof DateTimeFieldSpec).isTrue();
   }
 
   /// Omitting REFRESH entirely must elide the per-table schedule. Without this contract a
@@ -80,11 +76,12 @@ public class DdlCompilerMaterializedViewTest {
     Map<String, String> mv = materializedViewTaskConfig(c.getTableConfig());
     // `definedSQL` must still be present — the AS clause is independent of REFRESH. Same for
     // the unrelated `bucketTimePeriod`, which is owned by the PROPERTIES path.
-    assertEquals(mv.get(MaterializedViewTask.DEFINED_SQL_KEY), "SELECT ts, carrier FROM src");
-    assertEquals(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY), "1d");
-    assertFalse(mv.containsKey(MaterializedViewPropertyRouter.SCHEDULE_KEY),
-        "Without REFRESH the schedule key must not appear; PinotTaskManager falls back to "
-            + "the cluster-wide MV task cron when the key is absent. Found: " + mv);
+    assertThat(mv.get(MaterializedViewTask.DEFINED_SQL_KEY)).isEqualTo("SELECT ts, carrier FROM src");
+    assertThat(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY)).isEqualTo("1d");
+    assertThat(mv.containsKey(MaterializedViewPropertyRouter.SCHEDULE_KEY))
+        .as("Without REFRESH the schedule key must not appear; PinotTaskManager falls back to "
+            + "the cluster-wide MV task cron when the key is absent. Found: " + mv)
+        .isFalse();
   }
 
   @Test
@@ -96,9 +93,9 @@ public class DdlCompilerMaterializedViewTest {
             + " REFRESH EVERY 1 DAY"
             + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
             + " AS SELECT ts FROM src");
-    assertEquals(c.getDatabaseName(), "analytics");
-    assertEquals(c.getTableConfig().getTableName(), "analytics.mv_OFFLINE");
-    assertEquals(c.getSchema().getSchemaName(), "mv");
+    assertThat(c.getDatabaseName()).isEqualTo("analytics");
+    assertThat(c.getTableConfig().getTableName()).isEqualTo("analytics.mv_OFFLINE");
+    assertThat(c.getSchema().getSchemaName()).isEqualTo("mv");
   }
 
   @Test
@@ -110,7 +107,7 @@ public class DdlCompilerMaterializedViewTest {
             + " REFRESH EVERY 1 DAY"
             + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
             + " AS SELECT ts FROM src");
-    assertTrue(c.isIfNotExists());
+    assertThat(c.isIfNotExists()).isTrue();
   }
 
   // -------------------------------------------------------------------------------------------
@@ -124,36 +121,39 @@ public class DdlCompilerMaterializedViewTest {
 
   @Test
   public void everySixtyMinutesRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> MaterializedViewPropertyRouter.periodToCron("60m"));
-    assertTrue(e.getMessage().contains("exceeds 59 minutes"),
-        "Expected hint to use '1h', got: " + e.getMessage());
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> MaterializedViewPropertyRouter.periodToCron("60m"))
+        .actual();
+    assertThat(e.getMessage().contains("exceeds 59 minutes")).as("Expected hint to use '1h', got: " + e.getMessage())
+        .isTrue();
   }
 
   @Test
   public void everyTwentyFourHoursRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> MaterializedViewPropertyRouter.periodToCron("24h"));
-    assertTrue(e.getMessage().contains("exceeds 23 hours"));
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> MaterializedViewPropertyRouter.periodToCron("24h"))
+        .actual();
+    assertThat(e.getMessage().contains("exceeds 23 hours")).isTrue();
   }
 
   @Test
   public void everyTwentyNineDaysRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> MaterializedViewPropertyRouter.periodToCron("29d"));
-    assertTrue(e.getMessage().contains("28 days"));
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> MaterializedViewPropertyRouter.periodToCron("29d"))
+        .actual();
+    assertThat(e.getMessage().contains("28 days")).isTrue();
   }
 
   @Test
   public void everyZeroRejected() {
-    expectThrows(DdlCompilationException.class,
-        () -> MaterializedViewPropertyRouter.periodToCron("0d"));
+    assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> MaterializedViewPropertyRouter.periodToCron("0d"));
   }
 
   @Test
   public void everyUnknownUnitRejected() {
-    expectThrows(DdlCompilationException.class,
-        () -> MaterializedViewPropertyRouter.periodToCron("1y"));
+    assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> MaterializedViewPropertyRouter.periodToCron("1y"));
   }
 
   @Test
@@ -166,8 +166,9 @@ public class DdlCompilerMaterializedViewTest {
             + " REFRESH EVERY 15 MINUTES"
             + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '15m')"
             + " AS SELECT ts FROM src");
-    assertEquals(materializedViewTaskConfig(c.getTableConfig())
-        .get(MaterializedViewPropertyRouter.SCHEDULE_KEY), "0 0/15 * * * ?");
+    assertThat(materializedViewTaskConfig(c.getTableConfig())
+            .get(MaterializedViewPropertyRouter.SCHEDULE_KEY))
+        .isEqualTo("0 0/15 * * * ?");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -192,12 +193,12 @@ public class DdlCompilerMaterializedViewTest {
             + " )"
             + " AS SELECT ts FROM src");
     Map<String, String> mv = materializedViewTaskConfig(c.getTableConfig());
-    assertEquals(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY), "1d");
-    assertEquals(mv.get(MaterializedViewTask.BUFFER_TIME_PERIOD_KEY), "2h");
-    assertEquals(mv.get(MaterializedViewTask.MAX_NUM_RECORDS_PER_SEGMENT_KEY), "500000");
-    assertEquals(mv.get(MaterializedViewTask.MAX_TASKS_PER_BATCH_KEY), "8");
-    assertEquals(mv.get(MaterializedViewTask.TASK_MODE_KEY), "APPEND");
-    assertEquals(mv.get(MaterializedViewTask.STALENESS_THRESHOLD_MS_KEY), "60000");
+    assertThat(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY)).isEqualTo("1d");
+    assertThat(mv.get(MaterializedViewTask.BUFFER_TIME_PERIOD_KEY)).isEqualTo("2h");
+    assertThat(mv.get(MaterializedViewTask.MAX_NUM_RECORDS_PER_SEGMENT_KEY)).isEqualTo("500000");
+    assertThat(mv.get(MaterializedViewTask.MAX_TASKS_PER_BATCH_KEY)).isEqualTo("8");
+    assertThat(mv.get(MaterializedViewTask.TASK_MODE_KEY)).isEqualTo("APPEND");
+    assertThat(mv.get(MaterializedViewTask.STALENESS_THRESHOLD_MS_KEY)).isEqualTo("60000");
   }
 
   @Test
@@ -213,8 +214,8 @@ public class DdlCompilerMaterializedViewTest {
             + "   'maxtasksperbatch' = '4')"
             + " AS SELECT ts FROM src");
     Map<String, String> mv = materializedViewTaskConfig(c.getTableConfig());
-    assertEquals(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY), "1d");
-    assertEquals(mv.get(MaterializedViewTask.MAX_TASKS_PER_BATCH_KEY), "4");
+    assertThat(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY)).isEqualTo("1d");
+    assertThat(mv.get(MaterializedViewTask.MAX_TASKS_PER_BATCH_KEY)).isEqualTo("4");
   }
 
   @Test
@@ -231,7 +232,7 @@ public class DdlCompilerMaterializedViewTest {
             + "   'task.MaterializedViewTask.BUCKETTIMEPERIOD' = '1d')"
             + " AS SELECT ts FROM src");
     Map<String, String> mv = materializedViewTaskConfig(c.getTableConfig());
-    assertEquals(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY), "1d");
+    assertThat(mv.get(MaterializedViewTask.BUCKET_TIME_PERIOD_KEY)).isEqualTo("1d");
   }
 
   @Test
@@ -244,7 +245,7 @@ public class DdlCompilerMaterializedViewTest {
             + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d',"
             + "   'task.MaterializedViewTask.someExperimentalKnob' = 'on')"
             + " AS SELECT ts FROM src");
-    assertEquals(materializedViewTaskConfig(c.getTableConfig()).get("someExperimentalKnob"), "on");
+    assertThat(materializedViewTaskConfig(c.getTableConfig()).get("someExperimentalKnob")).isEqualTo("on");
   }
 
   @Test
@@ -259,8 +260,8 @@ public class DdlCompilerMaterializedViewTest {
             + " AS SELECT ts FROM src");
     Map<String, String> other = c.getTableConfig().getTaskConfig()
         .getConfigsForTaskType("SegmentGenerationAndPushTask");
-    assertNotNull(other);
-    assertEquals(other.get("foo"), "bar");
+    assertThat(other).isNotNull();
+    assertThat(other.get("foo")).isEqualTo("bar");
   }
 
   @Test
@@ -273,9 +274,9 @@ public class DdlCompilerMaterializedViewTest {
             + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d',"
             + "   'org.example.tag' = 'experimental')"
             + " AS SELECT ts FROM src");
-    assertNotNull(c.getTableConfig().getCustomConfig());
-    assertEquals(c.getTableConfig().getCustomConfig().getCustomConfigs().get("org.example.tag"),
-        "experimental");
+    assertThat(c.getTableConfig().getCustomConfig()).isNotNull();
+    assertThat(c.getTableConfig().getCustomConfig().getCustomConfigs().get("org.example.tag"))
+        .isEqualTo("experimental");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -284,58 +285,62 @@ public class DdlCompilerMaterializedViewTest {
 
   @Test
   public void streamPropertyOnMvRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d',"
                 + "   'stream.kafka.topic.name' = 't')"
-                + " AS SELECT ts FROM src"));
-    assertTrue(e.getMessage().contains("REALTIME-only"), e.getMessage());
+                + " AS SELECT ts FROM src"))
+        .actual();
+    assertThat(e.getMessage().contains("REALTIME-only")).as(e.getMessage()).isTrue();
   }
 
   @Test
   public void scheduleInPropertiesConflictsWithRefreshEvery() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d',"
                 + "   'schedule' = '0 0 * * * ?')"
-                + " AS SELECT ts FROM src"));
-    assertTrue(e.getMessage().contains("reserved"), e.getMessage());
+                + " AS SELECT ts FROM src"))
+        .actual();
+    assertThat(e.getMessage().contains("reserved")).as(e.getMessage()).isTrue();
   }
 
   @Test
   public void definedSqlInPropertiesConflictsWithAsQuery() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d',"
                 + "   'definedSQL' = 'SELECT * FROM src')"
-                + " AS SELECT ts FROM src"));
-    assertTrue(e.getMessage().contains("reserved"), e.getMessage());
+                + " AS SELECT ts FROM src"))
+        .actual();
+    assertThat(e.getMessage().contains("reserved")).as(e.getMessage()).isTrue();
   }
 
   @Test
   public void taskPrefixedScheduleAlsoRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d',"
                 + "   'task.MaterializedViewTask.schedule' = '0 0 * * * ?')"
-                + " AS SELECT ts FROM src"));
-    assertTrue(e.getMessage().contains("reserved"), e.getMessage());
+                + " AS SELECT ts FROM src"))
+        .actual();
+    assertThat(e.getMessage().contains("reserved")).as(e.getMessage()).isTrue();
   }
 
   /// `isMaterializedView` is identity (decided by the CREATE statement choice + the canonical
@@ -346,17 +351,18 @@ public class DdlCompilerMaterializedViewTest {
   /// the value affected anything.
   @Test
   public void isMaterializedViewPropertyRejectedOnCreateMv() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d',"
                 + "   'isMaterializedView' = 'true')"
-                + " AS SELECT ts FROM src"));
-    assertTrue(e.getMessage().contains("isMaterializedView"), e.getMessage());
-    assertTrue(e.getMessage().contains("reserved"), e.getMessage());
+                + " AS SELECT ts FROM src"))
+        .actual();
+    assertThat(e.getMessage().contains("isMaterializedView")).as(e.getMessage()).isTrue();
+    assertThat(e.getMessage().contains("reserved")).as(e.getMessage()).isTrue();
   }
 
   // -------------------------------------------------------------------------------------------
@@ -365,42 +371,45 @@ public class DdlCompilerMaterializedViewTest {
 
   @Test
   public void missingTimeColumnNameRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('bucketTimePeriod' = '1d')"
-                + " AS SELECT ts FROM src"));
-    assertTrue(e.getMessage().contains("timeColumnName"), e.getMessage());
+                + " AS SELECT ts FROM src"))
+        .actual();
+    assertThat(e.getMessage().contains("timeColumnName")).as(e.getMessage()).isTrue();
   }
 
   @Test
   public void timeColumnNameMustReferenceDatetimeColumn() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts STRING,"
                 + "  carrier STRING"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
-                + " AS SELECT ts, carrier FROM src"));
-    assertTrue(e.getMessage().contains("DATETIME"), e.getMessage());
+                + " AS SELECT ts, carrier FROM src"))
+        .actual();
+    assertThat(e.getMessage().contains("DATETIME")).as(e.getMessage()).isTrue();
   }
 
   @Test
   public void missingBucketTimePeriodRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts')"
-                + " AS SELECT ts FROM src"));
-    assertTrue(e.getMessage().contains("bucketTimePeriod"), e.getMessage());
+                + " AS SELECT ts FROM src"))
+        .actual();
+    assertThat(e.getMessage().contains("bucketTimePeriod")).as(e.getMessage()).isTrue();
   }
 
   // -------------------------------------------------------------------------------------------
@@ -420,8 +429,8 @@ public class DdlCompilerMaterializedViewTest {
             + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
             + " AS Select Carrier /* hot column */, ts From src";
     CompiledCreateMaterializedView c = compileMaterializedView(sql);
-    assertEquals(materializedViewTaskConfig(c.getTableConfig()).get(MaterializedViewTask.DEFINED_SQL_KEY),
-        "Select Carrier /* hot column */, ts From src");
+    assertThat(materializedViewTaskConfig(c.getTableConfig()).get(MaterializedViewTask.DEFINED_SQL_KEY))
+        .isEqualTo("Select Carrier /* hot column */, ts From src");
   }
 
   /// A PostgreSQL bytea constant in the view body must leave the statement a materialized view (rewriting it once
@@ -439,9 +448,9 @@ public class DdlCompilerMaterializedViewTest {
               + " REFRESH EVERY 1 DAY"
               + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
               + " AS " + query);
-      assertEquals(c.getOperation(), DdlOperation.CREATE_MATERIALIZED_VIEW, bytea);
-      assertEquals(materializedViewTaskConfig(c.getTableConfig()).get(MaterializedViewTask.DEFINED_SQL_KEY), query,
-          bytea);
+      assertThat(c.getOperation()).as(bytea).isEqualTo(DdlOperation.CREATE_MATERIALIZED_VIEW);
+      assertThat(materializedViewTaskConfig(c.getTableConfig()).get(MaterializedViewTask.DEFINED_SQL_KEY)).as(bytea)
+          .isEqualTo(query);
     }
   }
 
@@ -459,10 +468,10 @@ public class DdlCompilerMaterializedViewTest {
     CompiledCreateMaterializedView c = compileMaterializedView(sql);
     String definedSql = materializedViewTaskConfig(c.getTableConfig())
         .get(MaterializedViewTask.DEFINED_SQL_KEY);
-    assertTrue(definedSql.startsWith("SELECT ts, carrier"), definedSql);
-    assertTrue(definedSql.contains("GROUP BY ts, carrier"), definedSql);
+    assertThat(definedSql.startsWith("SELECT ts, carrier")).as(definedSql).isTrue();
+    assertThat(definedSql.contains("GROUP BY ts, carrier")).as(definedSql).isTrue();
     // No "AS " keyword leaked into the captured slice.
-    assertTrue(!definedSql.toUpperCase().startsWith("AS "), definedSql);
+    assertThat(!definedSql.toUpperCase().startsWith("AS ")).as(definedSql).isTrue();
   }
 
   @Test
@@ -474,8 +483,8 @@ public class DdlCompilerMaterializedViewTest {
             + " REFRESH EVERY 1 DAY"
             + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
             + " AS SELECT ts FROM src;");
-    assertEquals(materializedViewTaskConfig(c.getTableConfig()).get(MaterializedViewTask.DEFINED_SQL_KEY),
-        "SELECT ts FROM src");
+    assertThat(materializedViewTaskConfig(c.getTableConfig()).get(MaterializedViewTask.DEFINED_SQL_KEY))
+        .isEqualTo("SELECT ts FROM src");
   }
 
   /// Regression for the SqlOrderBy wrapper bug: when the AS clause carries a top-level LIMIT,
@@ -496,9 +505,10 @@ public class DdlCompilerMaterializedViewTest {
             + " AS SELECT ts, carrier FROM src LIMIT 1000");
     String definedSql = materializedViewTaskConfig(c.getTableConfig())
         .get(MaterializedViewTask.DEFINED_SQL_KEY);
-    assertEquals(definedSql, "SELECT ts, carrier FROM src LIMIT 1000",
-        "Top-level LIMIT must be included in the captured definedSQL (SqlOrderBy wrapper "
-            + "regression). Got: " + definedSql);
+    assertThat(definedSql)
+        .as("Top-level LIMIT must be included in the captured definedSQL (SqlOrderBy wrapper "
+            + "regression). Got: " + definedSql)
+        .isEqualTo("SELECT ts, carrier FROM src LIMIT 1000");
   }
 
   /// Sibling regression: ORDER BY also wraps the SELECT in a SqlOrderBy. Without the AST walk
@@ -515,7 +525,7 @@ public class DdlCompilerMaterializedViewTest {
             + " AS SELECT ts, carrier FROM src ORDER BY ts");
     String definedSql = materializedViewTaskConfig(c.getTableConfig())
         .get(MaterializedViewTask.DEFINED_SQL_KEY);
-    assertEquals(definedSql, "SELECT ts, carrier FROM src ORDER BY ts");
+    assertThat(definedSql).isEqualTo("SELECT ts, carrier FROM src ORDER BY ts");
   }
 
   // NOTE on `WITH` (CTE) and `EXPLAIN` wrappers: the AST walker in `extractDefinedSql` handles
@@ -538,18 +548,20 @@ public class DdlCompilerMaterializedViewTest {
   /// table aliases, which would surface to the operator as an opaque 500.
   @Test
   public void joinWithoutAliasRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
-                + " AS SELECT a.ts FROM a JOIN b ON a.id = b.id"));
-    assertTrue(e.getMessage().contains("JOIN"), e.getMessage());
-    assertTrue(e.getMessage().contains("single source table")
-            || e.getMessage().contains("pre-join"),
-        "Message must guide the operator to the supported pattern; got: " + e.getMessage());
+                + " AS SELECT a.ts FROM a JOIN b ON a.id = b.id"))
+        .actual();
+    assertThat(e.getMessage().contains("JOIN")).as(e.getMessage()).isTrue();
+    assertThat(e.getMessage().contains("single source table")
+            || e.getMessage().contains("pre-join"))
+        .as("Message must guide the operator to the supported pattern; got: " + e.getMessage())
+        .isTrue();
   }
 
   /// The aliased variant is the one that previously surfaced as `ClassCastException` from
@@ -557,15 +569,16 @@ public class DdlCompilerMaterializedViewTest {
   /// re-expose the CCE if the pre-scan were ever removed or weakened.
   @Test
   public void joinWithTableAliasRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
-                + " AS SELECT x.ts FROM a AS x JOIN b AS y ON x.id = y.id"));
-    assertTrue(e.getMessage().contains("JOIN"), e.getMessage());
+                + " AS SELECT x.ts FROM a AS x JOIN b AS y ON x.id = y.id"))
+        .actual();
+    assertThat(e.getMessage().contains("JOIN")).as(e.getMessage()).isTrue();
   }
 
   /// LEFT / RIGHT / FULL OUTER / CROSS all parse as the same `SqlKind.JOIN` and so flow
@@ -575,15 +588,16 @@ public class DdlCompilerMaterializedViewTest {
   /// regression of the *primary* INNER JOIN case.
   @Test
   public void leftJoinRejected() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> compileMaterializedView(
+    DdlCompilationException e = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> compileMaterializedView(
             "CREATE MATERIALIZED VIEW mv ("
                 + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:DAYS'"
                 + ")"
                 + " REFRESH EVERY 1 DAY"
                 + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
-                + " AS SELECT a.ts FROM a LEFT JOIN b ON a.id = b.id"));
-    assertTrue(e.getMessage().contains("JOIN"), e.getMessage());
+                + " AS SELECT a.ts FROM a LEFT JOIN b ON a.id = b.id"))
+        .actual();
+    assertThat(e.getMessage().contains("JOIN")).as(e.getMessage()).isTrue();
   }
 
   // -------------------------------------------------------------------------------------------
@@ -599,18 +613,18 @@ public class DdlCompilerMaterializedViewTest {
     // 0 0/60 * * * ? is legal Quartz (every 60 minutes ≈ hourly) but the forward direction
     // would have rejected `60m` as out-of-range, so the inverse must refuse it too — otherwise
     // round-trip would silently change semantics.
-    assertNull(MaterializedViewPropertyRouter.cronToPeriod("0 0/60 * * * ?"));
-    assertNull(MaterializedViewPropertyRouter.cronToPeriod("0 0 0/24 * * ?"));
-    assertNull(MaterializedViewPropertyRouter.cronToPeriod("0 0 0 1/29 * ?"));
+    assertThat(MaterializedViewPropertyRouter.cronToPeriod("0 0/60 * * * ?")).isNull();
+    assertThat(MaterializedViewPropertyRouter.cronToPeriod("0 0 0/24 * * ?")).isNull();
+    assertThat(MaterializedViewPropertyRouter.cronToPeriod("0 0 0 1/29 * ?")).isNull();
   }
 
   @Test
   public void cronToPeriodReturnsNullForHandTypedCron() {
     // Cron expressions that look nothing like the patterns periodToCron produces.
-    assertNull(MaterializedViewPropertyRouter.cronToPeriod("0 30 9 * * MON-FRI"));
-    assertNull(MaterializedViewPropertyRouter.cronToPeriod("not a cron"));
-    assertNull(MaterializedViewPropertyRouter.cronToPeriod(""));
-    assertNull(MaterializedViewPropertyRouter.cronToPeriod(null));
+    assertThat(MaterializedViewPropertyRouter.cronToPeriod("0 30 9 * * MON-FRI")).isNull();
+    assertThat(MaterializedViewPropertyRouter.cronToPeriod("not a cron")).isNull();
+    assertThat(MaterializedViewPropertyRouter.cronToPeriod("")).isNull();
+    assertThat(MaterializedViewPropertyRouter.cronToPeriod(null)).isNull();
   }
 
   /// Belt-and-braces: every cron periodToCron can produce must invert cleanly. If a future
@@ -623,8 +637,8 @@ public class DdlCompilerMaterializedViewTest {
     for (String period : periods) {
       String cron = MaterializedViewPropertyRouter.periodToCron(period);
       String back = MaterializedViewPropertyRouter.cronToPeriod(cron);
-      assertEquals(back, period,
-          "Round-trip lost period '" + period + "' (cron='" + cron + "', back='" + back + "')");
+      assertThat(back).as("Round-trip lost period '" + period + "' (cron='" + cron + "', back='" + back + "')")
+          .isEqualTo(period);
     }
   }
 
@@ -635,18 +649,18 @@ public class DdlCompilerMaterializedViewTest {
   @Test
   public void showCreateMaterializedViewCompiles() {
     CompiledDdl compiled = DdlCompiler.compile("SHOW CREATE MATERIALIZED VIEW mv");
-    assertEquals(compiled.getOperation(), DdlOperation.SHOW_CREATE_MATERIALIZED_VIEW);
+    assertThat(compiled.getOperation()).isEqualTo(DdlOperation.SHOW_CREATE_MATERIALIZED_VIEW);
     CompiledShowCreateMaterializedView show = (CompiledShowCreateMaterializedView) compiled;
-    assertEquals(show.getRawTableName(), "mv");
-    assertNull(show.getDatabaseName());
+    assertThat(show.getRawTableName()).isEqualTo("mv");
+    assertThat(show.getDatabaseName()).isNull();
   }
 
   @Test
   public void showCreateMaterializedViewPreservesDatabaseQualifier() {
     CompiledDdl compiled = DdlCompiler.compile("SHOW CREATE MATERIALIZED VIEW analytics.mv");
     CompiledShowCreateMaterializedView show = (CompiledShowCreateMaterializedView) compiled;
-    assertEquals(show.getDatabaseName(), "analytics");
-    assertEquals(show.getRawTableName(), "mv");
+    assertThat(show.getDatabaseName()).isEqualTo("analytics");
+    assertThat(show.getRawTableName()).isEqualTo("mv");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -656,19 +670,19 @@ public class DdlCompilerMaterializedViewTest {
   @Test
   public void dropMaterializedViewCompiles() {
     CompiledDdl compiled = DdlCompiler.compile("DROP MATERIALIZED VIEW mv");
-    assertEquals(compiled.getOperation(), DdlOperation.DROP_MATERIALIZED_VIEW);
+    assertThat(compiled.getOperation()).isEqualTo(DdlOperation.DROP_MATERIALIZED_VIEW);
     CompiledDropMaterializedView drop = (CompiledDropMaterializedView) compiled;
-    assertEquals(drop.getRawTableName(), "mv");
-    assertNull(drop.getDatabaseName());
-    assertFalse(drop.isIfExists());
+    assertThat(drop.getRawTableName()).isEqualTo("mv");
+    assertThat(drop.getDatabaseName()).isNull();
+    assertThat(drop.isIfExists()).isFalse();
   }
 
   @Test
   public void dropMaterializedViewIfExistsCompiles() {
     CompiledDdl compiled = DdlCompiler.compile("DROP MATERIALIZED VIEW IF EXISTS mv");
     CompiledDropMaterializedView drop = (CompiledDropMaterializedView) compiled;
-    assertTrue(drop.isIfExists());
-    assertEquals(drop.getRawTableName(), "mv");
+    assertThat(drop.isIfExists()).isTrue();
+    assertThat(drop.getRawTableName()).isEqualTo("mv");
   }
 
   @Test
@@ -676,9 +690,9 @@ public class DdlCompilerMaterializedViewTest {
     CompiledDdl compiled =
         DdlCompiler.compile("DROP MATERIALIZED VIEW IF EXISTS analytics.mv");
     CompiledDropMaterializedView drop = (CompiledDropMaterializedView) compiled;
-    assertEquals(drop.getDatabaseName(), "analytics");
-    assertEquals(drop.getRawTableName(), "mv");
-    assertTrue(drop.isIfExists());
+    assertThat(drop.getDatabaseName()).isEqualTo("analytics");
+    assertThat(drop.getRawTableName()).isEqualTo("mv");
+    assertThat(drop.isIfExists()).isTrue();
   }
 
   // -------------------------------------------------------------------------------------------
@@ -687,14 +701,14 @@ public class DdlCompilerMaterializedViewTest {
 
   private static CompiledCreateMaterializedView compileMaterializedView(String sql) {
     CompiledDdl c = DdlCompiler.compile(sql);
-    assertEquals(c.getOperation(), DdlOperation.CREATE_MATERIALIZED_VIEW);
+    assertThat(c.getOperation()).isEqualTo(DdlOperation.CREATE_MATERIALIZED_VIEW);
     return (CompiledCreateMaterializedView) c;
   }
 
   private static Map<String, String> materializedViewTaskConfig(TableConfig tableConfig) {
     Map<String, String> mv = tableConfig.getTaskConfig() == null ? null
         : tableConfig.getTaskConfig().getConfigsForTaskType(MaterializedViewTask.TASK_TYPE);
-    assertNotNull(mv, "MaterializedViewTask config block should be present after compile");
+    assertThat(mv).as("MaterializedViewTask config block should be present after compile").isNotNull();
     return mv;
   }
 }

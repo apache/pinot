@@ -35,10 +35,9 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.fail;
 
 
 /// Golden-output unit tests for [CanonicalDdlEmitter]. Every test asserts the exact emitted
@@ -63,7 +62,7 @@ public class CanonicalDdlEmitterTest {
             + "  name STRING DIMENSION\n"
             + ")\n"
             + "TABLE_TYPE = OFFLINE;\n";
-    assertEquals(CanonicalDdlEmitter.emit(schema, config), expected);
+    assertThat(CanonicalDdlEmitter.emit(schema, config)).isEqualTo(expected);
   }
 
   @Test
@@ -80,14 +79,16 @@ public class CanonicalDdlEmitterTest {
         .build();
 
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains("dim STRING DIMENSION"), emitted);
-    assertTrue(emitted.contains("sum LONG METRIC"), emitted);
+    assertThat(emitted.contains("dim STRING DIMENSION")).as(emitted).isTrue();
+    assertThat(emitted.contains("sum LONG METRIC")).as(emitted).isTrue();
     // DateTimeFieldSpec normalizes the format to "TIMESTAMP" when the column data type is
     // TIMESTAMP, so the canonical emission carries the short form regardless of what the
     // caller passed to addDateTime.
-    assertTrue(emitted.contains(
-        "ts TIMESTAMP DATETIME FORMAT 'TIMESTAMP' GRANULARITY '1:MILLISECONDS'"), emitted);
-    assertTrue(emitted.contains("'timeColumnName' = 'ts'"), emitted);
+    assertThat(emitted.contains(
+            "ts TIMESTAMP DATETIME FORMAT 'TIMESTAMP' GRANULARITY '1:MILLISECONDS'"))
+        .as(emitted)
+        .isTrue();
+    assertThat(emitted.contains("'timeColumnName' = 'ts'")).as(emitted).isTrue();
   }
 
   @Test
@@ -111,9 +112,9 @@ public class CanonicalDdlEmitterTest {
     int retentionUnitIdx = emitted.indexOf("'retentionTimeUnit'");
     int serverIdx = emitted.indexOf("'serverTenant'");
     // Lexicographic order: brokerTenant < replication < retentionTimeUnit < serverTenant
-    assertTrue(brokerIdx < replicationIdx, emitted);
-    assertTrue(replicationIdx < retentionUnitIdx, emitted);
-    assertTrue(retentionUnitIdx < serverIdx, emitted);
+    assertThat(brokerIdx < replicationIdx).as(emitted).isTrue();
+    assertThat(replicationIdx < retentionUnitIdx).as(emitted).isTrue();
+    assertThat(retentionUnitIdx < serverIdx).as(emitted).isTrue();
   }
 
   @Test
@@ -134,11 +135,13 @@ public class CanonicalDdlEmitterTest {
         .build();
 
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains("'streamType' = 'kafka'"), emitted);
-    assertTrue(emitted.contains("'stream.kafka.topic.name' = 'click_events'"), emitted);
-    assertTrue(emitted.contains(
-        "'stream.kafka.consumer.factory.class.name' = 'KafkaConsumerFactory'"), emitted);
-    assertTrue(emitted.contains("'realtime.segment.flush.threshold.rows' = '500000'"), emitted);
+    assertThat(emitted.contains("'streamType' = 'kafka'")).as(emitted).isTrue();
+    assertThat(emitted.contains("'stream.kafka.topic.name' = 'click_events'")).as(emitted).isTrue();
+    assertThat(emitted.contains(
+            "'stream.kafka.consumer.factory.class.name' = 'KafkaConsumerFactory'"))
+        .as(emitted)
+        .isTrue();
+    assertThat(emitted.contains("'realtime.segment.flush.threshold.rows' = '500000'")).as(emitted).isTrue();
   }
 
   @Test
@@ -153,8 +156,8 @@ public class CanonicalDdlEmitterTest {
         .build();
 
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertFalse(emitted.contains("'replication'"), emitted);
-    assertFalse(emitted.contains("'loadMode'"), emitted);
+    assertThat(emitted.contains("'replication'")).as(emitted).isFalse();
+    assertThat(emitted.contains("'loadMode'")).as(emitted).isFalse();
   }
 
   /// Regression: comparing default value vs natural default with Object.equals does reference
@@ -168,9 +171,10 @@ public class CanonicalDdlEmitterTest {
 
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains("blob BYTES DIMENSION"), emitted);
-    assertFalse(emitted.contains("DEFAULT"),
-        "BYTES column at natural default must not emit a DEFAULT clause; got:\n" + emitted);
+    assertThat(emitted.contains("blob BYTES DIMENSION")).as(emitted).isTrue();
+    assertThat(emitted.contains("DEFAULT"))
+        .as("BYTES column at natural default must not emit a DEFAULT clause; got:\n" + emitted)
+        .isFalse();
   }
 
   /// The DDL grammar cannot express a column name mode, so replaying the emitted DDL would silently drop it.
@@ -183,8 +187,10 @@ public class CanonicalDdlEmitterTest {
 
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     IllegalArgumentException e =
-        expectThrows(IllegalArgumentException.class, () -> CanonicalDdlEmitter.emit(schema, config));
-    assertTrue(e.getMessage().contains("columnNameMode"), e.getMessage());
+        assertThatExceptionOfType(IllegalArgumentException.class)
+            .isThrownBy(() -> CanonicalDdlEmitter.emit(schema, config))
+            .actual();
+    assertThat(e.getMessage().contains("columnNameMode")).as(e.getMessage()).isTrue();
   }
 
   @Test
@@ -195,8 +201,10 @@ public class CanonicalDdlEmitterTest {
         + "\"dimensionFieldSpecs\":[{\"name\":\"a\",\"dataType\":\"INT\"}]}");
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     IllegalArgumentException e =
-        expectThrows(IllegalArgumentException.class, () -> CanonicalDdlEmitter.emit(schema, config));
-    assertTrue(e.getMessage().contains("columnNameMode"), e.getMessage());
+        assertThatExceptionOfType(IllegalArgumentException.class)
+            .isThrownBy(() -> CanonicalDdlEmitter.emit(schema, config))
+            .actual();
+    assertThat(e.getMessage().contains("columnNameMode")).as(e.getMessage()).isTrue();
   }
 
   /// Regression: BigDecimal.toString() can emit scientific notation (1E+30) which Calcite's
@@ -211,10 +219,12 @@ public class CanonicalDdlEmitterTest {
 
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertFalse(emitted.contains("E+") || emitted.contains("E-"),
-        "BIG_DECIMAL default must not contain scientific notation; got:\n" + emitted);
-    assertTrue(emitted.contains("1000000000000000000000000000000"),
-        "expected plain-string form of 1E+30; got:\n" + emitted);
+    assertThat(emitted.contains("E+") || emitted.contains("E-"))
+        .as("BIG_DECIMAL default must not contain scientific notation; got:\n" + emitted)
+        .isFalse();
+    assertThat(emitted.contains("1000000000000000000000000000000"))
+        .as("expected plain-string form of 1E+30; got:\n" + emitted)
+        .isTrue();
   }
 
   /// Regression: BIG_DECIMAL natural-default check must use compareTo rather than equals,
@@ -230,8 +240,9 @@ public class CanonicalDdlEmitterTest {
 
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertFalse(emitted.contains("DEFAULT"),
-        "BIG_DECIMAL at scale-shifted natural default must not emit DEFAULT; got:\n" + emitted);
+    assertThat(emitted.contains("DEFAULT"))
+        .as("BIG_DECIMAL at scale-shifted natural default must not emit DEFAULT; got:\n" + emitted)
+        .isFalse();
   }
 
   /// Regression: BOOLEAN columns store defaults internally as Integer 0/1; canonical DDL
@@ -246,10 +257,10 @@ public class CanonicalDdlEmitterTest {
 
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains("DEFAULT TRUE"),
-        "BOOLEAN default 1 must emit DEFAULT TRUE, got:\n" + emitted);
-    assertFalse(emitted.contains("DEFAULT 1"),
-        "must not emit raw integer encoding (DEFAULT 1); got:\n" + emitted);
+    assertThat(emitted.contains("DEFAULT TRUE")).as("BOOLEAN default 1 must emit DEFAULT TRUE, got:\n" + emitted)
+        .isTrue();
+    assertThat(emitted.contains("DEFAULT 1")).as("must not emit raw integer encoding (DEFAULT 1); got:\n" + emitted)
+        .isFalse();
   }
 
   /// Regression: BYTES non-natural-default emit must hex-encode the byte[] rather than fall
@@ -264,10 +275,12 @@ public class CanonicalDdlEmitterTest {
 
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains("DEFAULT 'deadbeef'"),
-        "BYTES default must be emitted as quoted hex string; got:\n" + emitted);
-    assertFalse(emitted.contains("[B@"),
-        "BYTES default must not leak the JVM byte[] identity-hash form; got:\n" + emitted);
+    assertThat(emitted.contains("DEFAULT 'deadbeef'"))
+        .as("BYTES default must be emitted as quoted hex string; got:\n" + emitted)
+        .isTrue();
+    assertThat(emitted.contains("[B@"))
+        .as("BYTES default must not leak the JVM byte[] identity-hash form; got:\n" + emitted)
+        .isFalse();
   }
 
   /// Regression: TIMESTAMP DEFAULT emission must use UTC ISO-8601 form (Instant.toString)
@@ -286,8 +299,9 @@ public class CanonicalDdlEmitterTest {
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     String emitted = CanonicalDdlEmitter.emit(schema, config);
     // Instant.ofEpochMilli(1700000000000L).toString() is "2023-11-14T22:13:20Z" — UTC ISO-8601.
-    assertTrue(emitted.contains("'2023-11-14T22:13:20Z'"),
-        "TIMESTAMP default must emit UTC ISO-8601 form (Instant.toString); got:\n" + emitted);
+    assertThat(emitted.contains("'2023-11-14T22:13:20Z'"))
+        .as("TIMESTAMP default must emit UTC ISO-8601 form (Instant.toString); got:\n" + emitted)
+        .isTrue();
   }
 
   @Test
@@ -302,10 +316,10 @@ public class CanonicalDdlEmitterTest {
 
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains("name STRING NOT NULL DEFAULT 'N/A' DIMENSION"), emitted);
+    assertThat(emitted.contains("name STRING NOT NULL DEFAULT 'N/A' DIMENSION")).as(emitted).isTrue();
     // 0.0 IS the metric default for DOUBLE so DEFAULT clause should be elided
-    assertTrue(emitted.contains("score DOUBLE METRIC"), emitted);
-    assertFalse(emitted.contains("DEFAULT 0"), emitted);
+    assertThat(emitted.contains("score DOUBLE METRIC")).as(emitted).isTrue();
+    assertThat(emitted.contains("DEFAULT 0")).as(emitted).isFalse();
   }
 
   @Test
@@ -319,7 +333,7 @@ public class CanonicalDdlEmitterTest {
         .build();
 
     String emitted = CanonicalDdlEmitter.emit(schema, config, "analytics");
-    assertTrue(emitted.startsWith("CREATE TABLE analytics.events ("), emitted);
+    assertThat(emitted.startsWith("CREATE TABLE analytics.events (")).as(emitted).isTrue();
   }
 
   @Test
@@ -331,7 +345,7 @@ public class CanonicalDdlEmitterTest {
         .build();
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("orders").build();
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains("\"metric\" STRING DIMENSION"), emitted);
+    assertThat(emitted.contains("\"metric\" STRING DIMENSION")).as(emitted).isTrue();
   }
 
   @Test
@@ -351,10 +365,14 @@ public class CanonicalDdlEmitterTest {
         .build();
 
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains(
-        "'task.RealtimeToOfflineSegmentsTask.bucketTimePeriod' = '1d'"), emitted);
-    assertTrue(emitted.contains(
-        "'task.RealtimeToOfflineSegmentsTask.maxNumRecordsPerSegment' = '5000000'"), emitted);
+    assertThat(emitted.contains(
+            "'task.RealtimeToOfflineSegmentsTask.bucketTimePeriod' = '1d'"))
+        .as(emitted)
+        .isTrue();
+    assertThat(emitted.contains(
+            "'task.RealtimeToOfflineSegmentsTask.maxNumRecordsPerSegment' = '5000000'"))
+        .as(emitted)
+        .isTrue();
   }
 
   @Test
@@ -370,7 +388,7 @@ public class CanonicalDdlEmitterTest {
         .build();
 
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains("'mySpecialKey' = 'someValue'"), emitted);
+    assertThat(emitted.contains("'mySpecialKey' = 'someValue'")).as(emitted).isTrue();
   }
 
   @Test
@@ -381,9 +399,10 @@ public class CanonicalDdlEmitterTest {
         "1:DAYS"));
     TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("t").build();
     String emitted = CanonicalDdlEmitter.emit(schema, config);
-    assertTrue(emitted.contains(
-        "ts LONG DATETIME FORMAT '1:DAYS:SIMPLE_DATE_FORMAT:yyyyMMdd' GRANULARITY '1:DAYS'"),
-        emitted);
+    assertThat(emitted.contains(
+            "ts LONG DATETIME FORMAT '1:DAYS:SIMPLE_DATE_FORMAT:yyyyMMdd' GRANULARITY '1:DAYS'"))
+        .as(emitted)
+        .isTrue();
   }
 
   @Test
@@ -403,9 +422,9 @@ public class CanonicalDdlEmitterTest {
         .build();
     try {
       CanonicalDdlEmitter.emit(schema, config);
-      org.testng.Assert.fail("Expected IllegalArgumentException for shadowing custom-config key");
+      fail("Expected IllegalArgumentException for shadowing custom-config key");
     } catch (IllegalArgumentException expected) {
-      assertTrue(expected.getMessage().contains("ingestionConfig"), expected.getMessage());
+      assertThat(expected.getMessage().contains("ingestionConfig")).as(expected.getMessage()).isTrue();
     }
   }
 
@@ -426,9 +445,9 @@ public class CanonicalDdlEmitterTest {
         .build();
     try {
       CanonicalDdlEmitter.emit(schema, config);
-      org.testng.Assert.fail("Expected IllegalArgumentException for shadowing task.* key");
+      fail("Expected IllegalArgumentException for shadowing task.* key");
     } catch (IllegalArgumentException expected) {
-      assertTrue(expected.getMessage().contains("task.MyTask.foo"), expected.getMessage());
+      assertThat(expected.getMessage().contains("task.MyTask.foo")).as(expected.getMessage()).isTrue();
     }
   }
 
@@ -445,9 +464,9 @@ public class CanonicalDdlEmitterTest {
         .build();
     try {
       CanonicalDdlEmitter.emit(schema, config);
-      org.testng.Assert.fail("Expected IllegalArgumentException for shadowing streamType key");
+      fail("Expected IllegalArgumentException for shadowing streamType key");
     } catch (IllegalArgumentException expected) {
-      assertTrue(expected.getMessage().contains("streamType"), expected.getMessage());
+      assertThat(expected.getMessage().contains("streamType")).as(expected.getMessage()).isTrue();
     }
   }
 
@@ -465,10 +484,11 @@ public class CanonicalDdlEmitterTest {
 
     try {
       CanonicalDdlEmitter.emit(schema, config);
-      org.testng.Assert.fail("Expected IllegalArgumentException for comma-bearing tag");
+      fail("Expected IllegalArgumentException for comma-bearing tag");
     } catch (IllegalArgumentException expected) {
-      assertFalse(expected.getMessage().contains(valueContainingSecret), "Error message contained the property value");
-      assertTrue(expected.getMessage().contains("tags"));
+      assertThat(expected.getMessage().contains(valueContainingSecret)).as("Error message contained the property value")
+          .isFalse();
+      assertThat(expected.getMessage().contains("tags")).isTrue();
     }
   }
 
@@ -487,6 +507,6 @@ public class CanonicalDdlEmitterTest {
         .build();
     String first = CanonicalDdlEmitter.emit(schema, config);
     String second = CanonicalDdlEmitter.emit(schema, config);
-    assertEquals(first, second, "Canonical emit must be deterministic");
+    assertThat(first).as("Canonical emit must be deterministic").isEqualTo(second);
   }
 }

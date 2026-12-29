@@ -32,13 +32,11 @@ import org.apache.pinot.sql.ddl.compile.DdlCompiler;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.fail;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
-import static org.testng.Assert.fail;
 
 
 /// End-to-end test that exercises the full `CREATE MATERIALIZED VIEW` DDL pipeline against the
@@ -122,21 +120,24 @@ public class MaterializedViewDdlAnalyzerIntegrationTest {
     Map<String, String> taskConfigs = viewConfig.getTaskConfig()
         .getConfigsForTaskType(MaterializedViewTask.TASK_TYPE);
     String definedSql = taskConfigs.get(MaterializedViewTask.DEFINED_SQL_KEY);
-    assertNotNull(definedSql,
-        "DDL compiler must populate task.MaterializedViewTask.definedSQL — the analyzer "
-            + "rejects null/empty inputs with 'definedSQL must be specified'.");
+    assertThat(definedSql)
+        .as("DDL compiler must populate task.MaterializedViewTask.definedSQL — the analyzer "
+            + "rejects null/empty inputs with 'definedSQL must be specified'.")
+        .isNotNull();
 
     MaterializedViewAnalyzer.AnalysisResult result = MaterializedViewAnalyzer.analyze(
         definedSql, viewConfig, viewSchema, taskConfigs, _stubContext);
 
-    assertNotNull(result, "Analyzer must produce a non-null result for valid compiled DDL.");
-    assertEquals(result.getSourceTableName(), SOURCE_TABLE_RAW,
-        "Source-table resolution must yield the raw name parsed from the SELECT FROM clause.");
-    assertTrue(result.getSelectFields().contains("ts")
+    assertThat(result).as("Analyzer must produce a non-null result for valid compiled DDL.").isNotNull();
+    assertThat(result.getSourceTableName())
+        .as("Source-table resolution must yield the raw name parsed from the SELECT FROM clause.")
+        .isEqualTo(SOURCE_TABLE_RAW);
+    assertThat(result.getSelectFields().contains("ts")
             && result.getSelectFields().contains("city")
-            && result.getSelectFields().contains("cnt"),
-        "Select-field list must round-trip every column the MV schema declares; got: "
-            + result.getSelectFields());
+            && result.getSelectFields().contains("cnt"))
+        .as("Select-field list must round-trip every column the MV schema declares; got: "
+            + result.getSelectFields())
+        .isTrue();
   }
 
   /// Analyzer-reject path: an MV schema declares a time column (`ts`) that the SELECT
@@ -180,9 +181,10 @@ public class MaterializedViewDdlAnalyzerIntegrationTest {
         .getConfigsForTaskType(MaterializedViewTask.TASK_TYPE);
     String definedSql = taskConfigs.get(MaterializedViewTask.DEFINED_SQL_KEY);
 
-    IllegalStateException e = expectThrows(IllegalStateException.class,
-        () -> MaterializedViewAnalyzer.analyze(definedSql, viewConfig, viewSchema, taskConfigs,
-            _stubContext));
+    IllegalStateException e = assertThatExceptionOfType(IllegalStateException.class)
+        .isThrownBy(() -> MaterializedViewAnalyzer.analyze(definedSql, viewConfig, viewSchema, taskConfigs,
+            _stubContext))
+        .actual();
     if (!e.getMessage().contains("is not produced by any SELECT expression")) {
       fail("Expected the analyzer's `validateSchemaCoveredBySelect` phrasing ('is not "
           + "produced by any SELECT expression') to survive the compile-then-analyze hop "

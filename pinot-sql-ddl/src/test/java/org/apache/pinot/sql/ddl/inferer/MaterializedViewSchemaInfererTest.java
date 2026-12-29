@@ -30,13 +30,11 @@ import org.apache.pinot.sql.ddl.resolved.ColumnRole;
 import org.apache.pinot.sql.ddl.resolved.ResolvedColumnDefinition;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
 
 
 /// Unit tests for [MaterializedViewSchemaInferer]. The inferer is deliberately narrow:
@@ -60,23 +58,23 @@ public class MaterializedViewSchemaInfererTest {
     List<ResolvedColumnDefinition> cols = infer(
         "SELECT ts, city AS region FROM src", "ts", source);
 
-    assertEquals(cols.size(), 2);
+    assertThat(cols.size()).isEqualTo(2);
 
     ResolvedColumnDefinition tsCol = cols.get(0);
-    assertEquals(tsCol.getName(), "ts");
-    assertEquals(tsCol.getRole(), ColumnRole.DATETIME,
-        "The MV time column is always DATETIME / TIMESTAMP regardless of SELECT shape.");
-    assertEquals(tsCol.getDataType(), DataType.TIMESTAMP);
-    assertEquals(tsCol.getDateTimeFormat(), "1:MILLISECONDS:TIMESTAMP");
-    assertEquals(tsCol.getDateTimeGranularity(), "1:MILLISECONDS");
+    assertThat(tsCol.getName()).isEqualTo("ts");
+    assertThat(tsCol.getRole()).as("The MV time column is always DATETIME / TIMESTAMP regardless of SELECT shape.")
+        .isEqualTo(ColumnRole.DATETIME);
+    assertThat(tsCol.getDataType()).isEqualTo(DataType.TIMESTAMP);
+    assertThat(tsCol.getDateTimeFormat()).isEqualTo("1:MILLISECONDS:TIMESTAMP");
+    assertThat(tsCol.getDateTimeGranularity()).isEqualTo("1:MILLISECONDS");
 
     ResolvedColumnDefinition city = cols.get(1);
-    assertEquals(city.getName(), "region", "AS alias must be the output column name");
-    assertEquals(city.getRole(), ColumnRole.DIMENSION,
-        "Non-time / non-aggregation columns default to DIMENSION.");
-    assertEquals(city.getDataType(), DataType.STRING, "Calcite-derived data type");
-    assertTrue(city.isNotNull(), "Inferred columns are NOT NULL by default.");
-    assertNull(city.getDefaultValue(), "Inferred columns have no default.");
+    assertThat(city.getName()).as("AS alias must be the output column name").isEqualTo("region");
+    assertThat(city.getRole()).as("Non-time / non-aggregation columns default to DIMENSION.")
+        .isEqualTo(ColumnRole.DIMENSION);
+    assertThat(city.getDataType()).as("Calcite-derived data type").isEqualTo(DataType.STRING);
+    assertThat(city.isNotNull()).as("Inferred columns are NOT NULL by default.").isTrue();
+    assertThat(city.getDefaultValue()).as("Inferred columns have no default.").isNull();
   }
 
   @Test
@@ -89,13 +87,13 @@ public class MaterializedViewSchemaInfererTest {
     List<ResolvedColumnDefinition> cols = infer(
         "SELECT DaysSinceEpoch * 86400000 AS ts FROM src", "ts", source);
 
-    assertEquals(cols.size(), 1);
+    assertThat(cols.size()).isEqualTo(1);
     ResolvedColumnDefinition ts = cols.get(0);
-    assertEquals(ts.getRole(), ColumnRole.DATETIME);
-    assertEquals(ts.getDataType(), DataType.TIMESTAMP);
-    assertEquals(ts.getDateTimeFormat(), "1:MILLISECONDS:TIMESTAMP");
-    assertEquals(ts.getDateTimeGranularity(), "1:MILLISECONDS");
-    assertTrue(ts.isNotNull());
+    assertThat(ts.getRole()).isEqualTo(ColumnRole.DATETIME);
+    assertThat(ts.getDataType()).isEqualTo(DataType.TIMESTAMP);
+    assertThat(ts.getDateTimeFormat()).isEqualTo("1:MILLISECONDS:TIMESTAMP");
+    assertThat(ts.getDateTimeGranularity()).isEqualTo("1:MILLISECONDS");
+    assertThat(ts.isNotNull()).isTrue();
   }
 
   @Test
@@ -109,18 +107,18 @@ public class MaterializedViewSchemaInfererTest {
         "SELECT ts, SUM(amount) AS total, COUNT(*) AS cnt FROM src GROUP BY ts",
         "ts", source);
 
-    assertEquals(cols.size(), 3);
+    assertThat(cols.size()).isEqualTo(3);
 
     ResolvedColumnDefinition total = cols.get(1);
-    assertEquals(total.getName(), "total");
-    assertEquals(total.getRole(), ColumnRole.METRIC);
-    assertEquals(total.getDataType(), DataType.DOUBLE,
-        "SUM must land as DOUBLE per the aggregation catalog");
+    assertThat(total.getName()).isEqualTo("total");
+    assertThat(total.getRole()).isEqualTo(ColumnRole.METRIC);
+    assertThat(total.getDataType()).as("SUM must land as DOUBLE per the aggregation catalog")
+        .isEqualTo(DataType.DOUBLE);
 
     ResolvedColumnDefinition cnt = cols.get(2);
-    assertEquals(cnt.getName(), "cnt");
-    assertEquals(cnt.getRole(), ColumnRole.METRIC);
-    assertEquals(cnt.getDataType(), DataType.LONG, "COUNT must land as LONG per the catalog");
+    assertThat(cnt.getName()).isEqualTo("cnt");
+    assertThat(cnt.getRole()).isEqualTo(ColumnRole.METRIC);
+    assertThat(cnt.getDataType()).as("COUNT must land as LONG per the catalog").isEqualTo(DataType.LONG);
   }
 
   /// The most subtle inferer contract — sketches must serialize as BYTES end-to-end, NOT
@@ -137,13 +135,14 @@ public class MaterializedViewSchemaInfererTest {
         "SELECT ts, DISTINCTCOUNTRAWHLL(user_id) AS u_hll FROM src GROUP BY ts",
         "ts", source);
 
-    assertEquals(cols.size(), 2);
+    assertThat(cols.size()).isEqualTo(2);
     ResolvedColumnDefinition sketch = cols.get(1);
-    assertEquals(sketch.getName(), "u_hll");
-    assertEquals(sketch.getRole(), ColumnRole.METRIC);
-    assertEquals(sketch.getDataType(), DataType.BYTES,
-        "DISTINCTCOUNTRAWHLL must serialize as BYTES so the MV rewrite engine can re-aggregate "
-            + "the raw sketch on the query side. STRING would silently break re-aggregation.");
+    assertThat(sketch.getName()).isEqualTo("u_hll");
+    assertThat(sketch.getRole()).isEqualTo(ColumnRole.METRIC);
+    assertThat(sketch.getDataType())
+        .as("DISTINCTCOUNTRAWHLL must serialize as BYTES so the MV rewrite engine can re-aggregate "
+            + "the raw sketch on the query side. STRING would silently break re-aggregation.")
+        .isEqualTo(DataType.BYTES);
   }
 
   @Test
@@ -158,12 +157,13 @@ public class MaterializedViewSchemaInfererTest {
     List<ResolvedColumnDefinition> cols = infer(
         "SELECT c, a, ts, b FROM src", "ts", source);
 
-    assertEquals(cols.size(), 4);
-    assertEquals(cols.get(0).getName(), "c");
-    assertEquals(cols.get(1).getName(), "a");
-    assertEquals(cols.get(2).getName(), "ts");
-    assertEquals(cols.get(3).getName(), "b",
-        "Column order must mirror SELECT-list order so SHOW CREATE round-trips stably.");
+    assertThat(cols.size()).isEqualTo(4);
+    assertThat(cols.get(0).getName()).isEqualTo("c");
+    assertThat(cols.get(1).getName()).isEqualTo("a");
+    assertThat(cols.get(2).getName()).isEqualTo("ts");
+    assertThat(cols.get(3).getName())
+        .as("Column order must mirror SELECT-list order so SHOW CREATE round-trips stably.")
+        .isEqualTo("b");
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -176,10 +176,11 @@ public class MaterializedViewSchemaInfererTest {
         .setSchemaName("src")
         .addDateTime("ts", DataType.TIMESTAMP, "1:MILLISECONDS:TIMESTAMP", "1:DAYS")
         .build();
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class,
-        () -> infer("SELECT * FROM src", "ts", source));
-    assertTrue(ex.getMessage().contains("SELECT *"), ex.getMessage());
-    assertTrue(ex.getMessage().contains("explicit"), ex.getMessage());
+    DdlCompilationException ex = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> infer("SELECT * FROM src", "ts", source))
+        .actual();
+    assertThat(ex.getMessage().contains("SELECT *")).as(ex.getMessage()).isTrue();
+    assertThat(ex.getMessage().contains("explicit")).as(ex.getMessage()).isTrue();
   }
 
   @Test
@@ -192,9 +193,10 @@ public class MaterializedViewSchemaInfererTest {
         .addDateTime("ts", DataType.TIMESTAMP, "1:MILLISECONDS:TIMESTAMP", "1:DAYS")
         .addMetric("amount", DataType.DOUBLE)
         .build();
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class,
-        () -> infer("SELECT ts, SUM(amount) FROM src GROUP BY ts", "ts", source));
-    assertTrue(ex.getMessage().contains("AS alias"), ex.getMessage());
+    DdlCompilationException ex = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> infer("SELECT ts, SUM(amount) FROM src GROUP BY ts", "ts", source))
+        .actual();
+    assertThat(ex.getMessage().contains("AS alias")).as(ex.getMessage()).isTrue();
   }
 
   @Test
@@ -203,10 +205,11 @@ public class MaterializedViewSchemaInfererTest {
         .setSchemaName("src")
         .addDateTime("ts", DataType.TIMESTAMP, "1:MILLISECONDS:TIMESTAMP", "1:DAYS")
         .build();
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class,
-        () -> inferWithProperties("SELECT ts FROM src",
-            Map.of("bucketTimePeriod", "1d"), source));
-    assertTrue(ex.getMessage().contains("timeColumnName"), ex.getMessage());
+    DdlCompilationException ex = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> inferWithProperties("SELECT ts FROM src",
+            Map.of("bucketTimePeriod", "1d"), source))
+        .actual();
+    assertThat(ex.getMessage().contains("timeColumnName")).as(ex.getMessage()).isTrue();
   }
 
   @Test
@@ -217,9 +220,10 @@ public class MaterializedViewSchemaInfererTest {
         .addSingleValueDimension("city", DataType.STRING)
         .build();
     // timeColumnName='bucket' but no SELECT alias produces it.
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class,
-        () -> infer("SELECT ts, city FROM src", "bucket", source));
-    assertTrue(ex.getMessage().contains("bucket"), ex.getMessage());
+    DdlCompilationException ex = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> infer("SELECT ts, city FROM src", "bucket", source))
+        .actual();
+    assertThat(ex.getMessage().contains("bucket")).as(ex.getMessage()).isTrue();
   }
 
   @Test
@@ -230,9 +234,10 @@ public class MaterializedViewSchemaInfererTest {
         .addSingleValueDimension("a", DataType.STRING)
         .addSingleValueDimension("b", DataType.STRING)
         .build();
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class,
-        () -> infer("SELECT ts, a AS dup, b AS dup FROM src", "ts", source));
-    assertTrue(ex.getMessage().contains("duplicate"), ex.getMessage());
+    DdlCompilationException ex = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> infer("SELECT ts, a AS dup, b AS dup FROM src", "ts", source))
+        .actual();
+    assertThat(ex.getMessage().contains("duplicate")).as(ex.getMessage()).isTrue();
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -248,12 +253,14 @@ public class MaterializedViewSchemaInfererTest {
         .build();
     // 'no_such_column' does not exist in the source. Calcite's validator must catch this
     // at DDL-compile time rather than letting it pass to MV-create time.
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class,
-        () -> infer("SELECT ts, no_such_column FROM src", "ts", source));
-    assertTrue(ex.getMessage().toLowerCase().contains("no_such_column")
-        || ex.getMessage().toLowerCase().contains("not found")
-        || ex.getMessage().toLowerCase().contains("calcite"),
-        "Calcite validator must surface the unknown column; got: " + ex.getMessage());
+    DdlCompilationException ex = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> infer("SELECT ts, no_such_column FROM src", "ts", source))
+        .actual();
+    assertThat(ex.getMessage().toLowerCase().contains("no_such_column")
+            || ex.getMessage().toLowerCase().contains("not found")
+            || ex.getMessage().toLowerCase().contains("calcite"))
+        .as("Calcite validator must surface the unknown column; got: " + ex.getMessage())
+        .isTrue();
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -266,9 +273,10 @@ public class MaterializedViewSchemaInfererTest {
         "SELECT ts FROM src", null, "mv",
         Map.of("timeColumnName", "ts"),
         /* tableCache = */ null);
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class,
-        () -> MaterializedViewSchemaInferer.infer(input));
-    assertTrue(ex.getMessage().contains("TableCache"), ex.getMessage());
+    DdlCompilationException ex = assertThatExceptionOfType(DdlCompilationException.class)
+        .isThrownBy(() -> MaterializedViewSchemaInferer.infer(input))
+        .actual();
+    assertThat(ex.getMessage().contains("TableCache")).as(ex.getMessage()).isTrue();
   }
 
   // ---------------------------------------------------------------------------------------------
