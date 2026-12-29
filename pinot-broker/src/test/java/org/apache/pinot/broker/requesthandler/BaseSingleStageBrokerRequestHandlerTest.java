@@ -133,7 +133,6 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -2517,12 +2516,12 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         List.of(overriddenTable), override, serverRequest, new PinotConfiguration(brokerConfig),
         new QueryConfig(null, tableDisableGroovy, null, null, null, null)).handleRequest(sql);
     if (allowed) {
-      assertThat(response.getExceptions()).isEmpty();
-      assertThat(serverRequest.get()).isNotNull();
+      assertEquals(response.getExceptions(), List.of());
+      assertNotNull(serverRequest.get());
     } else {
       assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
           "Groovy transform functions are disabled for queries");
-      assertThat(serverRequest.get()).isNull();
+      assertNull(serverRequest.get());
     }
   }
 
@@ -3369,14 +3368,16 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         }
       }.handleRequest("SELECT ts, SUM(revenue) FROM baseTable WHERE revenue > 5 GROUP BY ts");
       TableRouteInfo executedRoute = baseDisablesGroovy ? fallbackRoute.get() : splitBaseRoute.get();
-      assertThat(baseDisablesGroovy ? splitBaseRoute.get() : fallbackRoute.get()).isNull();
+      assertNull(baseDisablesGroovy ? splitBaseRoute.get() : fallbackRoute.get());
       PinotQuery offlineQuery = executedRoute.getOfflineBrokerRequest().getPinotQuery();
-      assertThat(offlineQuery.getDataSource().getTableName()).isEqualTo(baseOfflineTable);
+      assertEquals(offlineQuery.getDataSource().getTableName(), baseOfflineTable);
       Expression fullFilter = CalciteSqlParser.compileToExpression("revenue > 5");
       if (baseDisablesGroovy) {
-        assertThat(offlineQuery.getFilterExpression()).isEqualTo(fullFilter);
+        assertEquals(offlineQuery.getFilterExpression(), fullFilter);
       } else {
-        assertThat(offlineQuery.getFilterExpression().getFunctionCall().getOperands()).contains(fullFilter).hasSize(2);
+        List<Expression> filters = offlineQuery.getFilterExpression().getFunctionCall().getOperands();
+        assertEquals(filters.size(), 2);
+        assertTrue(filters.contains(fullFilter), filters.toString());
       }
     }
   }
