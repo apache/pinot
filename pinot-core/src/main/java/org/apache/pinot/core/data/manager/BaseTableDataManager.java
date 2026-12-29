@@ -111,6 +111,7 @@ import org.apache.pinot.segment.spi.index.startree.StarTreeV2;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoader;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderContext;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
+import org.apache.pinot.segment.spi.loader.SegmentTierMoveException;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
@@ -2170,12 +2171,12 @@ public abstract class BaseTableDataManager implements TableDataManager {
       IndexLoadingConfig indexLoadingConfig, @Nullable SegmentZKMetadata zkMetadata) {
     try {
       return initSegmentDirectory(segmentName, segmentCrc, indexLoadingConfig, zkMetadata);
-    } catch (SyncFailedException e) {
-      // The segment was to be moved to another tier, but the moved copy cannot be made durable. The segment is left
+    } catch (SegmentTierMoveException e) {
+      // The segment could not be moved to another tier, e.g. its copy could not be made or synced. The segment is left
       // where it was, and may hold server-local state the deep-store copy lacks, so fail the load instead of
       // downloading the segment.
       throw new UncheckedIOException(
-          "Failed to sync segment: " + segmentName + " of table: " + _tableNameWithType + " moved to another tier", e);
+          "Failed to move segment: " + segmentName + " of table: " + _tableNameWithType + " to another tier", e);
     } catch (Exception e) {
       _logger.warn("Failed to initialize SegmentDirectory for segment: {} with error: {}", segmentName, e.getMessage());
       return null;

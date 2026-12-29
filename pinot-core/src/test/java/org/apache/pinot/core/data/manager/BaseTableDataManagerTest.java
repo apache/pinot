@@ -88,6 +88,7 @@ import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoader;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderContext;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderRegistry;
+import org.apache.pinot.segment.spi.loader.SegmentTierMoveException;
 import org.apache.pinot.segment.spi.partition.metadata.ColumnPartitionMetadata;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
@@ -2053,11 +2054,42 @@ public class BaseTableDataManagerTest {
           .thenThrow(new IOException("sync failed"));
       UncheckedIOException e = expectThrows(UncheckedIOException.class,
           () -> tableDataManager.addNewOnlineSegment(zkMetadata, createTierIndexLoadingConfig(TIER_TABLE_CONFIG)));
-      assertTrue(e.getCause() instanceof SyncFailedException);
+      assertTrue(e.getCause() instanceof SegmentTierMoveException);
+      assertTrue(e.getCause().getCause() instanceof SyncFailedException);
     }
     assertEquals(tableDataManager.getNumSegments(), 0);
     // The segment is left where it was, not moved.
     assertEquals(new SegmentMetadataImpl(indexDir).getTotalDocs(), 5);
+    assertFalse(tierDataDir.exists());
+  }
+
+  /// Like a sync failure, a failure to copy the segment to its tier, e.g. because the tier ran out of space, fails the
+  /// load instead of replacing the segment, and its server-local state, with a download.
+  @Test
+  public void testAddSegmentMovedToNewTierCopyFailureFailsLoad()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    // The deep-store copy, without the server-local snapshot, which a fallback download would replace the segment with.
+    SegmentZKMetadata zkMetadata = makeRawSegment(indexDir,
+        new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION), false);
+    zkMetadata.setTier(TIER_NAME);
+    File snapshotFile = writeValidDocIdsSnapshot(indexDir);
+
+    BaseTableDataManager tableDataManager = createTableManager();
+    File tierDataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG);
+    try (MockedStatic<org.apache.pinot.common.utils.FileUtils> fileUtils =
+        mockStatic(org.apache.pinot.common.utils.FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> org.apache.pinot.common.utils.FileUtils.moveDirectoryDurably(eq(indexDir), any(File.class),
+          eq(true)))
+          .thenThrow(new IOException("copy failed"));
+      UncheckedIOException e = expectThrows(UncheckedIOException.class,
+          () -> tableDataManager.addNewOnlineSegment(zkMetadata, createTierIndexLoadingConfig(TIER_TABLE_CONFIG)));
+      assertTrue(e.getCause() instanceof SegmentTierMoveException);
+      assertEquals(e.getCause().getCause().getMessage(), "copy failed");
+    }
+    // The segment is not downloaded: it is left where it was, still holding its server-local file.
+    assertEquals(tableDataManager.getNumSegments(), 0);
+    assertEquals(FileUtils.readFileToString(snapshotFile, StandardCharsets.UTF_8), "server-local");
     assertFalse(tierDataDir.exists());
   }
 

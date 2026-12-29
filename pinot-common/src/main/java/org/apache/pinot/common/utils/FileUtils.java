@@ -226,7 +226,8 @@ public class FileUtils {
   /// Without `sync`, `destDir` is deleted and `srcDir` moved to it, with nothing synced.
   /// @throws SyncFailedException if the moved directory cannot be synced. Nothing is changed then: `srcDir` and
   ///                             `destDir` are as they were, and the copy, if one was made, is deleted.
-  /// @throws IOException if the directory cannot be copied, `destDir` cannot be deleted or the rename fails
+  /// @throws IOException if the directory cannot be copied (the partial copy is then deleted), `destDir` cannot be
+  ///                     deleted or the rename fails
   public static void moveDirectoryDurably(File srcDir, File destDir, boolean sync)
       throws IOException {
     if (!sync) {
@@ -249,7 +250,13 @@ public class FileUtils {
     if (!sameFileStore) {
       movedDir = new File(parentDir, destDir.getName() + CommonConstants.Segment.SEGMENT_TEMP_DIR_SUFFIX);
       org.apache.commons.io.FileUtils.deleteDirectory(movedDir);
-      org.apache.commons.io.FileUtils.copyDirectory(srcDir, movedDir);
+      try {
+        org.apache.commons.io.FileUtils.copyDirectory(srcDir, movedDir);
+      } catch (IOException e) {
+        // E.g. the destination ran out of space: do not leave the partial copy behind.
+        org.apache.commons.io.FileUtils.deleteQuietly(movedDir);
+        throw e;
+      }
     }
     try {
       syncDirectoryRecursively(movedDir);

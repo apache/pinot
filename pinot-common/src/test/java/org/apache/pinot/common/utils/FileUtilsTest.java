@@ -221,6 +221,35 @@ public class FileUtilsTest {
   }
 
   @Test
+  public void testMoveDirectoryDurablyAcrossFileSystemsCopyFailureChangesNothing()
+      throws IOException {
+    Path root = Files.createTempDirectory("FileUtilsTest");
+    try {
+      File srcDir = createDirWithFile(root, "src", "new");
+      File destDir = createDirWithFile(root, "dest", "old");
+      File copyDir = new File(root.toFile(), "dest" + CommonConstants.Segment.SEGMENT_TEMP_DIR_SUFFIX);
+
+      try (MockedStatic<org.apache.commons.io.FileUtils> commonsFileUtils =
+          Mockito.mockStatic(org.apache.commons.io.FileUtils.class, Mockito.CALLS_REAL_METHODS)) {
+        // The copy fails part way, e.g. because the destination runs out of space.
+        commonsFileUtils.when(() -> org.apache.commons.io.FileUtils.copyDirectory(srcDir, copyDir))
+            .thenAnswer(invocation -> {
+              invocation.callRealMethod();
+              throw new IOException("copy failed");
+            });
+        IOException e = expectThrows(IOException.class, () -> FileUtils.syncAndMoveDirectory(srcDir, destDir, false));
+        assertEquals(e.getMessage(), "copy failed");
+      }
+      // The source may be the only copy: it is kept, and the partial copy is deleted.
+      assertEquals(readFile(srcDir), "new");
+      assertEquals(readFile(destDir), "old");
+      assertFalse(copyDir.exists());
+    } finally {
+      org.apache.commons.io.FileUtils.deleteQuietly(root.toFile());
+    }
+  }
+
+  @Test
   public void testMoveDirectoryWithoutSync()
       throws IOException {
     Path root = Files.createTempDirectory("FileUtilsTest");

@@ -33,6 +33,7 @@ import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoader;
 import org.apache.pinot.segment.spi.loader.SegmentDirectoryLoaderContext;
 import org.apache.pinot.segment.spi.loader.SegmentLoader;
+import org.apache.pinot.segment.spi.loader.SegmentTierMoveException;
 import org.apache.pinot.segment.spi.store.SegmentDirectory;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.slf4j.Logger;
@@ -93,10 +94,19 @@ public class TierBasedSegmentDirectoryLoader implements SegmentDirectoryLoader {
         LOGGER.warn("The destDir: {} exists on targetTier: {} and is replaced", destDir, targetTierName);
       }
       // Across filesystems the move copies the segment and deletes the source, leaving the copy as the only local one,
-      // so the copy is made durable before the source is deleted. If it cannot be synced, a SyncFailedException is
-      // thrown and the segment is left at the source.
-      org.apache.pinot.common.utils.FileUtils.moveDirectoryDurably(srcDir, destDir,
-          segmentLoaderContext.isSyncSegmentOnLoad());
+      // so the copy is made durable before the source is deleted. If the copy or its sync fails, the segment is left
+      // at the source.
+      boolean syncSegmentOnLoad = segmentLoaderContext.isSyncSegmentOnLoad();
+      try {
+        org.apache.pinot.common.utils.FileUtils.moveDirectoryDurably(srcDir, destDir, syncSegmentOnLoad);
+      } catch (IOException e) {
+        if (!syncSegmentOnLoad) {
+          throw e;
+        }
+        throw new SegmentTierMoveException(
+            "Failed to move segment: " + segmentName + " from: " + srcDir + " to: " + destDir + " on targetTier: "
+                + targetTierName, e);
+      }
     }
     SegmentDirectory segmentDirectory;
     if (!destDir.exists()) {
