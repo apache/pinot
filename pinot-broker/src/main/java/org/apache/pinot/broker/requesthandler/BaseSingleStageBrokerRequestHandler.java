@@ -919,14 +919,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
 
     // Validate the actual server requests, including expressions introduced by table rewrites.
-    if (!transportSupportsGroovy) {
+    GroovyPolicy groovyPolicy = transportSupportsGroovy ? GroovyPolicy.fromDisableFlag(handlerContext._disableGroovy)
+        : GroovyPolicy.DISABLED_FOR_GRPC;
+    if (!transportSupportsGroovy || offlineOverrides != null || realtimeOverrides != null) {
       try {
-        if (offlineBrokerRequest != null) {
-          validateGroovyScript(offlineBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC, subqueries);
-        }
-        if (realtimeBrokerRequest != null) {
-          validateGroovyScript(realtimeBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC, subqueries);
-        }
+        rejectDisabledGroovy(new BrokerRequest[]{offlineBrokerRequest, realtimeBrokerRequest}, groovyPolicy,
+            subqueries);
       } catch (BadQueryRequestException e) {
         requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
         _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
@@ -1130,8 +1128,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           requesterIdentity, requestContext, brokerRequest, serverPinotQuery, schema, materializedViewContext,
           routeInfo, remainingTimeMs, errorMsgs, numPrunedSegmentsTotal, database, tableName, userRawTableName,
           rlsFiltersApplied, serverStats, selectedRoutingManager, routeProvider, queryWasLogged,
-          requests -> authorizeRewrittenLookups(requests, lookupTableNames, requestId, query,
-              requestContext, userTableName, requesterIdentity, httpHeaders, accessControl, getCursor, subqueries));
+          requests -> {
+            authorizeRewrittenLookups(requests, lookupTableNames, requestId, query, requestContext, userTableName,
+                requesterIdentity, httpHeaders, accessControl, getCursor, subqueries);
+            rejectDisabledGroovy(requests, groovyPolicy, subqueries);
+          });
       if (viewSplitResponse != null) {
         return viewSplitResponse;
       }
@@ -2341,6 +2342,19 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   @VisibleForTesting
   static void validateGroovyScript(PinotQuery pinotQuery, boolean disableGroovy) {
     validateGroovyScript(pinotQuery, GroovyPolicy.fromDisableFlag(disableGroovy), new PartitionedSubqueries());
+  }
+
+  /// Rejects Groovy that a table rewrite, such as an expression override, added to the server requests.
+  private static void rejectDisabledGroovy(BrokerRequest[] requests, GroovyPolicy policy,
+      PartitionedSubqueries subqueries) {
+    if (policy == GroovyPolicy.ALLOWED) {
+      return;
+    }
+    for (BrokerRequest request : requests) {
+      if (request != null) {
+        validateGroovyScript(request.getPinotQuery(), policy, subqueries);
+      }
+    }
   }
 
   private static void validateGroovyScript(PinotQuery pinotQuery, GroovyPolicy policy,
