@@ -1505,6 +1505,8 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     prepareStageForDispatch(fragment, queryOptions);
     try {
       stagePlans = _queryDispatcher.explain(requestContext, fragment, queryTimeoutMs, queryOptions);
+    } catch (QueryException e) {
+      throw e;
     } catch (Exception e) {
       PlanNode fragmentRoot = fragment.getPlanFragment().getFragmentRoot();
       throw new RuntimeException("Cannot obtain physical plan for fragment " + fragmentRoot.explain(), e);

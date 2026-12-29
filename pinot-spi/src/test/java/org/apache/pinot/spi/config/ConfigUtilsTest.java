@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import org.apache.pinot.spi.config.table.IndexingConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.stream.OffsetCriteria;
@@ -120,6 +121,33 @@ public class ConfigUtilsTest {
 
     assertEquals(resolvedConfig.getStreamConfigs().get("escaped"), "${file:fallback}");
     assertEquals(resolvedConfig.getStreamConfigs().get("unescaped"), "fallback");
+  }
+
+  @Test
+  public void testTemplateResolver() {
+    String key = "ConfigUtilsTest.templateResolver";
+    String template = "${" + key + ":fallback}";
+    Function<String, List<String>> resolver = ConfigUtils.newTemplateResolver();
+    try {
+      for (String literal : List.of("", "literal", "prefix" + template, template + "suffix", "$" + key)) {
+        assertEquals(resolver.apply(literal), List.of(literal));
+      }
+      assertEquals(resolver.apply("$" + template), List.of(template));
+
+      // Literals and escaped templates have not read the variables yet. The first template reads them once.
+      System.setProperty(key, "first");
+      assertEquals(resolver.apply(template), List.of("first", "fallback"));
+      System.setProperty(key, "second");
+      assertEquals(resolver.apply(template), List.of("first", "fallback"));
+      assertEquals(ConfigUtils.newTemplateResolver().apply(template), List.of("second", "fallback"));
+      assertEquals(ConfigUtils.newTemplateResolver().apply("${" + key + "}"), List.of("second"));
+    } finally {
+      System.clearProperty(key);
+    }
+    assertEquals(ConfigUtils.newTemplateResolver().apply(template), List.of("fallback"));
+    RuntimeException e = expectThrows(RuntimeException.class,
+        () -> ConfigUtils.newTemplateResolver().apply("${" + key + "}"));
+    assertEquals(e.getMessage(), "Missing environment Variable: " + key);
   }
 
   private void testIndexingWithConfig(Map<String, String> configOverride) {

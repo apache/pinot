@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
+import javax.annotation.Nullable;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.failuredetector.FailureDetector;
 import org.apache.pinot.common.metrics.BrokerMetrics;
@@ -71,6 +72,7 @@ import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class QueryDispatcherTest extends QueryTestSet {
@@ -78,6 +80,7 @@ public class QueryDispatcherTest extends QueryTestSet {
   private static final int QUERY_SERVER_COUNT = 2;
 
   private final Map<Integer, QueryServer> _queryServerMap = new HashMap<>();
+  private final List<QueryRunner> _queryRunners = new ArrayList<>();
 
   private QueryEnvironment _queryEnvironment;
   private QueryDispatcher _queryDispatcher;
@@ -88,6 +91,7 @@ public class QueryDispatcherTest extends QueryTestSet {
     for (int i = 0; i < QUERY_SERVER_COUNT; i++) {
       int availablePort = QueryTestUtils.getAvailablePort();
       QueryRunner queryRunner = Mockito.mock(QueryRunner.class);
+      _queryRunners.add(queryRunner);
       QueryServer queryServer = Mockito.spy(new QueryServer(availablePort, queryRunner));
       queryServer.start();
       _queryServerMap.put(availablePort, queryServer);
@@ -331,6 +335,34 @@ public class QueryDispatcherTest extends QueryTestSet {
       Assert.assertTrue(e.getMessage().contains("Error dispatching query"));
     }
     Mockito.reset(failingQueryServer);
+  }
+
+  @DataProvider
+  public Object[][] explainErrors() {
+    // The response to an error without a code is also what a server that does not send codes returns
+    return new Object[][]{
+        {QueryErrorCode.QUERY_VALIDATION.asException("foo"), QueryErrorCode.QUERY_VALIDATION},
+        {new RuntimeException("foo"), null}
+    };
+  }
+
+  @Test(dataProvider = "explainErrors")
+  public void testExplainKeepsServerErrorCode(RuntimeException serverError, @Nullable QueryErrorCode expected) {
+    for (QueryRunner queryRunner : _queryRunners) {
+      Mockito.when(queryRunner.explainQuery(Mockito.any(), Mockito.any(), Mockito.any())).thenThrow(serverError);
+    }
+    DispatchablePlanFragment fragment =
+        _queryEnvironment.planQuery("SELECT * FROM a").getQueryStagesWithoutRoot().iterator().next();
+    RequestContext context = new DefaultRequestContext();
+    context.setRequestId(REQUEST_ID_GEN.getAndIncrement());
+    try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
+      RuntimeException e = expectThrows(RuntimeException.class,
+          () -> _queryDispatcher.explain(context, fragment, 10_000L, Map.of()));
+      assertTrue(e.getMessage().contains("foo"), e.getMessage());
+      assertEquals(QueryErrorCode.fromThrowable(e, null), expected);
+    } finally {
+      _queryRunners.forEach(Mockito::reset);
+    }
   }
 
   @Test

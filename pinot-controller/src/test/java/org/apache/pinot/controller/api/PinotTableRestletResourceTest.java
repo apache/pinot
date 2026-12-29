@@ -21,8 +21,12 @@ package org.apache.pinot.controller.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.Lists;
+import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -40,6 +44,7 @@ import org.apache.pinot.client.admin.TableAdminClient;
 import org.apache.pinot.client.admin.TaskAdminClient;
 import org.apache.pinot.client.admin.ZookeeperAdminClient;
 import org.apache.pinot.common.restlet.resources.RebalanceResult;
+import org.apache.pinot.controller.api.resources.CopyTablePayload;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.controller.helix.core.minion.ClusterInfoAccessor;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
@@ -50,6 +55,7 @@ import org.apache.pinot.controller.helix.core.minion.generator.BaseTaskGenerator
 import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
+import org.apache.pinot.spi.config.TableConfigs;
 import org.apache.pinot.spi.config.table.QuotaConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
@@ -62,6 +68,7 @@ import org.apache.pinot.spi.config.table.assignment.InstanceTagPoolConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -576,7 +583,7 @@ public class PinotTableRestletResourceTest extends ControllerTest {
   public void testCreateTableRejectsNonDeterministicSchemaTransform()
       throws Exception {
     String tableName = "nonDeterministicSchemaTransform";
-    Schema schema = DEFAULT_INSTANCE.createDummySchema(tableName);
+    Schema schema = createDummySchema(tableName);
     schema.getFieldSpecFor("dimA").setTransformFunction("now()");
 
     // Seed below the schema REST validation layer to model a schema persisted before this validation existed.
@@ -1480,6 +1487,84 @@ public class PinotTableRestletResourceTest extends ControllerTest {
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
     }
     tableClient().recommendConfig(request);
+  }
+
+  @Test
+  public void testGroovyInTemplateIsRejectedWhenDisabled()
+      throws Exception {
+    String tableName = "groovyTemplateTable";
+    Schema schema = createDummySchema(tableName);
+    DEFAULT_INSTANCE.addSchema(schema);
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setTransformConfigs(
+        List.of(new TransformConfig("metricA", "${unset.test.variable:Groovy({6 * 7})}")));
+    TableConfig offline = getOfflineTableBuilder(tableName).setIngestionConfig(ingestionConfig).build();
+    TableConfig realtime = getRealtimeTableBuilder(tableName).setIngestionConfig(ingestionConfig).build();
+    // The last request creates the table when Groovy is allowed.
+    List<Pair<String, String>> requests = List.of(
+        Pair.of("/tables/validate", offline.toJsonString()),
+        Pair.of("/tableConfigs/validate", new TableConfigs(tableName, schema, offline, null).toJsonString()),
+        Pair.of("/tableConfigs/validate", new TableConfigs(tableName, schema, null, realtime).toJsonString()),
+        Pair.of("/tables", offline.toJsonString()));
+    DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+    try {
+      assertTemplateRequests(requests, 400);
+    } finally {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+    }
+    assertTemplateRequests(requests, 200);
+  }
+
+  private static void assertTemplateRequests(List<Pair<String, String>> requests, int expectedStatus)
+      throws IOException {
+    for (Pair<String, String> request : requests) {
+      Pair<Integer, String> response = ControllerTest.postRequestWithStatusCode(
+          DEFAULT_INSTANCE.getControllerBaseApiUrl() + request.getLeft() + "?validationTypesToSkip=ALL",
+          request.getRight());
+      assertEquals(response.getLeft(), Integer.valueOf(expectedStatus), request.getLeft() + ": " + response.getRight());
+    }
+  }
+
+  @Test
+  public void testCopyTableRejectsSchemaGroovyWhenDisabled()
+      throws Exception {
+    String tableName = "copyGroovySchemaTable";
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(tableName)
+        .addSingleValueDimension("answer", DataType.INT)
+        .addDateTime("timeColumn", DataType.INT, "1:DAYS:EPOCH", "1:DAYS")
+        .build();
+    schema.getFieldSpecFor("answer").setTransformFunction("Groovy({6 * 7})");
+    Map<String, String> sourceResponses = Map.of(
+        "/tables/" + tableName + "/schema", schema.toSingleLineJsonString(),
+        "/tables/" + tableName, JsonUtils.newObjectNode()
+            .set("REALTIME", getRealtimeTableBuilder(tableName).build().toJsonNode()).toString(),
+        "/tables/" + tableName + "/consumerWatermarks", "{\"watermarks\":[]}");
+    HttpServer sourceController = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    sourceController.createContext("/", exchange -> {
+      byte[] body = sourceResponses.get(exchange.getRequestURI().getPath()).getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(200, body.length);
+      exchange.getResponseBody().write(body);
+      exchange.close();
+    });
+    sourceController.start();
+    try {
+      String payload = JsonUtils.objectToString(
+          new CopyTablePayload("http://localhost:" + sourceController.getAddress().getPort(), null, "DefaultTenant",
+              "DefaultTenant", null));
+      String copyUrl = DEFAULT_INSTANCE.getControllerBaseApiUrl() + "/tables/" + tableName + "/copy";
+      assertTrue(ControllerTest.sendPostRequest(copyUrl + "?dryRun=true", payload).contains("Dry run"));
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+      for (boolean dryRun : new boolean[]{true, false}) {
+        Pair<Integer, String> response =
+            ControllerTest.postRequestWithStatusCode(copyUrl + "?dryRun=" + dryRun, payload);
+        assertEquals(response.getLeft(), Integer.valueOf(400), response.getRight());
+        assertTrue(response.getRight().contains("Invalid copied table config"), response.getRight());
+      }
+      assertNull(DEFAULT_INSTANCE.getHelixResourceManager().getSchema(tableName));
+    } finally {
+      sourceController.stop(0);
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+    }
   }
 
   @AfterMethod
