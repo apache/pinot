@@ -1106,7 +1106,7 @@ public class PinotTableRestletResource {
       if (schema == null) {
         throw new SchemaNotFoundException("Failed to find schema for table: " + tableNameWithType);
       }
-      TableConfigUtils.validate(tableConfig, schema, skipTypes,
+      TableConfigUtils.validateUnresolved(tableConfig, schema, skipTypes,
           getUnresolvedTableConfig(_pinotHelixResourceManager, tableNameWithType));
       TaskConfigUtils.validateTaskConfigs(tableConfig, schema, _pinotTaskManager, skipTypes);
       TableConfigValidatorRegistry.validate(tableConfig, schema);

@@ -25,9 +25,11 @@ import com.fasterxml.jackson.databind.node.JsonNodeType;
 import com.google.common.base.Suppliers;
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.function.Supplier;
-import java.util.function.UnaryOperator;
+import javax.annotation.Nullable;
 import org.apache.pinot.spi.utils.JsonUtils;
 
 
@@ -46,11 +48,18 @@ public class ConfigUtils {
     return applyConfigWithEnvVariablesAndSystemProperties(getEnvVariablesAndSystemProperties(), config);
   }
 
-  /// Returns a resolver for single strings that follows the same template and escaping rules. It returns a literal as
-  /// is, and reads the environment variables and system properties once, when it resolves its first template.
-  public static UnaryOperator<String> newTemplateResolver() {
+  /// Returns a resolver for single strings that follows the same template and escaping rules. It returns the value the
+  /// string has on this instance, followed by the default value of the template if that differs, because an instance
+  /// without the variable uses the default. It reads the environment variables and system properties once, when it
+  /// resolves its first template.
+  public static Function<String, List<String>> newTemplateResolver() {
     Supplier<Map<String, String>> configValues = Suppliers.memoize(ConfigUtils::getEnvVariablesAndSystemProperties);
-    return value -> resolveTemplate(configValues, value);
+    return field -> {
+      String value = resolveTemplate(configValues, field);
+      String[] template = parseTemplate(field);
+      return template == null || template.length == 1 || template[1].equals(value) ? List.of(value)
+          : List.of(value, template[1]);
+    };
   }
 
   private static Map<String, String> getEnvVariablesAndSystemProperties() {
@@ -117,17 +126,22 @@ public class ConfigUtils {
     if (field.startsWith("$${") && field.endsWith("}")) {
       return field.substring(1);
     }
-    if (field.startsWith("${") && field.endsWith("}")) {
-      String[] envVarSplits = field.substring(2, field.length() - 1).split(":", 2);
-      String envVarKey = envVarSplits[0];
-      String value = configValues.get().get(envVarKey);
-      if (value != null) {
-        return value;
-      } else if (envVarSplits.length > 1) {
-        return envVarSplits[1];
-      }
-      throw new RuntimeException("Missing environment Variable: " + envVarKey);
+    String[] envVarSplits = parseTemplate(field);
+    if (envVarSplits == null) {
+      return field;
     }
-    return field;
+    String envVarKey = envVarSplits[0];
+    String value = configValues.get().get(envVarKey);
+    if (value != null) {
+      return value;
+    } else if (envVarSplits.length > 1) {
+      return envVarSplits[1];
+    }
+    throw new RuntimeException("Missing environment Variable: " + envVarKey);
+  }
+
+  @Nullable
+  private static String[] parseTemplate(String field) {
+    return field.startsWith("${") && field.endsWith("}") ? field.substring(2, field.length() - 1).split(":", 2) : null;
   }
 }

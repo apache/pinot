@@ -22,7 +22,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.auto.service.AutoService;
 import com.google.common.base.Preconditions;
 import java.io.IOException;
-import java.util.function.UnaryOperator;
+import java.util.List;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.evaluator.FunctionEvaluatorFactory;
 import org.apache.pinot.spi.recordtransformer.enricher.RecordEnricher;
@@ -55,13 +56,14 @@ public class CustomFunctionEnricherFactory implements RecordEnricherFactory {
       throw new IllegalArgumentException("Failed to parse custom function enricher config", e);
     }
     if (validationConfig.isGroovyDisabled()) {
-      rejectGroovy(config, UnaryOperator.identity());
+      rejectGroovy(config, List::of);
     }
   }
 
   /// Rejects Groovy and null functions, and validates nothing else. Properties without a function map pass, also when
   /// they can't be parsed, because no enricher can be created from them.
-  public static void rejectGroovy(@Nullable JsonNode enricherProps, UnaryOperator<String> templateResolver) {
+  public static void rejectGroovy(@Nullable JsonNode enricherProps,
+      Function<String, List<String>> templateResolver) {
     if (enricherProps == null) {
       return;
     }
@@ -76,10 +78,12 @@ public class CustomFunctionEnricherFactory implements RecordEnricherFactory {
     }
   }
 
-  private static void rejectGroovy(CustomFunctionEnricherConfig config, UnaryOperator<String> templateResolver) {
+  private static void rejectGroovy(CustomFunctionEnricherConfig config,
+      Function<String, List<String>> templateResolver) {
     for (String function : config.getFieldToFunctionMap().values()) {
       Preconditions.checkArgument(function != null, "fieldToFunctionMap must not contain a null entry");
-      Preconditions.checkArgument(!FunctionEvaluatorFactory.isGroovyExpression(templateResolver.apply(function)),
+      Preconditions.checkArgument(
+          templateResolver.apply(function).stream().noneMatch(FunctionEvaluatorFactory::isGroovyExpression),
           "Groovy expression is not allowed for enrichment");
     }
   }

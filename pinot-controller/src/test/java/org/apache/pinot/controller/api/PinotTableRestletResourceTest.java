@@ -54,6 +54,7 @@ import org.apache.pinot.controller.helix.core.minion.generator.BaseTaskGenerator
 import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
+import org.apache.pinot.spi.config.TableConfigs;
 import org.apache.pinot.spi.config.table.QuotaConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
@@ -581,7 +582,7 @@ public class PinotTableRestletResourceTest extends ControllerTest {
   public void testCreateTableRejectsNonDeterministicSchemaTransform()
       throws Exception {
     String tableName = "nonDeterministicSchemaTransform";
-    Schema schema = DEFAULT_INSTANCE.createDummySchema(tableName);
+    Schema schema = createDummySchema(tableName);
     schema.getFieldSpecFor("dimA").setTransformFunction("now()");
 
     // Seed below the schema REST validation layer to model a schema persisted before this validation existed.
@@ -1467,6 +1468,42 @@ public class PinotTableRestletResourceTest extends ControllerTest {
   }
 
   @Test
+  public void testGroovyInTemplateIsRejectedWhenDisabled()
+      throws Exception {
+    String tableName = "groovyTemplateTable";
+    Schema schema = createDummySchema(tableName);
+    DEFAULT_INSTANCE.addSchema(schema);
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setTransformConfigs(
+        List.of(new TransformConfig("metricA", "${unset.test.variable:Groovy({6 * 7})}")));
+    TableConfig offline = getOfflineTableBuilder(tableName).setIngestionConfig(ingestionConfig).build();
+    TableConfig realtime = getRealtimeTableBuilder(tableName).setIngestionConfig(ingestionConfig).build();
+    // The last request creates the table when Groovy is allowed.
+    List<Pair<String, String>> requests = List.of(
+        Pair.of("/tables/validate", offline.toJsonString()),
+        Pair.of("/tableConfigs/validate", new TableConfigs(tableName, schema, offline, null).toJsonString()),
+        Pair.of("/tableConfigs/validate", new TableConfigs(tableName, schema, null, realtime).toJsonString()),
+        Pair.of("/tables", offline.toJsonString()));
+    DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+    try {
+      assertTemplateRequests(requests, 400);
+    } finally {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+    }
+    assertTemplateRequests(requests, 200);
+  }
+
+  private static void assertTemplateRequests(List<Pair<String, String>> requests, int expectedStatus)
+      throws IOException {
+    for (Pair<String, String> request : requests) {
+      Pair<Integer, String> response = ControllerTest.postRequestWithStatusCode(
+          DEFAULT_INSTANCE.getControllerBaseApiUrl() + request.getLeft() + "?validationTypesToSkip=ALL",
+          request.getRight());
+      assertEquals(response.getLeft(), Integer.valueOf(expectedStatus), request.getLeft() + ": " + response.getRight());
+    }
+  }
+
+  @Test
   public void testCopyTableRejectsSchemaGroovyWhenDisabled()
       throws Exception {
     String tableName = "copyGroovySchemaTable";
@@ -1496,9 +1533,10 @@ public class PinotTableRestletResourceTest extends ControllerTest {
       assertTrue(ControllerTest.sendPostRequest(copyUrl + "?dryRun=true", payload).contains("Dry run"));
       DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
       for (boolean dryRun : new boolean[]{true, false}) {
-        IOException e = expectThrows(IOException.class,
-            () -> ControllerTest.sendPostRequest(copyUrl + "?dryRun=" + dryRun, payload));
-        assertTrue(e.getMessage().contains("Invalid copied table config"), e.getMessage());
+        Pair<Integer, String> response =
+            ControllerTest.postRequestWithStatusCode(copyUrl + "?dryRun=" + dryRun, payload);
+        assertEquals(response.getLeft(), Integer.valueOf(400), response.getRight());
+        assertTrue(response.getRight().contains("Invalid copied table config"), response.getRight());
       }
       assertNull(DEFAULT_INSTANCE.getHelixResourceManager().getSchema(tableName));
     } finally {

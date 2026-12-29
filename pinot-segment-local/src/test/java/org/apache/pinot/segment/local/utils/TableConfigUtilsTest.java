@@ -5496,12 +5496,81 @@ public class TableConfigUtilsTest {
     TableConfigUtils.setDisableGroovy(true);
     try {
       RuntimeException e = expectThrows(RuntimeException.class,
-          () -> TableConfigUtils.validate(tableConfig, schema, skipTypes));
+          () -> TableConfigUtils.validateUnresolved(tableConfig, schema, skipTypes, null));
       assertTrue(e.getMessage().contains("Groovy"), e.getMessage());
     } finally {
       TableConfigUtils.setDisableGroovy(false);
     }
-    TableConfigUtils.validate(tableConfig, schema, skipTypes);
+    TableConfigUtils.validateUnresolved(tableConfig, schema, skipTypes, null);
+  }
+
+  /// Each server resolves the stored template on its own, so one without the variable uses the default value.
+  @Test
+  public void testDisabledGroovyIsRejectedInTemplateValueOrDefault() {
+    String scriptKey = "TableConfigUtilsTest.script";
+    String groovyKey = "TableConfigUtilsTest.groovyScript";
+    String typeKey = "TableConfigUtilsTest.enricherType";
+    Schema schema = groovyTableSchema();
+    List<TableConfig> tableConfigs =
+        new ArrayList<>(groovyTableConfigs("${" + scriptKey + ":Groovy({6 * 7})}", "generateColumn"));
+    tableConfigs.addAll(groovyTableConfigs("Groovy({6 * 7})", "${" + typeKey + ":generateColumn}"));
+    tableConfigs.addAll(groovyTableConfigs("${" + groovyKey + ":plus(3, 4)}", "generateColumn"));
+    System.setProperty(scriptKey, "plus(1, 2)");
+    System.setProperty(groovyKey, "Groovy({6 * 7})");
+    System.setProperty(typeKey, "clpEnricher");
+    TableConfigUtils.setDisableGroovy(true);
+    try {
+      for (TableConfig tableConfig : tableConfigs) {
+        RuntimeException e = expectThrows(RuntimeException.class,
+            () -> TableConfigUtils.validateUnresolved(tableConfig, schema, EnumSet.of(ValidationType.ALL), null));
+        assertTrue(e.getMessage().contains("Groovy"), e.getMessage());
+      }
+      for (TableConfig tableConfig : groovyTableConfigs("${" + scriptKey + ":plus(3, 4)}", "generateColumn")) {
+        TableConfigUtils.validateUnresolved(tableConfig, schema, EnumSet.of(ValidationType.ALL), null);
+      }
+    } finally {
+      TableConfigUtils.setDisableGroovy(false);
+      System.clearProperty(scriptKey);
+      System.clearProperty(groovyKey);
+      System.clearProperty(typeKey);
+    }
+  }
+
+  /// Schema updates and tuners validate configs that were resolved when they were read, so they must not be resolved
+  /// again.
+  @Test
+  public void testDisabledGroovyIsRejectedInResolvedConfigs()
+      throws IOException {
+    Schema schema = groovyTableSchema();
+    UpsertConfig inactive = new UpsertConfig(UpsertConfig.Mode.NONE);
+    inactive.setPostPartialUpsertTransformConfigs(List.of(new TransformConfig("total", "$${unset.test.variable}")));
+    TableConfig inactiveUpsert = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+        .setUpsertConfig(inactive).build();
+    TableConfig consumingTier = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setTimeColumnName(TIME_COLUMN).setStreamConfigs(getStreamConfigs()).setUpsertConfig(inactive).build();
+    consumingTier.getIndexingConfig()
+        .setTierOverwrites(JsonUtils.stringToJsonNode("{\"consuming\": {\"invertedIndexColumns\": [\"pk\"]}}"));
+    TableConfigUtils.setDisableGroovy(true);
+    try {
+      for (TableConfig tableConfig : List.of(inactiveUpsert, consumingTier)) {
+        SchemaUtils.validate(schema, List.of(ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(tableConfig)));
+      }
+      String groovyTemplate = "${unset.test.variable:Groovy({6 * 7})}";
+      List<TableConfig> tableConfigs =
+          new ArrayList<>(groovyTableConfigs(groovyTemplate, "${unset.test.variable:generateColumn}"));
+      inactive.setPostPartialUpsertTransformConfigs(List.of(new TransformConfig("total", groovyTemplate)));
+      tableConfigs.add(inactiveUpsert);
+      for (TableConfig tableConfig : tableConfigs) {
+        TableConfig stored = ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(tableConfig);
+        IllegalStateException e =
+            expectThrows(IllegalStateException.class, () -> SchemaUtils.validate(schema, List.of(stored)));
+        assertTrue(e.getMessage().contains("Groovy"), e.getMessage());
+        expectThrows(RuntimeException.class,
+            () -> TableConfigUtils.validate(stored, schema, EnumSet.of(ValidationType.ALL)));
+      }
+    } finally {
+      TableConfigUtils.setDisableGroovy(false);
+    }
   }
 
   /// Schema updates and tuners validate configs that were resolved when they were read.
@@ -5512,7 +5581,7 @@ public class TableConfigUtilsTest {
         .setCustomConfig(new TableCustomConfig(Map.of("password", "$${unset.test.variable}"))).build();
     TableConfigUtils.setDisableGroovy(true);
     try {
-      TableConfigUtils.validate(escaped, schema);
+      TableConfigUtils.validateUnresolved(escaped, schema, null, null);
       TableConfig stored = ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(escaped);
       TableConfigUtils.validate(stored, schema);
       SchemaUtils.validate(schema, List.of(stored));
