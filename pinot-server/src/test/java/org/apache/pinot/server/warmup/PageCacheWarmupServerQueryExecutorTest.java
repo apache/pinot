@@ -60,15 +60,14 @@ import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
-import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 import static org.mockito.Mockito.*;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
 
 /// Unit-tests the public entry points of {@link PageCacheWarmupServerQueryExecutor}
 /// without executing real queries.  Heavy behaviour is stubbed by spying the
@@ -143,11 +142,11 @@ public class PageCacheWarmupServerQueryExecutorTest {
 
     java.util.List<Double> captured = qps.getAllValues();
     // index 0: restart, index 1: refresh
-    Assert.assertEquals(captured.size(), 2);
-    Assert.assertEquals(captured.get(0), 100.0, 0.0001,
-        "Restart QPS should be maxQPS / replication");
-    Assert.assertEquals(captured.get(1), 100.0, 0.0001,
-        "Refresh QPS should be (maxQPS / replication) * rateLimit (1.0)");
+    assertThat(captured).hasSize(2);
+    assertThat(captured.get(0)).as("Restart QPS should be maxQPS / replication")
+        .isCloseTo(100.0, within(0.0001));
+    assertThat(captured.get(1)).as("Refresh QPS should be (maxQPS / replication) * rateLimit (1.0)")
+        .isCloseTo(100.0, within(0.0001));
   }
 
   @Test
@@ -181,9 +180,9 @@ public class PageCacheWarmupServerQueryExecutorTest {
           .startWarmupOnRestart();
       ArgumentCaptor<ServerQueryRequest> request = ArgumentCaptor.forClass(ServerQueryRequest.class);
       verify(scheduler).submitResponse(request.capture());
-      assertEquals(request.getValue().getTableNameWithType(), table);
+      assertThat(request.getValue().getTableNameWithType()).isEqualTo(table);
       QueryExecutionContext context = request.getValue().toExecutionContext("server");
-      assertTrue(context.getActiveDeadlineMs() - context.getStartTimeMs() < instanceTimeoutMs);
+      assertThat(context.getActiveDeadlineMs() - context.getStartTimeMs()).isLessThan(instanceTimeoutMs);
     } finally {
       controller.stop(0);
     }
@@ -217,7 +216,7 @@ public class PageCacheWarmupServerQueryExecutorTest {
       // Initialize controller discovery and the HTTP client before starting the short warmup deadline.
       HelixManager manager = mockController(controller);
       URI controllerUri = URI.create(HelixHelper.getControllerUrl(manager));
-      assertEquals(PageCacheWarmupQueryUtils.getWarmupQueries(table, controllerUri), List.of());
+      assertThat(PageCacheWarmupQueryUtils.getWarmupQueries(table, controllerUri)).isEmpty();
 
       PinotConfiguration config = new PinotConfiguration();
       config.setProperty("pinot.server.max.pagecache.warmup.duration.ms", instanceTimeoutMs);
@@ -228,7 +227,7 @@ public class PageCacheWarmupServerQueryExecutorTest {
           new PageCacheWarmupServerQueryExecutor(_instanceMgr, _queryScheduler, config, manager);
       FutureTask<Void> restart = new FutureTask<>(executor::startWarmupOnRestart, null);
       Thread.startVirtualThread(restart);
-      assertTrue(requested.await(5, TimeUnit.SECONDS));
+      assertThat(requested.await(5, TimeUnit.SECONDS)).isTrue();
       restart.get(5, TimeUnit.SECONDS);
       verifyNoInteractions(_queryScheduler);
       verify(ServerMetrics.get()).addMeteredGlobalValue(ServerMeter.PAGE_CACHE_WARMUP_SERVER_ERRORS, 1L);
@@ -305,8 +304,8 @@ public class PageCacheWarmupServerQueryExecutorTest {
     verify(_queryScheduler, times(queries.size())).submitResponse(requests.capture());
     QueryExecutionContext first = requests.getAllValues().get(0).toExecutionContext("server");
     QueryExecutionContext second = requests.getAllValues().get(1).toExecutionContext("server");
-    assertTrue(first.getActiveDeadlineMs() - first.getStartTimeMs() < 2000L);
-    assertEquals(second.getActiveDeadlineMs() - second.getStartTimeMs(), 100L);
+    assertThat(first.getActiveDeadlineMs() - first.getStartTimeMs()).isLessThan(2000L);
+    assertThat(second.getActiveDeadlineMs() - second.getStartTimeMs()).isEqualTo(100L);
 
     // No error metric should be recorded
     verify(ServerMetrics.get(), never())

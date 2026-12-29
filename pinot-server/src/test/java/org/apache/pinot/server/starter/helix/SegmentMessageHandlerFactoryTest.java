@@ -40,6 +40,7 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.mockito.InOrder;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
@@ -47,8 +48,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
 
 
 /// Covers the OPEN_STRUCT gauge keys resolved on table deletion. `OPEN_STRUCT_LAST_SEGMENT_KEY_DOC_COUNT` is a
@@ -80,9 +79,7 @@ public class SegmentMessageHandlerFactoryTest {
 
     List<String> metricKeys = SegmentMessageHandlerFactory.openStructMetricKeys(tableConfig, schema());
 
-    assertEquals(metricKeys.size(), 2);
-    assertTrue(metricKeys.contains("metrics$clicks"), metricKeys.toString());
-    assertTrue(metricKeys.contains("metrics$views"), metricKeys.toString());
+    assertThat(metricKeys).containsExactlyInAnyOrder("metrics$clicks", "metrics$views");
   }
 
   /// The emitted gauge key is escaped for JMX, so the key used to remove it has to be escaped the
@@ -94,7 +91,7 @@ public class SegmentMessageHandlerFactoryTest {
 
     List<String> metricKeys = SegmentMessageHandlerFactory.openStructMetricKeys(tableConfig, schema());
 
-    assertEquals(metricKeys, List.of("metrics$promo%22code"));
+    assertThat(metricKeys).containsExactly("metrics$promo%22code");
   }
 
   @Test
@@ -104,7 +101,7 @@ public class SegmentMessageHandlerFactoryTest {
     // discovered-key gauges are emitted but not reachable here; they survive until server restart.
     TableConfig tableConfig = tableConfig(List.of(openStructField("metrics", "[]")));
 
-    assertTrue(SegmentMessageHandlerFactory.openStructMetricKeys(tableConfig, schema()).isEmpty());
+    assertThat(SegmentMessageHandlerFactory.openStructMetricKeys(tableConfig, schema())).isEmpty();
   }
 
   @Test
@@ -113,7 +110,7 @@ public class SegmentMessageHandlerFactoryTest {
         .addField(new DimensionFieldSpec("plain", DataType.STRING, true))
         .build();
 
-    assertTrue(SegmentMessageHandlerFactory.openStructMetricKeys(tableConfig(List.of()), plainSchema).isEmpty());
+    assertThat(SegmentMessageHandlerFactory.openStructMetricKeys(tableConfig(List.of()), plainSchema)).isEmpty();
   }
 
   private static final String TABLE = "t_OFFLINE";

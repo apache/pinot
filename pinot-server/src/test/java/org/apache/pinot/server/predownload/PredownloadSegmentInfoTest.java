@@ -27,11 +27,8 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.server.predownload.PredownloadTestUtil.*;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertThrows;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class PredownloadSegmentInfoTest {
@@ -45,34 +42,36 @@ public class PredownloadSegmentInfoTest {
 
   @Test
   public void testSegmentInfo() {
-    assertEquals(_predownloadSegmentInfo.getSegmentName(), SEGMENT_NAME);
-    assertEquals(_predownloadSegmentInfo.getTableNameWithType(), TABLE_NAME);
+    assertThat(_predownloadSegmentInfo.getSegmentName()).isEqualTo(SEGMENT_NAME);
+    assertThat(_predownloadSegmentInfo.getTableNameWithType()).isEqualTo(TABLE_NAME);
   }
 
   @Test
   public void testUpdateSegmentInfo() {
     SegmentZKMetadata metadata = createSegmentZKMetadata();
     _predownloadSegmentInfo.updateSegmentInfo(metadata);
-    assertEquals(_predownloadSegmentInfo.getCrc(), CRC);
-    assertEquals(_predownloadSegmentInfo.getCrypterName(), CRYPTER_NAME);
-    assertEquals(_predownloadSegmentInfo.getDownloadUrl(), DOWNLOAD_URL);
+    assertThat(_predownloadSegmentInfo.getCrc()).isEqualTo(CRC);
+    assertThat(_predownloadSegmentInfo.getCrypterName()).isEqualTo(CRYPTER_NAME);
+    assertThat(_predownloadSegmentInfo.getDownloadUrl()).isEqualTo(DOWNLOAD_URL);
 
     metadata.setDownloadUrl("");
     _predownloadSegmentInfo.updateSegmentInfo(metadata);
-    assertFalse(_predownloadSegmentInfo.canBeDownloaded());
+    assertThat(_predownloadSegmentInfo.canBeDownloaded()).isFalse();
   }
 
   @Test
   public void testInitSegmentDirectory() {
-    assertNull(_predownloadSegmentInfo.initSegmentDirectory(null, null));
+    assertThat(_predownloadSegmentInfo.initSegmentDirectory(null, null)).isNull();
   }
 
   @Test
   public void testGetSegmentDataDir() {
-    assertThrows(PredownloadException.class, () -> _predownloadSegmentInfo.getSegmentDataDir(null, false));
+    assertThatThrownBy(() -> _predownloadSegmentInfo.getSegmentDataDir(null, false))
+        .isInstanceOf(PredownloadException.class);
     SegmentZKMetadata metadata = createSegmentZKMetadata();
     _predownloadSegmentInfo.updateSegmentInfo(metadata);
-    assertThrows(PredownloadException.class, () -> _predownloadSegmentInfo.getSegmentDataDir(null, true));
+    assertThatThrownBy(() -> _predownloadSegmentInfo.getSegmentDataDir(null, true))
+        .isInstanceOf(PredownloadException.class);
   }
 
   @Test
@@ -86,22 +85,22 @@ public class PredownloadSegmentInfoTest {
       // Non-existent path — logs warning and returns without updating fields
       File missingSegDir = new File(tempDir, "missing");
       segmentInfo.updateSegmentInfoFromLocal(missingSegDir);
-      assertNull(segmentInfo.getLocalCrc());
-      assertEquals(segmentInfo.getLocalSizeBytes(), 0);
+      assertThat(segmentInfo.getLocalCrc()).isNull();
+      assertThat(segmentInfo.getLocalSizeBytes()).isEqualTo(0);
 
       // Regular file (not a directory) — logs warning and returns without updating fields
       File regularFile = new File(tempDir, "not-a-dir");
-      assertTrue(regularFile.createNewFile());
+      assertThat(regularFile.createNewFile()).isTrue();
       segmentInfo.updateSegmentInfoFromLocal(regularFile);
-      assertNull(segmentInfo.getLocalCrc());
-      assertEquals(segmentInfo.getLocalSizeBytes(), 0);
+      assertThat(segmentInfo.getLocalCrc()).isNull();
+      assertThat(segmentInfo.getLocalSizeBytes()).isEqualTo(0);
 
       // Segment directory exists but has no creation.meta — fields stay at defaults
       File segDir = new File(tempDir, SEGMENT_NAME);
-      assertTrue(segDir.mkdirs());
+      assertThat(segDir.mkdirs()).isTrue();
       segmentInfo.updateSegmentInfoFromLocal(segDir);
-      assertNull(segmentInfo.getLocalCrc());
-      assertEquals(segmentInfo.getLocalSizeBytes(), 0);
+      assertThat(segmentInfo.getLocalCrc()).isNull();
+      assertThat(segmentInfo.getLocalSizeBytes()).isEqualTo(0);
 
       // creation.meta present with matching CRC — fields populated, isDownloaded true
       File creationMeta = new File(segDir, "creation.meta");
@@ -111,9 +110,9 @@ public class PredownloadSegmentInfoTest {
       }
       org.apache.commons.io.FileUtils.writeByteArrayToFile(new File(segDir, "columns.psf"), new byte[]{1, 2, 3});
       segmentInfo.updateSegmentInfoFromLocal(segDir);
-      assertEquals(segmentInfo.getLocalCrc(), String.valueOf(CRC));
-      assertTrue(segmentInfo.getLocalSizeBytes() > 0);
-      assertTrue(segmentInfo.isDownloaded());
+      assertThat(segmentInfo.getLocalCrc()).isEqualTo(String.valueOf(CRC));
+      assertThat(segmentInfo.getLocalSizeBytes()).isPositive();
+      assertThat(segmentInfo.isDownloaded()).isTrue();
 
       // creation.meta present with different CRC — localCrc set, isDownloaded false
       try (DataOutputStream dos = new DataOutputStream(new FileOutputStream(creationMeta))) {
@@ -121,8 +120,8 @@ public class PredownloadSegmentInfoTest {
         dos.writeLong(System.currentTimeMillis());
       }
       segmentInfo.updateSegmentInfoFromLocal(segDir);
-      assertEquals(segmentInfo.getLocalCrc(), String.valueOf(CRC + 1));
-      assertFalse(segmentInfo.isDownloaded());
+      assertThat(segmentInfo.getLocalCrc()).isEqualTo(String.valueOf(CRC + 1));
+      assertThat(segmentInfo.isDownloaded()).isFalse();
     } finally {
       org.apache.commons.io.FileUtils.deleteQuietly(tempDir);
     }

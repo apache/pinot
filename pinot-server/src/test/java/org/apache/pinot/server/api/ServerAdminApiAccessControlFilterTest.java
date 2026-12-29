@@ -39,9 +39,9 @@ import org.glassfish.grizzly.http.server.HttpHandler;
 import org.glassfish.grizzly.http.server.Request;
 import org.glassfish.grizzly.http.server.Response;
 import org.mockito.ArgumentCaptor;
-import org.testng.Assert;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -119,8 +119,8 @@ public class ServerAdminApiAccessControlFilterTest {
     ArgumentCaptor<RequesterIdentity> identityCaptor = ArgumentCaptor.forClass(RequesterIdentity.class);
     verify(accessControl).authorizeAdminAccess(identityCaptor.capture());
     HttpRequesterIdentity identity = (HttpRequesterIdentity) identityCaptor.getValue();
-    Assert.assertEquals(identity.getEndpointUrl(), "http://localhost:8098/api/index.html?mode=test");
-    Assert.assertEquals(identity.getHeaderValues("x-custom"), List.of("value"));
+    assertThat(identity.getEndpointUrl()).isEqualTo("http://localhost:8098/api/index.html?mode=test");
+    assertThat(identity.getHeaderValues("x-custom")).containsExactly("value");
     verify(delegate).service(request, response);
   }
 
@@ -159,9 +159,8 @@ public class ServerAdminApiAccessControlFilterTest {
 
     ArgumentCaptor<RequesterIdentity> identityCaptor = ArgumentCaptor.forClass(RequesterIdentity.class);
     verify(accessControl).authorizeAdminAccess(identityCaptor.capture());
-    RequesterIdentity requesterIdentity = identityCaptor.getValue();
-    Assert.assertTrue(requesterIdentity instanceof HttpRequesterIdentity);
-    Assert.assertEquals(((HttpRequesterIdentity) requesterIdentity).getEndpointUrl(), HEALTH_URI.toString());
+    assertThat(identityCaptor.getValue()).isInstanceOfSatisfying(HttpRequesterIdentity.class,
+        identity -> assertThat(identity.getEndpointUrl()).isEqualTo(HEALTH_URI.toString()));
   }
 
   private static ServerAdminApiAccessControlFilter createFilter(AccessControlFactory accessControlFactory,

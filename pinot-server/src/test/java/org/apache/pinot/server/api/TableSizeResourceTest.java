@@ -28,9 +28,10 @@ import org.apache.pinot.segment.local.data.manager.TableDataManager;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.spi.utils.JsonUtils;
-import org.testng.Assert;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -42,7 +43,7 @@ public class TableSizeResourceTest extends BaseResourceTest {
   @Test
   public void testTableSizeNotFound() {
     Response response = _webTarget.path("table/unknownTable/size").request().get(Response.class);
-    Assert.assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -55,12 +56,12 @@ public class TableSizeResourceTest extends BaseResourceTest {
     String path = "/tables/" + expectedTableName + "/size";
     TableSizeInfo tableSizeInfo = _webTarget.path(path).request().get(TableSizeInfo.class);
 
-    Assert.assertEquals(tableSizeInfo.getTableName(), expectedTableName);
-    Assert.assertEquals(tableSizeInfo.getDiskSizeInBytes(), segment.getSegmentSizeBytes());
-    Assert.assertEquals(tableSizeInfo.getSegments().size(), 1);
-    Assert.assertEquals(tableSizeInfo.getSegments().get(0).getSegmentName(), segment.getSegmentName());
-    Assert.assertEquals(tableSizeInfo.getSegments().get(0).getDiskSizeInBytes(), segment.getSegmentSizeBytes());
-    Assert.assertEquals(tableSizeInfo.getDiskSizeInBytes(), segment.getSegmentSizeBytes());
+    assertThat(tableSizeInfo.getTableName()).isEqualTo(expectedTableName);
+    assertThat(tableSizeInfo.getDiskSizeInBytes()).isEqualTo(segment.getSegmentSizeBytes());
+    assertThat(tableSizeInfo.getSegments())
+        .extracting(SegmentSizeInfo::getSegmentName, SegmentSizeInfo::getDiskSizeInBytes)
+        .containsExactly(tuple(segment.getSegmentName(), segment.getSegmentSizeBytes()));
+    assertThat(tableSizeInfo.getDiskSizeInBytes()).isEqualTo(segment.getSegmentSizeBytes());
   }
 
   @Test
@@ -77,9 +78,9 @@ public class TableSizeResourceTest extends BaseResourceTest {
             .queryParam("includeColumnCompressionStats", "true")
             .request().get(TableSizeInfo.class);
 
-    Assert.assertEquals(tableSizeInfo.getTableName(), expectedTableName);
-    Assert.assertEquals(tableSizeInfo.getDiskSizeInBytes(), segment.getSegmentSizeBytes());
-    Assert.assertEquals(tableSizeInfo.getSegments().size(), 0);
+    assertThat(tableSizeInfo.getTableName()).isEqualTo(expectedTableName);
+    assertThat(tableSizeInfo.getDiskSizeInBytes()).isEqualTo(segment.getSegmentSizeBytes());
+    assertThat(tableSizeInfo.getSegments()).isEmpty();
   }
 
   @Test
@@ -106,8 +107,8 @@ public class TableSizeResourceTest extends BaseResourceTest {
           .queryParam("includeColumnCompressionStats", "true")
           .request().get(TableSizeInfo.class);
 
-      Assert.assertEquals(tableSizeInfo.getDiskSizeInBytes(), 123L);
-      Assert.assertTrue(tableSizeInfo.getSegments().isEmpty());
+      assertThat(tableSizeInfo.getDiskSizeInBytes()).isEqualTo(123L);
+      assertThat(tableSizeInfo.getSegments()).isEmpty();
       verify(segment, never()).getSegmentMetadata();
     } finally {
       tableDataManager.offloadSegment(segment.getSegmentName());
@@ -124,12 +125,12 @@ public class TableSizeResourceTest extends BaseResourceTest {
     String path = "/table/" + expectedTableName + "/size";
     TableSizeInfo tableSizeInfo = _webTarget.path(path).request().get(TableSizeInfo.class);
 
-    Assert.assertEquals(tableSizeInfo.getTableName(), expectedTableName);
-    Assert.assertEquals(tableSizeInfo.getDiskSizeInBytes(), segment.getSegmentSizeBytes());
-    Assert.assertEquals(tableSizeInfo.getSegments().size(), 1);
-    Assert.assertEquals(tableSizeInfo.getSegments().get(0).getSegmentName(), segment.getSegmentName());
-    Assert.assertEquals(tableSizeInfo.getSegments().get(0).getDiskSizeInBytes(), segment.getSegmentSizeBytes());
-    Assert.assertEquals(tableSizeInfo.getDiskSizeInBytes(), segment.getSegmentSizeBytes());
+    assertThat(tableSizeInfo.getTableName()).isEqualTo(expectedTableName);
+    assertThat(tableSizeInfo.getDiskSizeInBytes()).isEqualTo(segment.getSegmentSizeBytes());
+    assertThat(tableSizeInfo.getSegments())
+        .extracting(SegmentSizeInfo::getSegmentName, SegmentSizeInfo::getDiskSizeInBytes)
+        .containsExactly(tuple(segment.getSegmentName(), segment.getSegmentSizeBytes()));
+    assertThat(tableSizeInfo.getDiskSizeInBytes()).isEqualTo(segment.getSegmentSizeBytes());
   }
 
   @Test
@@ -140,9 +141,9 @@ public class TableSizeResourceTest extends BaseResourceTest {
     addTable(tableName);
     TableDataManager tableDataManager = _tableDataManagerMap.get(tableName);
     ImmutableSegment trackedSegment = setUpSegment(tableName, null, "tracked", segments, true);
-    Assert.assertTrue(trackedSegment.getSegmentMetadata().getColumnMetadataMap().values().stream()
+    assertThat(trackedSegment.getSegmentMetadata().getColumnMetadataMap().values())
         .anyMatch(column -> column.getRawForwardIndexUncompressedValueSizeInBytes() >= 0
-            || column.getDictionaryEncodedUncompressedValueSizeInBytes() >= 0));
+            || column.getDictionaryEncodedUncompressedValueSizeInBytes() >= 0, "has uncompressed value size");
 
     try {
       String response = _webTarget.path("/tables/" + tableName + "/size")
@@ -152,19 +153,18 @@ public class TableSizeResourceTest extends BaseResourceTest {
           .get(String.class);
       TableSizeInfo tableSizeInfo = JsonUtils.stringToObject(response, TableSizeInfo.class);
 
-      Assert.assertNotNull(tableSizeInfo);
-      Assert.assertTrue(tableSizeInfo.getDiskSizeInBytes() > 0);
-      Assert.assertEquals(tableSizeInfo.getSegments().size(), 1);
+      assertThat(tableSizeInfo).isNotNull();
+      assertThat(tableSizeInfo.getDiskSizeInBytes()).isPositive();
+      assertThat(tableSizeInfo.getSegments()).hasSize(1);
       SegmentSizeInfo segmentSizeInfo = tableSizeInfo.getSegments().get(0);
-      Assert.assertEquals(segmentSizeInfo.getSegmentName(), trackedSegment.getSegmentName());
-      Assert.assertEquals(segmentSizeInfo.getCompressionStatsUncompressedValueSizeInBytes(), -1L);
-      Assert.assertEquals(segmentSizeInfo.getCompressionStatsForwardIndexAndDictionaryStorageSizeInBytes(), -1L);
-      Assert.assertNull(segmentSizeInfo.getColumnCompressionStats());
+      assertThat(segmentSizeInfo.getSegmentName()).isEqualTo(trackedSegment.getSegmentName());
+      assertThat(segmentSizeInfo.getCompressionStatsUncompressedValueSizeInBytes()).isEqualTo(-1L);
+      assertThat(segmentSizeInfo.getCompressionStatsForwardIndexAndDictionaryStorageSizeInBytes()).isEqualTo(-1L);
+      assertThat(segmentSizeInfo.getColumnCompressionStats()).isNull();
 
       JsonNode segment = JsonUtils.stringToJsonNode(response).get("segments").get(0);
-      Assert.assertFalse(segment.has("compressionStatsUncompressedValueSizeInBytes"));
-      Assert.assertFalse(segment.has("compressionStatsForwardIndexAndDictionaryStorageSizeInBytes"));
-      Assert.assertFalse(segment.has("columnCompressionStats"));
+      assertThat(segment.fieldNames()).toIterable().doesNotContain("compressionStatsUncompressedValueSizeInBytes",
+          "compressionStatsForwardIndexAndDictionaryStorageSizeInBytes", "columnCompressionStats");
     } finally {
       tableDataManager.offloadSegment(trackedSegment.getSegmentName());
       tableDataManager.shutDown();

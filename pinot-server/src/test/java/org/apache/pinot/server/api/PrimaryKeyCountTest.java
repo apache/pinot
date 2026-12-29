@@ -29,9 +29,10 @@ import org.apache.pinot.core.data.manager.realtime.RealtimeTableDataManager;
 import org.apache.pinot.segment.local.dedup.TableDedupMetadataManager;
 import org.apache.pinot.segment.local.upsert.TableUpsertMetadataManager;
 import org.apache.pinot.server.api.resources.PrimaryKeyCount;
-import org.testng.Assert;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -43,17 +44,17 @@ public class PrimaryKeyCountTest {
     // Mock the instance data manager
     InstanceDataManager instanceDataManager = mock(InstanceDataManager.class);
 
-    Assert.assertThrows(IllegalArgumentException.class,
-        () -> PrimaryKeyCount.computeNumberOfPrimaryKeys("", instanceDataManager));
+    assertThatThrownBy(() -> PrimaryKeyCount.computeNumberOfPrimaryKeys("", instanceDataManager))
+        .isInstanceOf(IllegalArgumentException.class);
 
-    Assert.assertThrows(IllegalArgumentException.class,
-        () -> PrimaryKeyCount.computeNumberOfPrimaryKeys(null, instanceDataManager));
+    assertThatThrownBy(() -> PrimaryKeyCount.computeNumberOfPrimaryKeys(null, instanceDataManager))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
   public void testComputePrimaryKeysForNullInstanceDataManager() {
-    Assert.assertThrows(IllegalArgumentException.class,
-        () -> PrimaryKeyCount.computeNumberOfPrimaryKeys("instanceId", null));
+    assertThatThrownBy(() -> PrimaryKeyCount.computeNumberOfPrimaryKeys("instanceId", null))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
 
@@ -73,11 +74,10 @@ public class PrimaryKeyCountTest {
     PrimaryKeyCountInfo primaryKeyCountInfo = PrimaryKeyCount.computeNumberOfPrimaryKeys(instanceId,
         instanceDataManager);
 
-    Assert.assertEquals(primaryKeyCountInfo.getInstanceId(), instanceId);
-    Assert.assertEquals(primaryKeyCountInfo.getNumPrimaryKeys(), 0);
-    Assert.assertNotNull(primaryKeyCountInfo.getUpsertAndDedupTables());
-    Assert.assertEquals(primaryKeyCountInfo.getUpsertAndDedupTables().size(), 0);
-    Assert.assertTrue(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs() <= System.currentTimeMillis());
+    assertThat(primaryKeyCountInfo.getInstanceId()).isEqualTo(instanceId);
+    assertThat(primaryKeyCountInfo.getNumPrimaryKeys()).isEqualTo(0);
+    assertThat(primaryKeyCountInfo.getUpsertAndDedupTables()).isEmpty();
+    assertThat(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs()).isLessThanOrEqualTo(System.currentTimeMillis());
   }
 
   @Test
@@ -106,11 +106,10 @@ public class PrimaryKeyCountTest {
     PrimaryKeyCountInfo primaryKeyCountInfo = PrimaryKeyCount.computeNumberOfPrimaryKeys(instanceId,
         instanceDataManager);
 
-    Assert.assertEquals(primaryKeyCountInfo.getInstanceId(), instanceId);
-    Assert.assertEquals(primaryKeyCountInfo.getNumPrimaryKeys(), 0);
-    Assert.assertNotNull(primaryKeyCountInfo.getUpsertAndDedupTables());
-    Assert.assertEquals(primaryKeyCountInfo.getUpsertAndDedupTables().size(), 0);
-    Assert.assertTrue(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs() <= System.currentTimeMillis());
+    assertThat(primaryKeyCountInfo.getInstanceId()).isEqualTo(instanceId);
+    assertThat(primaryKeyCountInfo.getNumPrimaryKeys()).isEqualTo(0);
+    assertThat(primaryKeyCountInfo.getUpsertAndDedupTables()).isEmpty();
+    assertThat(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs()).isLessThanOrEqualTo(System.currentTimeMillis());
   }
 
   @Test
@@ -153,12 +152,10 @@ public class PrimaryKeyCountTest {
     PrimaryKeyCountInfo primaryKeyCountInfo = PrimaryKeyCount.computeNumberOfPrimaryKeys(instanceId,
         instanceDataManager);
 
-    Assert.assertEquals(primaryKeyCountInfo.getInstanceId(), instanceId);
-    Assert.assertEquals(primaryKeyCountInfo.getNumPrimaryKeys(), primaryKeyCount);
-    Assert.assertNotNull(primaryKeyCountInfo.getUpsertAndDedupTables());
-    Assert.assertEquals(primaryKeyCountInfo.getUpsertAndDedupTables().size(), 1);
-    Assert.assertTrue(primaryKeyCountInfo.getUpsertAndDedupTables().contains("myTable_REALTIME"));
-    Assert.assertTrue(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs() <= System.currentTimeMillis());
+    assertThat(primaryKeyCountInfo.getInstanceId()).isEqualTo(instanceId);
+    assertThat(primaryKeyCountInfo.getNumPrimaryKeys()).isEqualTo(primaryKeyCount);
+    assertThat(primaryKeyCountInfo.getUpsertAndDedupTables()).containsExactly("myTable_REALTIME");
+    assertThat(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs()).isLessThanOrEqualTo(System.currentTimeMillis());
   }
 
   @Test
@@ -201,12 +198,10 @@ public class PrimaryKeyCountTest {
     PrimaryKeyCountInfo primaryKeyCountInfo = PrimaryKeyCount.computeNumberOfPrimaryKeys(instanceId,
         instanceDataManager);
 
-    Assert.assertEquals(primaryKeyCountInfo.getInstanceId(), instanceId);
-    Assert.assertEquals(primaryKeyCountInfo.getNumPrimaryKeys(), primaryKeyCount);
-    Assert.assertNotNull(primaryKeyCountInfo.getUpsertAndDedupTables());
-    Assert.assertEquals(primaryKeyCountInfo.getUpsertAndDedupTables().size(), 1);
-    Assert.assertTrue(primaryKeyCountInfo.getUpsertAndDedupTables().contains("myTable_REALTIME"));
-    Assert.assertTrue(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs() <= System.currentTimeMillis());
+    assertThat(primaryKeyCountInfo.getInstanceId()).isEqualTo(instanceId);
+    assertThat(primaryKeyCountInfo.getNumPrimaryKeys()).isEqualTo(primaryKeyCount);
+    assertThat(primaryKeyCountInfo.getUpsertAndDedupTables()).containsExactly("myTable_REALTIME");
+    assertThat(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs()).isLessThanOrEqualTo(System.currentTimeMillis());
   }
 
   @Test
@@ -269,12 +264,10 @@ public class PrimaryKeyCountTest {
     PrimaryKeyCountInfo primaryKeyCountInfo = PrimaryKeyCount.computeNumberOfPrimaryKeys(instanceId,
         instanceDataManager);
 
-    Assert.assertEquals(primaryKeyCountInfo.getInstanceId(), instanceId);
-    Assert.assertEquals(primaryKeyCountInfo.getNumPrimaryKeys(), primaryKeyCount);
-    Assert.assertNotNull(primaryKeyCountInfo.getUpsertAndDedupTables());
-    Assert.assertEquals(primaryKeyCountInfo.getUpsertAndDedupTables().size(), 2);
-    Assert.assertTrue(primaryKeyCountInfo.getUpsertAndDedupTables().contains("myTableUpsert_REALTIME"));
-    Assert.assertTrue(primaryKeyCountInfo.getUpsertAndDedupTables().contains("myTableDedup_REALTIME"));
-    Assert.assertTrue(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs() <= System.currentTimeMillis());
+    assertThat(primaryKeyCountInfo.getInstanceId()).isEqualTo(instanceId);
+    assertThat(primaryKeyCountInfo.getNumPrimaryKeys()).isEqualTo(primaryKeyCount);
+    assertThat(primaryKeyCountInfo.getUpsertAndDedupTables())
+        .containsExactlyInAnyOrder("myTableUpsert_REALTIME", "myTableDedup_REALTIME");
+    assertThat(primaryKeyCountInfo.getLastUpdatedTimeInEpochMs()).isLessThanOrEqualTo(System.currentTimeMillis());
   }
 }

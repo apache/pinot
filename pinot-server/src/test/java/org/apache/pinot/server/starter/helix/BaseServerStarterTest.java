@@ -32,14 +32,13 @@ import org.apache.pinot.spi.utils.NetUtils;
 import org.mockito.MockedStatic;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.expectThrows;
 
 public class BaseServerStarterTest {
   @Test
@@ -50,10 +49,11 @@ public class BaseServerStarterTest {
     serverConf.setProperty(property,
         "https://staging.example.test/uploads/,https://user:example-password@staging.example.test/?token=example");
     try (MockedStatic<ServiceStartableUtils> ignored = mockStatic(ServiceStartableUtils.class)) {
-      IllegalArgumentException error = expectThrows(IllegalArgumentException.class, () -> starter.init(serverConf));
-      assertEquals(error.getMessage(), "Invalid URI in " + property + " (entry 2)");
-      assertNull(error.getCause());
-      assertNull(starter._helixManager);
+      assertThatThrownBy(() -> starter.init(serverConf))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessage("Invalid URI in " + property + " (entry 2)")
+          .hasNoCause();
+      assertThat(starter._helixManager).isNull();
     }
   }
 
@@ -66,7 +66,8 @@ public class BaseServerStarterTest {
     starter._serverInstance = mock(ServerInstance.class);
     InstanceDataManager dataManager = mock(InstanceDataManager.class);
     try {
-      expectThrows(IllegalStateException.class, () -> starter.subscribeToClusterConfig(dataManager));
+      assertThatThrownBy(() -> starter.subscribeToClusterConfig(dataManager))
+          .isInstanceOf(IllegalStateException.class);
       verify(starter._helixManager).disconnect();
       verify(starter._helixMessageCountScheduler).shutdownNow();
       verify(dataManager).shutDown();
@@ -86,7 +87,7 @@ public class BaseServerStarterTest {
       netUtils.when(NetUtils::getHostAddress).thenThrow(new AssertionError("Should not resolve host address"));
       netUtils.when(NetUtils::getHostnameOrAddress).thenThrow(new AssertionError("Should not resolve hostname"));
 
-      assertEquals(BaseServerStarter.getServerHostname(serverConf), "pinot-server-node1");
+      assertThat(BaseServerStarter.getServerHostname(serverConf)).isEqualTo("pinot-server-node1");
 
       netUtils.verify(NetUtils::getHostAddress, never());
       netUtils.verify(NetUtils::getHostnameOrAddress, never());
@@ -101,7 +102,7 @@ public class BaseServerStarterTest {
     try (MockedStatic<NetUtils> netUtils = mockStatic(NetUtils.class)) {
       netUtils.when(NetUtils::getHostAddress).thenReturn("10.0.0.1");
 
-      assertEquals(BaseServerStarter.getServerHostname(serverConf), "10.0.0.1");
+      assertThat(BaseServerStarter.getServerHostname(serverConf)).isEqualTo("10.0.0.1");
 
       netUtils.verify(NetUtils::getHostAddress);
       netUtils.verify(NetUtils::getHostnameOrAddress, never());
@@ -117,7 +118,7 @@ public class BaseServerStarterTest {
     try (MockedStatic<NetUtils> netUtils = mockStatic(NetUtils.class)) {
       netUtils.when(NetUtils::getHostnameOrAddress).thenReturn("pinot-server-node1");
 
-      assertEquals(BaseServerStarter.getServerHostname(serverConf), "pinot-server-node1");
+      assertThat(BaseServerStarter.getServerHostname(serverConf)).isEqualTo("pinot-server-node1");
 
       netUtils.verify(NetUtils::getHostnameOrAddress);
       netUtils.verify(NetUtils::getHostAddress, never());

@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.server.predownload;
 
-import java.net.URI;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -46,13 +45,15 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.server.predownload.PredownloadTestUtil.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.*;
 
 
 public class PredownloadZKClientTest {
@@ -74,7 +75,7 @@ public class PredownloadZKClientTest {
       sharedZkClientFactoryMockedStatic.when(() -> SharedZkClientFactory.getInstance())
           .thenReturn(sharedZkClientFactory);
       _predownloadZkClient.start();
-      assertTrue(_predownloadZkClient.isStarted());
+      assertThat(_predownloadZkClient.isStarted()).isTrue();
     }
   }
 
@@ -82,16 +83,12 @@ public class PredownloadZKClientTest {
   public void tearDown()
       throws Exception {
     _predownloadZkClient.close();
-    assertFalse(_predownloadZkClient.isStarted());
+    assertThat(_predownloadZkClient.isStarted()).isFalse();
   }
 
   @Test
   public void testGetDataAccessor() {
-    try {
-      _predownloadZkClient.getDataAccessor();
-    } catch (Exception e) {
-      fail("Expected no exception, but got: " + e.getMessage());
-    }
+    assertThatCode(() -> _predownloadZkClient.getDataAccessor()).doesNotThrowAnyException();
   }
 
   @Test
@@ -99,15 +96,12 @@ public class PredownloadZKClientTest {
     HelixDataAccessor dataAccessor = mock(HelixDataAccessor.class);
 
     when(_helixZkClient.exists(any())).thenReturn(false);
-    assertThrows(HelixException.class, () -> _predownloadZkClient.getInstanceConfig(dataAccessor));
+    assertThatThrownBy(() -> _predownloadZkClient.getInstanceConfig(dataAccessor))
+        .isInstanceOf(HelixException.class);
 
     when(_helixZkClient.exists(any())).thenReturn(true);
     when(dataAccessor.keyBuilder()).thenReturn(new org.apache.helix.PropertyKey.Builder(CLUSTER_NAME));
-    try {
-      _predownloadZkClient.getInstanceConfig(dataAccessor);
-    } catch (Exception e) {
-      fail("Expected no exception, but got: " + e.getMessage());
-    }
+    assertThatCode(() -> _predownloadZkClient.getInstanceConfig(dataAccessor)).doesNotThrowAnyException();
   }
 
   @Test
@@ -121,12 +115,12 @@ public class PredownloadZKClientTest {
     try (MockedStatic<PredownloadStatusRecorder> statusRecorderMockedStatic = mockStatic(
         PredownloadStatusRecorder.class)) {
       when(_helixZkClient.exists(any())).thenReturn(true);
-      assertTrue(_predownloadZkClient.getSegmentsOfInstance(dataAccessor).isEmpty());
+      assertThat(_predownloadZkClient.getSegmentsOfInstance(dataAccessor)).isEmpty();
     }
     try (MockedStatic<PredownloadStatusRecorder> statusRecorderMockedStatic = mockStatic(
         PredownloadStatusRecorder.class)) {
       when(_helixZkClient.exists(any())).thenReturn(false);
-      assertTrue(_predownloadZkClient.getSegmentsOfInstance(dataAccessor).isEmpty());
+      assertThat(_predownloadZkClient.getSegmentsOfInstance(dataAccessor)).isEmpty();
     }
 
     // live instance not null
@@ -136,19 +130,17 @@ public class PredownloadZKClientTest {
 
     // no segments
     when(dataAccessor.getChildValues(any(PropertyKey.class))).thenReturn(null);
-    assertTrue(_predownloadZkClient.getSegmentsOfInstance(dataAccessor).isEmpty());
+    assertThat(_predownloadZkClient.getSegmentsOfInstance(dataAccessor)).isEmpty();
     // with segments
     CurrentState currentState = spy(new CurrentState(TABLE_NAME));
     currentState.setState(SEGMENT_NAME, "ONLINE");
     currentState.setState(SECOND_SEGMENT_NAME, "ONLINE");
     currentState.setState(THIRD_SEGMENT_NAME, "OFFLINE");
     when(dataAccessor.getChildValues(any(PropertyKey.class), anyBoolean())).thenReturn(List.of(currentState));
-    List<PredownloadSegmentInfo> predownloadSegmentInfoList = _predownloadZkClient.getSegmentsOfInstance(dataAccessor);
-    assertEquals(predownloadSegmentInfoList.size(), 2);
-    assertTrue(
-        Arrays.asList(SEGMENT_NAME, SECOND_SEGMENT_NAME).contains(predownloadSegmentInfoList.get(0).getSegmentName()));
-    assertTrue(
-        Arrays.asList(SEGMENT_NAME, SECOND_SEGMENT_NAME).contains(predownloadSegmentInfoList.get(1).getSegmentName()));
+    assertThat(_predownloadZkClient.getSegmentsOfInstance(dataAccessor))
+        .hasSize(2)
+        .extracting(PredownloadSegmentInfo::getSegmentName)
+        .isSubsetOf(SEGMENT_NAME, SECOND_SEGMENT_NAME);
   }
 
   @Test
@@ -168,9 +160,9 @@ public class PredownloadZKClientTest {
       zkMetadataProviderMockedStatic.when(
           () -> ZKMetadataProvider.getSegmentZKMetadata(any(), anyString(), anyString())).thenReturn(null);
       _predownloadZkClient.updateSegmentMetadata(predownloadSegmentInfoList, tableInfoMap, instanceDataManagerConfig);
-      assertNull(tableInfoMap.get(TABLE_NAME));
-      assertEquals(predownloadSegmentInfoList.get(0).getCrc(), 0);
-      assertEquals(predownloadSegmentInfoList.get(1).getCrc(), 0);
+      assertThat(tableInfoMap.get(TABLE_NAME)).isNull();
+      assertThat(predownloadSegmentInfoList.get(0).getCrc()).isEqualTo(0);
+      assertThat(predownloadSegmentInfoList.get(1).getCrc()).isEqualTo(0);
     }
 
     // config table not null, only one of two segments exists
@@ -184,9 +176,9 @@ public class PredownloadZKClientTest {
               () -> ZKMetadataProvider.getSegmentZKMetadata(any(), eq(TABLE_NAME), eq(SECOND_SEGMENT_NAME)))
           .thenReturn(null);
       _predownloadZkClient.updateSegmentMetadata(predownloadSegmentInfoList, tableInfoMap, instanceDataManagerConfig);
-      assertNotNull(tableInfoMap.get(TABLE_NAME));
-      assertEquals(predownloadSegmentInfoList.get(0).getCrc(), CRC);
-      assertEquals(predownloadSegmentInfoList.get(1).getCrc(), 0);
+      assertThat(tableInfoMap.get(TABLE_NAME)).isNotNull();
+      assertThat(predownloadSegmentInfoList.get(0).getCrc()).isEqualTo(CRC);
+      assertThat(predownloadSegmentInfoList.get(1).getCrc()).isEqualTo(0);
     }
   }
 
@@ -207,8 +199,9 @@ public class PredownloadZKClientTest {
 
     // Case 1: ExternalView is null → empty list
     doAnswer(inv -> null).when(dataAccessor).getProperty(any(PropertyKey.class));
-    assertTrue(_predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http").isEmpty(),
-        "Should return empty list when ExternalView is null");
+    assertThat(_predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http"))
+        .as("Should return empty list when ExternalView is null")
+        .isEmpty();
 
     // Case 2: ExternalView found but segment has no state map → empty list
     doAnswer(inv -> {
@@ -216,15 +209,17 @@ public class PredownloadZKClientTest {
       return (key.getType() == PropertyType.EXTERNALVIEW) ? externalView : null;
     }).when(dataAccessor).getProperty(any(PropertyKey.class));
     when(externalView.getStateMap(SEGMENT_NAME)).thenReturn(null);
-    assertTrue(_predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http").isEmpty(),
-        "Should return empty list when segment not in ExternalView");
+    assertThat(_predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http"))
+        .as("Should return empty list when segment not in ExternalView")
+        .isEmpty();
 
     // Case 3: Only self ONLINE → empty list
     // In @BeforeClass: new PredownloadZKClient(ZK_ADDRESS, INSTANCE_ID, CLUSTER_NAME)
     // → _instanceName = CLUSTER_NAME
     when(externalView.getStateMap(SEGMENT_NAME)).thenReturn(Map.of(CLUSTER_NAME, "ONLINE"));
-    assertTrue(_predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http").isEmpty(),
-        "Should exclude self instance from peer list");
+    assertThat(_predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http"))
+        .as("Should exclude self instance from peer list")
+        .isEmpty();
 
     // Case 4: peer ONLINE + one OFFLINE → only peer returned (self-exclusion tested in Case 3)
     Map<String, String> stateMap = new HashMap<>();
@@ -236,14 +231,12 @@ public class PredownloadZKClientTest {
       return (key.getType() == PropertyType.EXTERNALVIEW) ? externalView : peerConfig;
     }).when(dataAccessor).getProperty(any(PropertyKey.class));
 
-    List<URI> uris = _predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http");
-    assertEquals(uris.size(), 1, "Should return exactly one peer URI");
-    String uriStr = uris.get(0).toString();
-    assertTrue(uriStr.contains("peerHost"), "URI should contain peer hostname");
-    assertTrue(uriStr.contains("9000"), "URI should contain peer admin port");
-    assertTrue(uriStr.contains(TABLE_NAME), "URI should contain table name");
-    assertTrue(uriStr.contains(SEGMENT_NAME), "URI should contain segment name");
-    assertTrue(uriStr.startsWith("http://"), "URI should use http scheme");
+    assertThat(_predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http"))
+        .singleElement()
+        .asString()
+        .as("Peer URI, with admin port 9000")
+        .startsWith("http://")
+        .contains("peerHost", "9000", TABLE_NAME, SEGMENT_NAME);
 
     // Case 5: Peer InstanceConfig is null → skipped, empty list
     when(externalView.getStateMap(SEGMENT_NAME)).thenReturn(Map.of(peerInstanceId, "ONLINE"));
@@ -251,7 +244,8 @@ public class PredownloadZKClientTest {
       PropertyKey key = inv.getArgument(0);
       return (key.getType() == PropertyType.EXTERNALVIEW) ? externalView : null;
     }).when(dataAccessor).getProperty(any(PropertyKey.class));
-    assertTrue(_predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http").isEmpty(),
-        "Should skip peer when its InstanceConfig is null");
+    assertThat(_predownloadZkClient.getPeerServerURIs(dataAccessor, TABLE_NAME, SEGMENT_NAME, "http"))
+        .as("Should skip peer when its InstanceConfig is null")
+        .isEmpty();
   }
 }

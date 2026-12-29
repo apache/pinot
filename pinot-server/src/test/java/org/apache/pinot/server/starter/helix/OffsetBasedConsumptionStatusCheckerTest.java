@@ -31,11 +31,11 @@ import org.apache.pinot.spi.stream.LongMsgOffset;
 import org.apache.pinot.spi.stream.StreamMetadataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
 
 
 public class OffsetBasedConsumptionStatusCheckerTest {
@@ -89,7 +89,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(100));
     when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(1000));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     //           stream position            latest stream offset
     // segA0              20                       15
@@ -98,7 +98,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(200));
     when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(2000));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 
   @Test
@@ -117,7 +117,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
             ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments));
 
     // TableDataManager is not set up yet
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // setup TableDataMangers
     RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
@@ -146,7 +146,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(100));
     when(segMngrA0.getLatestStreamOffsetAtStartupTime()).thenReturn(new LongMsgOffset(15));
     when(segMngrA1.getLatestStreamOffsetAtStartupTime()).thenReturn(new LongMsgOffset(150));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // setup the remaining SegmentDataManager
     RealtimeSegmentDataManager segMngrB0 = mock(RealtimeSegmentDataManager.class);
@@ -164,7 +164,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(200));
     when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(1000));
     when(segMngrB0.getLatestStreamOffsetAtStartupTime()).thenReturn(new LongMsgOffset(1500));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
 
     //           stream position            latest stream offset
     // segA0               30                      15
@@ -173,7 +173,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(30));
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(300));
     when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(2000));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 
   @Test
@@ -224,7 +224,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     when(segMngrA0.getLatestStreamOffsetAtStartupTime()).thenReturn(new LongMsgOffset(15));
     when(segMngrA1.getLatestStreamOffsetAtStartupTime()).thenReturn(new LongMsgOffset(150));
     when(segMngrB0.getLatestStreamOffsetAtStartupTime()).thenReturn(new LongMsgOffset(1500));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // segB0 is now committed; ImmutableSegmentDataManager is returned by table data manager
     ImmutableSegmentDataManager immSegMngrB0 = mock(ImmutableSegmentDataManager.class);
@@ -236,9 +236,9 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     // segB0        committed at 1200               1500
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(200));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
     consumingSegments.get("tableB_REALTIME").remove(segB0);
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 
   @Test
@@ -289,7 +289,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     when(segMngrA0.getLatestStreamOffsetAtStartupTime()).thenReturn(new LongMsgOffset(15));
     when(segMngrA1.getLatestStreamOffsetAtStartupTime()).thenReturn(new LongMsgOffset(150));
     when(segMngrB0.getLatestStreamOffsetAtStartupTime()).thenReturn(null);
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     //           stream position            latest stream offset
     // segA0              20                        15
@@ -298,7 +298,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(200));
     when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(2000));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
 
     //           stream position            latest stream offset
     // segA0              30                        15
@@ -307,7 +307,7 @@ public class OffsetBasedConsumptionStatusCheckerTest {
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(30));
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(300));
     when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(3000));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
   }
 
   @Test
@@ -333,11 +333,11 @@ public class OffsetBasedConsumptionStatusCheckerTest {
 
     // The partition is still one offset behind before it polls past the commit marker.
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
 
     // The empty poll moves the stream position past the marker while the current offset stays at 10.
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(11));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
     verify(segMngrA0, never()).getCurrentOffset();
   }
 }

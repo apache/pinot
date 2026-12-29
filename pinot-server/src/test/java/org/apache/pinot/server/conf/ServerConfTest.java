@@ -25,7 +25,7 @@ import org.testng.annotations.Test;
 
 import static org.apache.pinot.spi.utils.CommonConstants.Server.CONFIG_OF_ALLOWED_TABLES_FOR_EMITTING_METRICS;
 import static org.apache.pinot.spi.utils.CommonConstants.Server.CONFIG_OF_TRANSFORM_FUNCTIONS;
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Tests the list configs of [ServerConf]. The cluster config tests set the value with
@@ -42,14 +42,15 @@ public class ServerConfTest {
   public void testTransformFunctionsFromClusterConfig() {
     PinotConfiguration config = new PinotConfiguration();
     config.setProperty(CONFIG_OF_TRANSFORM_FUNCTIONS, TRANSFORM_FUNCTIONS);
-    assertEquals(new ServerConf(config).getTransformFunctions(), EXPECTED_TRANSFORM_FUNCTIONS);
+    assertThat(new ServerConf(config).getTransformFunctions()).isEqualTo(EXPECTED_TRANSFORM_FUNCTIONS);
   }
 
   @Test
   public void testAllowedTablesForEmittingMetricsFromClusterConfig() {
     PinotConfiguration config = new PinotConfiguration();
     config.setProperty(CONFIG_OF_ALLOWED_TABLES_FOR_EMITTING_METRICS, ALLOWED_TABLES);
-    assertEquals(new ServerConf(config).getAllowedTablesForEmittingMetrics(), EXPECTED_ALLOWED_TABLES);
+    assertThat(new ServerConf(config).getAllowedTablesForEmittingMetrics())
+        .containsExactlyElementsOf(EXPECTED_ALLOWED_TABLES);
   }
 
   @Test
@@ -57,14 +58,14 @@ public class ServerConfTest {
     ServerConf serverConf = new ServerConf(new PinotConfiguration(
         Map.of(CONFIG_OF_TRANSFORM_FUNCTIONS, TRANSFORM_FUNCTIONS, CONFIG_OF_ALLOWED_TABLES_FOR_EMITTING_METRICS,
             ALLOWED_TABLES)));
-    assertEquals(serverConf.getTransformFunctions(), EXPECTED_TRANSFORM_FUNCTIONS);
-    assertEquals(serverConf.getAllowedTablesForEmittingMetrics(), EXPECTED_ALLOWED_TABLES);
+    assertThat(serverConf.getTransformFunctions()).isEqualTo(EXPECTED_TRANSFORM_FUNCTIONS);
+    assertThat(serverConf.getAllowedTablesForEmittingMetrics()).containsExactlyElementsOf(EXPECTED_ALLOWED_TABLES);
   }
 
   @Test
   public void testListConfigsUnset() {
     ServerConf serverConf = new ServerConf(new PinotConfiguration());
-    assertEquals(serverConf.getTransformFunctions(), List.of());
-    assertEquals(serverConf.getAllowedTablesForEmittingMetrics(), List.of());
+    assertThat(serverConf.getTransformFunctions()).isEmpty();
+    assertThat(serverConf.getAllowedTablesForEmittingMetrics()).isEmpty();
   }
 }

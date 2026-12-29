@@ -32,10 +32,8 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.server.predownload.PredownloadTestUtil.*;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
 
 
 public class PredownloadTableInfoTest {
@@ -57,7 +55,7 @@ public class PredownloadTableInfoTest {
 
   @Test
   public void testGetter() {
-    assertEquals(_predownloadTableInfo.getTableConfig(), _tableConfig);
+    assertThat(_predownloadTableInfo.getTableConfig()).isEqualTo(_tableConfig);
   }
 
   @Test
@@ -74,14 +72,14 @@ public class PredownloadTableInfoTest {
       when(_instanceDataManagerConfig.getTierConfigs()).thenReturn(null);
 
       // Segment directory does not exist — returns false
-      assertFalse(_predownloadTableInfo.loadSegmentFromLocal(predownloadSegmentInfo));
-      assertFalse(predownloadSegmentInfo.isDownloaded());
+      assertThat(_predownloadTableInfo.loadSegmentFromLocal(predownloadSegmentInfo)).isFalse();
+      assertThat(predownloadSegmentInfo.isDownloaded()).isFalse();
 
       // Segment directory exists but no creation.meta — returns false
       File segDir = new File(tempDir, TABLE_NAME + "/" + SEGMENT_NAME);
       segDir.mkdirs();
-      assertFalse(_predownloadTableInfo.loadSegmentFromLocal(predownloadSegmentInfo));
-      assertFalse(predownloadSegmentInfo.isDownloaded());
+      assertThat(_predownloadTableInfo.loadSegmentFromLocal(predownloadSegmentInfo)).isFalse();
+      assertThat(predownloadSegmentInfo.isDownloaded()).isFalse();
 
       // creation.meta present with matching CRC — returns true and populates size
       File creationMeta = new File(segDir, "creation.meta");
@@ -90,19 +88,19 @@ public class PredownloadTableInfoTest {
         dos.writeLong(System.currentTimeMillis());
       }
       org.apache.commons.io.FileUtils.writeByteArrayToFile(new File(segDir, "columns.psf"), new byte[]{1, 2, 3});
-      assertTrue(_predownloadTableInfo.loadSegmentFromLocal(predownloadSegmentInfo));
-      assertEquals(predownloadSegmentInfo.getLocalCrc(), String.valueOf(CRC));
-      assertTrue(predownloadSegmentInfo.isDownloaded());
-      assertTrue(predownloadSegmentInfo.getLocalSizeBytes() > 0);
+      assertThat(_predownloadTableInfo.loadSegmentFromLocal(predownloadSegmentInfo)).isTrue();
+      assertThat(predownloadSegmentInfo.getLocalCrc()).isEqualTo(String.valueOf(CRC));
+      assertThat(predownloadSegmentInfo.isDownloaded()).isTrue();
+      assertThat(predownloadSegmentInfo.getLocalSizeBytes()).isPositive();
 
       // creation.meta present with different CRC — returns false
       try (DataOutputStream dos = new DataOutputStream(new FileOutputStream(creationMeta))) {
         dos.writeLong(CRC + 1);
         dos.writeLong(System.currentTimeMillis());
       }
-      assertFalse(_predownloadTableInfo.loadSegmentFromLocal(predownloadSegmentInfo));
-      assertEquals(predownloadSegmentInfo.getLocalCrc(), String.valueOf(CRC + 1));
-      assertFalse(predownloadSegmentInfo.isDownloaded());
+      assertThat(_predownloadTableInfo.loadSegmentFromLocal(predownloadSegmentInfo)).isFalse();
+      assertThat(predownloadSegmentInfo.getLocalCrc()).isEqualTo(String.valueOf(CRC + 1));
+      assertThat(predownloadSegmentInfo.isDownloaded()).isFalse();
     } finally {
       org.apache.commons.io.FileUtils.deleteQuietly(tempDir);
     }
