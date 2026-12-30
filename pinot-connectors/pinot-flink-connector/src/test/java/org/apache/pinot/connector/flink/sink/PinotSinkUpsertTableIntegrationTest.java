@@ -22,10 +22,8 @@ import java.io.File;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import org.apache.commons.io.FileUtils;
 import org.apache.flink.api.common.functions.Partitioner;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
@@ -53,8 +51,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class PinotSinkUpsertTableIntegrationTest extends BaseClusterIntegrationTest {
@@ -88,7 +85,7 @@ public class PinotSinkUpsertTableIntegrationTest extends BaseClusterIntegrationT
 
     // Wait for all documents loaded
     waitForAllDocsLoaded(60_000L);
-    assertEquals(getCurrentCountStarResult(), getCountStarResult());
+    assertThat(getCurrentCountStarResult()).isEqualTo(getCountStarResult());
 
     // Create partial upsert table schema
     Schema partialUpsertSchema = createSchema("upsert_table_test.schema");
@@ -165,11 +162,7 @@ public class PinotSinkUpsertTableIntegrationTest extends BaseClusterIntegrationT
     String tableNameWithType = TableNameBuilder.REALTIME.tableNameWithType(_rawTableName);
     List<String> segments = getOrCreateAdminClient().getSegmentClient()
         .listSegments(tableNameWithType, TableType.REALTIME.toString(), false);
-    Set<String> segmentNames = new HashSet<>(segments);
-
-    for (String segmentName : segmentsToCheck) {
-      assertTrue(segmentNames.contains(segmentName));
-    }
+    assertThat(segments).containsAll(segmentsToCheck);
   }
 
   private void verifySegments(int numSegments, int numTotalDocs)
@@ -177,7 +170,7 @@ public class PinotSinkUpsertTableIntegrationTest extends BaseClusterIntegrationT
     String tableNameWithType = TableNameBuilder.REALTIME.tableNameWithType(_rawTableName);
     List<String> segments = getOrCreateAdminClient().getSegmentClient()
         .listSegments(tableNameWithType, TableType.REALTIME.toString(), false);
-    assertEquals(segments.size(), numSegments);
+    assertThat(segments).hasSize(numSegments);
     int actualNumTotalDocs = 0;
     // count docs in completed segments only
     for (String segmentName : segments) {
@@ -194,7 +187,7 @@ public class PinotSinkUpsertTableIntegrationTest extends BaseClusterIntegrationT
         actualNumTotalDocs += Integer.parseInt(totalDocs.toString());
       }
     }
-    assertEquals(actualNumTotalDocs, numTotalDocs);
+    assertThat(actualNumTotalDocs).isEqualTo(numTotalDocs);
   }
 
   private TableConfig setupTable(String tableName, String kafkaTopicName, String inputDataFile,

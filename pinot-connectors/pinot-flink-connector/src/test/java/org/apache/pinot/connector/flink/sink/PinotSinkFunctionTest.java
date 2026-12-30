@@ -28,8 +28,7 @@ import org.apache.pinot.spi.ingestion.batch.BatchConfigProperties;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class PinotSinkFunctionTest {
@@ -39,13 +38,13 @@ public class PinotSinkFunctionTest {
 
     TableConfig result = PinotSinkFunction.prepareTableConfigForSink(tableConfig, "http://localhost:9000");
 
-    assertNotNull(result.getIngestionConfig());
+    assertThat(result.getIngestionConfig()).isNotNull();
     BatchIngestionConfig batchIngestionConfig = result.getIngestionConfig().getBatchIngestionConfig();
-    assertNotNull(batchIngestionConfig);
+    assertThat(batchIngestionConfig).isNotNull();
     Map<String, String> batchConfigMap = batchIngestionConfig.getBatchConfigMaps().get(0);
-    assertEquals(batchConfigMap.get(BatchConfigProperties.PUSH_CONTROLLER_URI), "http://localhost:9000");
-    assertEquals(batchConfigMap.get(BatchConfigProperties.OUTPUT_DIR_URI),
-        PinotSinkFunction.DEFAULT_OUTPUT_DIR_URI);
+    assertThat(batchConfigMap)
+        .containsEntry(BatchConfigProperties.PUSH_CONTROLLER_URI, "http://localhost:9000")
+        .containsEntry(BatchConfigProperties.OUTPUT_DIR_URI, PinotSinkFunction.DEFAULT_OUTPUT_DIR_URI);
   }
 
   @Test
@@ -61,12 +60,11 @@ public class PinotSinkFunctionTest {
 
     List<Map<String, String>> batchConfigMaps =
         result.getIngestionConfig().getBatchIngestionConfig().getBatchConfigMaps();
-    assertEquals(batchConfigMaps.size(), 1);
-    Map<String, String> mergedBatchConfigMap = batchConfigMaps.get(0);
-    assertEquals(mergedBatchConfigMap.get("existing"), "value");
-    assertEquals(mergedBatchConfigMap.get(BatchConfigProperties.PUSH_CONTROLLER_URI), "http://localhost:9000");
-    assertEquals(mergedBatchConfigMap.get(BatchConfigProperties.OUTPUT_DIR_URI),
-        PinotSinkFunction.DEFAULT_OUTPUT_DIR_URI);
+    assertThat(batchConfigMaps).hasSize(1);
+    assertThat(batchConfigMaps.get(0))
+        .containsEntry("existing", "value")
+        .containsEntry(BatchConfigProperties.PUSH_CONTROLLER_URI, "http://localhost:9000")
+        .containsEntry(BatchConfigProperties.OUTPUT_DIR_URI, PinotSinkFunction.DEFAULT_OUTPUT_DIR_URI);
   }
 
   @Test(expectedExceptions = IllegalStateException.class,

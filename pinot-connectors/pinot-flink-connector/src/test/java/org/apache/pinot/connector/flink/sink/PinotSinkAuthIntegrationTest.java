@@ -42,7 +42,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Runs [PinotSink] against a cluster with Basic Auth enabled on the controller.
@@ -117,7 +117,7 @@ public class PinotSinkAuthIntegrationTest extends BaseClusterIntegrationTest {
     // Make sure the controller actually enforces auth, otherwise the upload below would pass without a token
     int statusCode = sendGetRequestWithStatusCode(
         getControllerRequestURLBuilder().forTableGet(RAW_TABLE_NAME), Map.of()).getLeft();
-    assertEquals(statusCode, 401);
+    assertThat(statusCode).isEqualTo(401);
 
     // Same flow as the README: fetch the table config, then pass the token to the sink
     TableConfig tableConfig =
@@ -131,6 +131,6 @@ public class PinotSinkAuthIntegrationTest extends BaseClusterIntegrationTest {
 
     List<String> segments = getOrCreateAdminClient().getSegmentClient()
         .listSegments(OFFLINE_TABLE_NAME, TableType.OFFLINE.toString(), false);
-    assertEquals(segments.size(), 1);
+    assertThat(segments).hasSize(1);
   }
 }
