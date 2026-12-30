@@ -26,6 +26,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pinot.common.evaluator.FunctionEvaluatorFactory;
 import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.common.evaluator.GroovyStaticAnalyzerConfig;
@@ -40,6 +43,7 @@ import org.testng.collections.Lists;
 import static org.apache.pinot.common.evaluator.GroovyStaticAnalyzerConfig.getDefaultAllowedImports;
 import static org.apache.pinot.common.evaluator.GroovyStaticAnalyzerConfig.getDefaultAllowedReceivers;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
@@ -68,6 +72,41 @@ public class GroovyFunctionEvaluatorTest {
       GroovyFunctionEvaluator.parseGroovyScript(expression);
       assertEquals(new GroovyFunctionEvaluator(expression).evaluate(new Object[]{3}), 4);
     } finally {
+      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
+    }
+  }
+
+  /// While one of the two settings always disables ingestion Groovy, a reader must never find it enabled.
+  @Test
+  public void testIngestionCompilationStaysDisabledWhileSettingsChange()
+      throws Exception {
+    Object controller = new Object();
+    AtomicBoolean stopped = new AtomicBoolean();
+    GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, true);
+    CompletableFuture<Boolean> compiled = CompletableFuture.supplyAsync(() -> {
+      while (!stopped.get()) {
+        try {
+          GroovyFunctionEvaluator.parseGroovyScript("Groovy({6 * 7})");
+          return true;
+        } catch (IllegalStateException e) {
+          // Expected
+        }
+      }
+      return false;
+    });
+    try {
+      long endTimeNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+      while (System.nanoTime() < endTimeNs && !compiled.isDone()) {
+        GroovyFunctionEvaluator.setIngestionGroovyDisabled(true);
+        GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, false);
+        GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, true);
+        GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
+      }
+      stopped.set(true);
+      assertFalse(compiled.get(10, TimeUnit.SECONDS));
+    } finally {
+      stopped.set(true);
+      GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, false);
       GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
     }
   }

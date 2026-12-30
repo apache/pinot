@@ -22,11 +22,13 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import io.swagger.jaxrs.listing.SwaggerSerializers;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.servlet.http.HttpServletResponse;
 import javax.ws.rs.container.ContainerRequestContext;
@@ -80,6 +82,7 @@ public class ControllerAdminApiApplication extends ResourceConfig {
   private final boolean _enableSwagger;
   private HttpServer _httpServer;
   private final ThreadPoolExecutor _managedAsyncExecutor;
+  private final List<ExecutorService> _stoppedRequestExecutors = new ArrayList<>();
 
   public ControllerAdminApiApplication(ControllerConf conf) {
     super();
@@ -144,12 +147,33 @@ public class ControllerAdminApiApplication extends ResourceConfig {
     registerManagedAsyncThreadGauges(controllerMetrics);
   }
 
+  /// Stops accepting requests, without waiting for the running ones, see [#awaitRequests].
   public void stop() {
-    if (!_httpServer.isStarted()) {
+    if (_httpServer == null || !_httpServer.isStarted()) {
       return;
     }
+    for (NetworkListener listener : _httpServer.getListeners()) {
+      ExecutorService requestExecutor = listener.getTransport().getWorkerThreadPool();
+      if (requestExecutor != null) {
+        _stoppedRequestExecutors.add(requestExecutor);
+      }
+    }
+    _stoppedRequestExecutors.add(_managedAsyncExecutor);
     _httpServer.shutdownNow();
     _managedAsyncExecutor.shutdown();
+  }
+
+  /// Waits for the requests that were still running when [#stop] was called. Returns whether all of them finished
+  /// before the timeout.
+  public boolean awaitRequests(long timeout, TimeUnit unit)
+      throws InterruptedException {
+    long endTimeNs = System.nanoTime() + unit.toNanos(timeout);
+    for (ExecutorService requestExecutor : _stoppedRequestExecutors) {
+      if (!requestExecutor.awaitTermination(endTimeNs - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private class CorsFilter implements ContainerResponseFilter {

@@ -40,7 +40,10 @@ import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.FileFormat;
 import org.apache.pinot.spi.ingestion.batch.BatchConfigProperties;
@@ -205,6 +208,33 @@ public class PinotIngestionRestletResourceStatelessTest extends ControllerTest {
     assertFalse(response.contains(_invalidInputFile.getName()), response);
     assertFalse(response.contains("cooper"), response);
     assertEquals(_helixResourceManager.getSegmentsFor(TABLE_NAME_WITH_TYPE, false).size(), numSegments);
+  }
+
+  /// A script saved while Groovy was allowed must not run on the controller once the policy disables it.
+  @Test(dependsOnMethods = "testIngestEndpoint", alwaysRun = true)
+  public void testIngestFromFileHonorsGroovyPolicy()
+      throws Exception {
+    String tableName = "groovyTransformTable";
+    String tableNameWithType = tableName + "_OFFLINE";
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setTransformConfigs(List.of(new TransformConfig("answer", "Groovy({6 * 7})")));
+    _helixResourceManager.addSchema(new Schema.SchemaBuilder().setSchemaName(tableName)
+        .addSingleValueDimension("breed", DataType.STRING)
+        .addSingleValueDimension("answer", DataType.INT).build(), true, false);
+    _helixResourceManager.addTable(
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(tableName).setIngestionConfig(ingestionConfig).build());
+    String uri = getOrCreateAdminClient().getFileIngestClient()
+        .buildIngestFromFileUrl(tableNameWithType, getCsvBatchConfigMap());
+    try {
+      setClusterIngestionGroovyConfig(null);
+      String response = sendHttpPost(uri, 500);
+      assertTrue(getError(response).contains("Groovy ingestion compilation is disabled"), response);
+      assertEquals(_helixResourceManager.getSegmentsFor(tableNameWithType, false).size(), 0);
+    } finally {
+      setClusterIngestionGroovyConfig("false");
+    }
+    sendHttpPost(uri, 200);
+    assertEquals(_helixResourceManager.getSegmentsFor(tableNameWithType, false).size(), 1);
   }
 
   private static Map<String, String> getCsvBatchConfigMap() {
