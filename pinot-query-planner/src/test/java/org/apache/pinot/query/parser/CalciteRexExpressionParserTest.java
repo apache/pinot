@@ -18,6 +18,9 @@
  */
 package org.apache.pinot.query.parser;
 
+import java.util.List;
+import org.apache.pinot.common.function.scalar.arithmetic.CheckedIntArithmetic;
+import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.request.RequestUtils;
@@ -55,5 +58,50 @@ public class CalciteRexExpressionParserTest {
 
     assertTrue(literal.isSetBytesArrayValue());
     assertEquals(RequestUtils.getBytesArrayValue(literal), expected);
+  }
+
+  @Test
+  public void testLeafExecutionDistinguishesIntDivideFromDoubleDivide() {
+    List<Expression> selectList = List.of(
+        RequestUtils.getIdentifierExpression("a"),
+        RequestUtils.getIdentifierExpression("b"));
+    RexExpression.FunctionCall intDivide = new RexExpression.FunctionCall(ColumnDataType.INT, "DIVIDE",
+        List.of(new RexExpression.InputRef(0), new RexExpression.InputRef(1)));
+    RexExpression.FunctionCall doubleDivideCall = new RexExpression.FunctionCall(ColumnDataType.DOUBLE, "divide",
+        List.of(new RexExpression.InputRef(0), new RexExpression.InputRef(1)));
+    RexExpression.FunctionCall doubleDivideOp = new RexExpression.FunctionCall(ColumnDataType.DOUBLE, "DIVIDE",
+        List.of(new RexExpression.InputRef(0), new RexExpression.InputRef(1)));
+
+    // Default (broker routing) path keeps canonical "divide"
+    assertEquals(CalciteRexExpressionParser.toExpression(intDivide, selectList).getFunctionCall().getOperator(),
+        "divide");
+
+    // Leaf execution path rewrites only SQL DIVIDE with INT result type
+    assertEquals(
+        CalciteRexExpressionParser.toExpressionForLeafExecution(intDivide, selectList).getFunctionCall().getOperator(),
+        CheckedIntArithmetic.CHECKED_INT_DIV_FUNCTION_NAME);
+    assertEquals(
+        CalciteRexExpressionParser.toExpressionForLeafExecution(doubleDivideCall, selectList)
+            .getFunctionCall().getOperator(),
+        "divide");
+    assertEquals(
+        CalciteRexExpressionParser.toExpressionForLeafExecution(doubleDivideOp, selectList)
+            .getFunctionCall().getOperator(),
+        "divide");
+
+    // Aggregate and project list helpers also rewrite nested INT DIVIDE
+    List<Expression> projectExprs =
+        CalciteRexExpressionParser.convertRexNodesForLeafExecution(List.of(intDivide, doubleDivideCall), selectList);
+    assertEquals(projectExprs.get(0).getFunctionCall().getOperator(),
+        CheckedIntArithmetic.CHECKED_INT_DIV_FUNCTION_NAME);
+    assertEquals(projectExprs.get(1).getFunctionCall().getOperator(), "divide");
+
+    RexExpression.FunctionCall sumOfIntDiv =
+        new RexExpression.FunctionCall(ColumnDataType.LONG, "SUM", List.of(intDivide));
+    List<Expression> aggExprs = CalciteRexExpressionParser.convertAggregateListForLeafExecution(List.of(),
+        List.of(sumOfIntDiv), List.of(-1), selectList);
+    assertEquals(
+        aggExprs.get(0).getFunctionCall().getOperands().get(0).getFunctionCall().getOperator(),
+        CheckedIntArithmetic.CHECKED_INT_DIV_FUNCTION_NAME);
   }
 }

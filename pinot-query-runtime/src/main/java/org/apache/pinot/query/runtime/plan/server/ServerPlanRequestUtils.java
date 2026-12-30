@@ -128,7 +128,10 @@ public class ServerPlanRequestUtils {
     int numRequests = instanceRequests.size();
     List<ServerQueryRequest> serverQueryRequests = new ArrayList<>(numRequests);
     for (InstanceRequest instanceRequest : instanceRequests) {
-      serverQueryRequests.add(new ServerQueryRequest(instanceRequest, ServerMetrics.get(), queryArrivalTimeMs, true));
+      ServerQueryRequest serverQueryRequest =
+          new ServerQueryRequest(instanceRequest, ServerMetrics.get(), queryArrivalTimeMs, true);
+      serverQueryRequest.getQueryContext().setMultiStageLeafStage(true);
+      serverQueryRequests.add(serverQueryRequest);
     }
     serverContext.setServerQueryRequests(serverQueryRequests);
     // 3. Compile the OpChain

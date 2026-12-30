@@ -1,0 +1,350 @@
+{
+  "checked_int_arithmetic_valid": {
+    "tables": {
+      "tbl": {
+        "schema": [
+          {"name": "id", "type": "INT"},
+          {"name": "a", "type": "INT"},
+          {"name": "b", "type": "INT"},
+          {"name": "longCol", "type": "LONG"}
+        ],
+        "inputs": [
+          [1, 10, 3, 100],
+          [2, -9, -5, 200],
+          [3, 9, -5, 300],
+          [4, -2147483648, 1, 400],
+          [5, 2147483647, -1, 500],
+          [6, 0, -2147483648, 600]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "description": "leaf stage valid boundary INT arithmetic",
+        "sql": "SELECT id, a + 0, a - 0, a * 1, a / b, a % b, ABS(a) FROM {tbl} WHERE id IN (1, 2, 3, 5) ORDER BY id",
+        "outputs": [
+          [1, 10, 10, 10, 3, 1, 10],
+          [2, -9, -9, -9, 1, -4, 9],
+          [3, 9, 9, 9, -1, 4, 9],
+          [5, 2147483647, 2147483647, 2147483647, -2147483647, 0, 2147483647]
+        ]
+      },
+      {
+        "description": "intermediate stage (GROUP BY subquery) valid boundary INT arithmetic matches leaf",
+        "sql": "SELECT id, a + 0, a - 0, a * 1, a / b, a % b, ABS(a) FROM (SELECT id, a, b FROM {tbl} GROUP BY id, a, b) t WHERE id IN (1, 2, 3, 5) ORDER BY id",
+        "outputs": [
+          [1, 10, 10, 10, 3, 1, 10],
+          [2, -9, -9, -9, 1, -4, 9],
+          [3, 9, 9, 9, -1, 4, 9],
+          [5, 2147483647, 2147483647, 2147483647, -2147483647, 0, 2147483647]
+        ]
+      },
+      {
+        "description": "leaf stage INT_MIN boundaries (MIN+0, MIN-0, MIN*1, MIN*0, MIN/1, MIN%-1, MAX+MIN)",
+        "sql": "SELECT a + 0, a - 0, a * 1, a * 0, a / 1, a % (-1), a + 2147483647 FROM {tbl} WHERE id = 4",
+        "outputs": [[-2147483648, -2147483648, -2147483648, 0, -2147483648, 0, -1]]
+      },
+      {
+        "description": "intermediate stage INT_MIN boundaries match leaf",
+        "sql": "SELECT a + 0, a - 0, a * 1, a * 0, a / 1, a % (-1), a + 2147483647 FROM (SELECT id, a FROM {tbl} GROUP BY id, a) t WHERE id = 4",
+        "outputs": [[-2147483648, -2147483648, -2147483648, 0, -2147483648, 0, -1]]
+      },
+      {
+        "description": "post-JOIN intermediate stage valid INT arithmetic matches leaf",
+        "sql": "SELECT l.id, l.a + r.b, l.a / r.b, l.a % r.b FROM {tbl} l JOIN {tbl} r ON l.id = r.id WHERE l.id = 3",
+        "outputs": [[3, 4, -1, 4]]
+      },
+      {
+        "description": "ABS(0) returns 0 on both stages",
+        "sql": "SELECT ABS(a) FROM {tbl} WHERE id = 6",
+        "outputs": [[0]]
+      },
+      {
+        "description": "scalar divide(int, int) still returns DOUBLE on leaf stage",
+        "sql": "SELECT id, divide(a, b) FROM {tbl} WHERE id = 2",
+        "outputs": [[2, 1.8]]
+      },
+      {
+        "description": "scalar divide(int, int) still returns DOUBLE on intermediate stage",
+        "sql": "SELECT id, divide(a, b) FROM (SELECT id, a, b FROM {tbl} GROUP BY id, a, b) t WHERE id = 2",
+        "outputs": [[2, 1.8]]
+      },
+      {
+        "description": "INT + LONG still widens to LONG without INT overflow",
+        "sql": "SELECT a + longCol FROM {tbl} WHERE id = 5",
+        "outputs": [[2147484147]]
+      },
+      {
+        "description": "INT * BIGINT literal still widens to LONG without INT overflow",
+        "sql": "SELECT a * CAST(2 AS BIGINT) FROM {tbl} WHERE id = 5",
+        "outputs": [[4294967294]]
+      }
+    ]
+  },
+  "checked_int_arithmetic_errors": {
+    "tables": {
+      "errTbl": {
+        "schema": [
+          {"name": "id", "type": "INT"},
+          {"name": "a", "type": "INT"},
+          {"name": "b", "type": "INT"}
+        ],
+        "inputs": [
+          [1, 2147483647, 1],
+          [2, -2147483648, -1],
+          [3, 100000, 100000],
+          [4, 10, 0],
+          [5, 0, 0]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "description": "leaf: MAX_VALUE + 1 throws",
+        "sql": "SELECT a + b FROM {errTbl} WHERE id = 1",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate (GROUP BY): MAX_VALUE + 1 throws",
+        "sql": "SELECT a + b FROM (SELECT id, a, b FROM {errTbl} GROUP BY id, a, b) t WHERE id = 1",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate (post-JOIN): MAX_VALUE + 1 throws",
+        "sql": "SELECT l.a + r.b FROM {errTbl} l JOIN {errTbl} r ON l.id = r.id WHERE l.id = 1",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: MIN_VALUE + (-1) throws",
+        "sql": "SELECT a + b FROM {errTbl} WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate: MIN_VALUE + (-1) throws",
+        "sql": "SELECT a + b FROM (SELECT id, a, b FROM {errTbl} GROUP BY id, a, b) t WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: MIN_VALUE - 1 throws",
+        "sql": "SELECT a - 1 FROM {errTbl} WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate: MIN_VALUE - 1 throws",
+        "sql": "SELECT a - 1 FROM (SELECT id, a FROM {errTbl} GROUP BY id, a) t WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: MAX_VALUE - (-1) throws",
+        "sql": "SELECT a - (-1) FROM {errTbl} WHERE id = 1",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate: MAX_VALUE - (-1) throws",
+        "sql": "SELECT a - (-1) FROM (SELECT id, a FROM {errTbl} GROUP BY id, a) t WHERE id = 1",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: 100000 * 100000 throws",
+        "sql": "SELECT a * b FROM {errTbl} WHERE id = 3",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate: 100000 * 100000 throws",
+        "sql": "SELECT a * b FROM (SELECT id, a, b FROM {errTbl} GROUP BY id, a, b) t WHERE id = 3",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: MIN_VALUE * -1 throws",
+        "sql": "SELECT a * b FROM {errTbl} WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate: MIN_VALUE * -1 throws",
+        "sql": "SELECT a * b FROM (SELECT id, a, b FROM {errTbl} GROUP BY id, a, b) t WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: MAX_VALUE * 2 throws",
+        "sql": "SELECT a * 2 FROM {errTbl} WHERE id = 1",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate: MAX_VALUE * 2 throws",
+        "sql": "SELECT a * 2 FROM (SELECT id, a FROM {errTbl} GROUP BY id, a) t WHERE id = 1",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: MIN_VALUE * 2 throws",
+        "sql": "SELECT a * 2 FROM {errTbl} WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate: MIN_VALUE * 2 throws",
+        "sql": "SELECT a * 2 FROM (SELECT id, a FROM {errTbl} GROUP BY id, a) t WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: MIN_VALUE / -1 throws integer overflow",
+        "sql": "SELECT a / b FROM {errTbl} WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate (GROUP BY): MIN_VALUE / -1 throws integer overflow",
+        "sql": "SELECT a / b FROM (SELECT id, a, b FROM {errTbl} GROUP BY id, a, b) t WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate (post-aggregation): MAX(a) / MAX(b) overflow throws",
+        "sql": "SELECT MAX(a) / MAX(b) FROM {errTbl} WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: 10 / 0 throws",
+        "sql": "SELECT a / b FROM {errTbl} WHERE id = 4",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "intermediate: 10 / 0 throws",
+        "sql": "SELECT a / b FROM (SELECT id, a, b FROM {errTbl} GROUP BY id, a, b) t WHERE id = 4",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "leaf: 0 / 0 throws",
+        "sql": "SELECT a / b FROM {errTbl} WHERE id = 5",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "intermediate: 0 / 0 throws",
+        "sql": "SELECT a / b FROM (SELECT id, a, b FROM {errTbl} GROUP BY id, a, b) t WHERE id = 5",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "leaf: 10 % 0 throws",
+        "sql": "SELECT a % b FROM {errTbl} WHERE id = 4",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "intermediate: 10 % 0 throws",
+        "sql": "SELECT a % b FROM (SELECT id, a, b FROM {errTbl} GROUP BY id, a, b) t WHERE id = 4",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "leaf: 0 % 0 throws",
+        "sql": "SELECT a % b FROM {errTbl} WHERE id = 5",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "intermediate: 0 % 0 throws",
+        "sql": "SELECT a % b FROM (SELECT id, a, b FROM {errTbl} GROUP BY id, a, b) t WHERE id = 5",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "leaf: ABS(MIN_VALUE) throws integer overflow",
+        "sql": "SELECT ABS(a) FROM {errTbl} WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate: ABS(MIN_VALUE) throws integer overflow",
+        "sql": "SELECT ABS(a) FROM (SELECT id, a FROM {errTbl} GROUP BY id, a) t WHERE id = 2",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf filter: WHERE a / b > 0 throws on zero divisor",
+        "sql": "SELECT id FROM {errTbl} WHERE id = 4 AND a / b > 0",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "leaf aggregation input: SUM(a + b) throws on overflow",
+        "sql": "SELECT SUM(a + b) FROM {errTbl} WHERE id = 1",
+        "expectedException": ".*integer overflow.*"
+      }
+    ]
+  },
+  "checked_int_arithmetic_null_handling": {
+    "extraProps": {
+      "enableColumnBasedNullHandling": true
+    },
+    "tables": {
+      "nullTbl": {
+        "schema": [
+          {"name": "id", "type": "INT"},
+          {"name": "a", "type": "INT", "notNull": false},
+          {"name": "b", "type": "INT", "notNull": false}
+        ],
+        "inputs": [
+          [1, 10, 2],
+          [2, null, -1],
+          [3, 10, null],
+          [4, null, null],
+          [5, -2147483648, 1],
+          [6, 0, 1],
+          [7, -2147483648, -1],
+          [8, 10, 0]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "description": "leaf: NULL rows mixed with safe boundary rows propagate NULL without false errors",
+        "sql": "SET enableNullHandling=true; SELECT id, a + b, a * b, a / b, a % b, ABS(b) FROM {nullTbl} WHERE id <= 6 ORDER BY id",
+        "outputs": [
+          [1, 12, 20, 5, 0, 2],
+          [2, null, null, null, null, 1],
+          [3, null, null, null, null, null],
+          [4, null, null, null, null, null],
+          [5, -2147483647, -2147483648, -2147483648, 0, 1],
+          [6, 1, 0, 0, 0, 1]
+        ]
+      },
+      {
+        "description": "intermediate: NULL rows mixed with safe boundary rows match leaf",
+        "sql": "SET enableNullHandling=true; SELECT id, a + b, a * b, a / b, a % b, ABS(b) FROM (SELECT id, a, b FROM {nullTbl} WHERE id <= 6 GROUP BY id, a, b) t ORDER BY id",
+        "outputs": [
+          [1, 12, 20, 5, 0, 2],
+          [2, null, null, null, null, 1],
+          [3, null, null, null, null, null],
+          [4, null, null, null, null, null],
+          [5, -2147483647, -2147483648, -2147483648, 0, 1],
+          [6, 1, 0, 0, 0, 1]
+        ]
+      },
+      {
+        "description": "leaf: safe subtraction across NULL and non-null rows",
+        "sql": "SET enableNullHandling=true; SELECT id, a - b FROM {nullTbl} WHERE id IN (1, 2, 3, 4, 6) ORDER BY id",
+        "outputs": [
+          [1, 8],
+          [2, null],
+          [3, null],
+          [4, null],
+          [6, -1]
+        ]
+      },
+      {
+        "description": "leaf: real non-null MIN_VALUE - 1 still throws with enableNullHandling=true and NULL rows present",
+        "sql": "SET enableNullHandling=true; SELECT id, a - b FROM {nullTbl} WHERE id IN (2, 5)",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: real non-null MIN_VALUE / -1 still throws with enableNullHandling=true and NULL rows present",
+        "sql": "SET enableNullHandling=true; SELECT id, a / b FROM {nullTbl} WHERE id IN (2, 7)",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "intermediate: real non-null MIN_VALUE / -1 still throws with enableNullHandling=true and NULL rows present",
+        "sql": "SET enableNullHandling=true; SELECT id, a / b FROM (SELECT id, a, b FROM {nullTbl} WHERE id IN (2, 7) GROUP BY id, a, b) t",
+        "expectedException": ".*integer overflow.*"
+      },
+      {
+        "description": "leaf: real non-null 10 % 0 still throws with enableNullHandling=true and NULL rows present",
+        "sql": "SET enableNullHandling=true; SELECT id, a % b FROM {nullTbl} WHERE id IN (3, 8)",
+        "expectedException": ".*by zero.*"
+      },
+      {
+        "description": "intermediate: real non-null 10 % 0 still throws with enableNullHandling=true and NULL rows present",
+        "sql": "SET enableNullHandling=true; SELECT id, a % b FROM (SELECT id, a, b FROM {nullTbl} WHERE id IN (3, 8) GROUP BY id, a, b) t",
+        "expectedException": ".*by zero.*"
+      }
+    ]
+  }
+}
