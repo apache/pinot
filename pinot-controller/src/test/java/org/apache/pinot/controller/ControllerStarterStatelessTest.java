@@ -24,16 +24,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicReference;
 import javax.ws.rs.GET;
 import javax.ws.rs.Path;
 import javax.ws.rs.container.AsyncResponse;
@@ -48,6 +44,7 @@ import org.apache.pinot.common.utils.config.IngestionGroovyConfigListener;
 import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.controller.api.ControllerAdminApiApplication;
 import org.apache.pinot.controller.helix.ControllerTest;
+import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.auth.ManualAuthorization;
 import org.apache.pinot.core.periodictask.PeriodicTaskScheduler;
 import org.apache.pinot.segment.local.utils.TableConfigUtils;
@@ -60,6 +57,7 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.metrics.PinotMetricsRegistry;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.pinot.util.TestUtils;
 import org.glassfish.jersey.server.ManagedAsync;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -274,22 +272,37 @@ public class ControllerStarterStatelessTest extends ControllerTest {
     }
   }
 
+  private enum DrainResult {
+    FINISHED, TIMED_OUT, INTERRUPTED
+  }
+
   @DataProvider
   public Object[][] runningRequests() {
-    return new Object[][]{{"request", false}, {"async", false}, {"async", true}};
+    return new Object[][]{
+        {"request", DrainResult.FINISHED}, {"async", DrainResult.FINISHED},
+        {"request", DrainResult.TIMED_OUT}, {"async", DrainResult.TIMED_OUT}, {"async", DrainResult.INTERRUPTED}
+    };
   }
 
   @Test(dataProvider = "runningRequests")
-  public void testStopKeepsIngestionGroovySettingUntilRequestFinishes(String path, boolean interruptStop)
+  public void testStopKeepsIngestionGroovySettingUntilRequestFinishes(String path, DrainResult result)
       throws Exception {
     _configOverride.clear();
     startZk();
     CompilingResource resource = new CompilingResource();
+    CompletableFuture<Thread> drainStarted = new CompletableFuture<>();
     try {
       ControllerStarter starter = initController(new ControllerStarter() {
         @Override
         protected ControllerAdminApiApplication createControllerAdminApp() {
-          ControllerAdminApiApplication adminApp = super.createControllerAdminApp();
+          ControllerAdminApiApplication adminApp = new ControllerAdminApiApplication(_config) {
+            @Override
+            public boolean awaitRequests(long timeout, TimeUnit unit)
+                throws InterruptedException {
+              drainStarted.complete(Thread.currentThread());
+              return super.awaitRequests(result == DrainResult.TIMED_OUT ? 0 : timeout, unit);
+            }
+          };
           adminApp.register(resource);
           return adminApp;
         }
@@ -305,26 +318,27 @@ public class ControllerStarterStatelessTest extends ControllerTest {
       });
       assertTrue(resource._started.await(30, TimeUnit.SECONDS));
 
-      AtomicReference<Thread> stopThread = new AtomicReference<>();
       CompletableFuture<Boolean> stop = runInDaemonThread(() -> {
-        stopThread.set(Thread.currentThread());
         starter.stop();
         return Thread.currentThread().isInterrupted();
       });
-      expectThrows(TimeoutException.class, () -> stop.get(3, TimeUnit.SECONDS));
+      Thread stopThread = drainStarted.get(30, TimeUnit.SECONDS);
       assertTrue(isIngestionGroovyRejected());
-      if (interruptStop) {
-        stopThread.get().interrupt();
-      } else {
+      if (result == DrainResult.INTERRUPTED) {
+        stopThread.interrupt();
+      } else if (result == DrainResult.FINISHED) {
         resource._resume.countDown();
       }
-      assertEquals(stop.get(30, TimeUnit.SECONDS), Boolean.valueOf(interruptStop));
+      assertEquals(stop.get(30, TimeUnit.SECONDS).booleanValue(), result == DrainResult.INTERRUPTED);
       assertFalse(starter._helixParticipantManager.isConnected());
       assertTrue(starter._executorService.isShutdown());
-      assertEquals(isIngestionGroovyRejected(), interruptStop);
-      if (!interruptStop) {
-        assertEquals(List.copyOf(resource._rejected), List.of(true));
-      }
+      assertEquals(isIngestionGroovyRejected(), result != DrainResult.FINISHED);
+
+      // The service manager drops the instance once stop returns. No second stop or cluster callback is needed.
+      resource._resume.countDown();
+      assertTrue(resource._rejected.get(30, TimeUnit.SECONDS));
+      TestUtils.waitForCondition(ignored -> !isIngestionGroovyRejected(), 10_000L,
+          "Stopped controller still disables ingestion Groovy after the request finished");
     } finally {
       resource._resume.countDown();
       resetIngestionGroovyAndStopZk();
@@ -335,7 +349,7 @@ public class ControllerStarterStatelessTest extends ControllerTest {
   public static class CompilingResource {
     private final CountDownLatch _started = new CountDownLatch(1);
     private final CountDownLatch _resume = new CountDownLatch(1);
-    private final Queue<Boolean> _rejected = new ConcurrentLinkedQueue<>();
+    private final CompletableFuture<Boolean> _rejected = new CompletableFuture<>();
 
     @GET
     @Path("/request")
@@ -358,35 +372,48 @@ public class ControllerStarterStatelessTest extends ControllerTest {
         throws InterruptedException {
       _started.countDown();
       _resume.await();
-      _rejected.add(isIngestionGroovyRejected());
+      _rejected.complete(isIngestionGroovyRejected());
       return "done";
     }
   }
 
-  @Test
-  public void testFailedStartStopsApiBeforeReleasingIngestionGroovySetting()
+  @DataProvider
+  public Object[][] cleanupFailures() {
+    return new Object[][]{{null}, {new IllegalStateException("Failed to stop resource manager")}};
+  }
+
+  @Test(dataProvider = "cleanupFailures")
+  public void testFailedStartStopsApiAndDisconnectsFromHelix(IllegalStateException cleanupFailure)
       throws Exception {
     _configOverride.clear();
     startZk();
     try {
-      for (boolean requestsFinish : new boolean[]{true, false}) {
-        ControllerStarter starter = initController(new ControllerStarter() {
-          @Override
-          protected ControllerAdminApiApplication createControllerAdminApp() {
-            return new ControllerAdminApiApplication(_config) {
-              @Override
-              public boolean awaitRequests(long timeout, TimeUnit unit)
-                  throws InterruptedException {
-                return super.awaitRequests(timeout, unit) && requestsFinish;
+      ControllerStarter starter = initController(new ControllerStarter() {
+        @Override
+        protected PinotHelixResourceManager createHelixResourceManager() {
+          return new PinotHelixResourceManager(_config) {
+            @Override
+            public synchronized void stop() {
+              super.stop();
+              if (cleanupFailure != null && _helixParticipantManager.isConnected()) {
+                throw cleanupFailure;
               }
-            };
-          }
-        }, Map.of(GROOVY_INGESTION_STATIC_ANALYZER_CONFIG, "not a config"));
-        expectThrows(Exception.class, starter::start);
+            }
+          };
+        }
+      }, Map.of(GROOVY_INGESTION_STATIC_ANALYZER_CONFIG, "not a config"));
+      try {
+        Exception failure = expectThrows(Exception.class, starter::start);
+        assertEquals(failure.getMessage(), "Failed to configure Groovy Security");
+        assertEquals(List.of(failure.getSuppressed()), cleanupFailure == null ? List.of() : List.of(cleanupFailure));
         assertFalse(starter._adminApp.getHttpServer().isStarted());
-        assertEquals(isIngestionGroovyRejected(), !requestsFinish);
+        assertFalse(starter._helixParticipantManager.isConnected());
+        assertFalse(starter._helixControllerManager.isConnected());
+        assertTrue(starter._executorService.isShutdown());
+        assertTrue(starter._rebalancerExecutorService.isShutdown());
+        assertFalse(isIngestionGroovyRejected());
+      } finally {
         starter.stop();
-        assertEquals(isIngestionGroovyRejected(), !requestsFinish);
       }
     } finally {
       resetIngestionGroovyAndStopZk();

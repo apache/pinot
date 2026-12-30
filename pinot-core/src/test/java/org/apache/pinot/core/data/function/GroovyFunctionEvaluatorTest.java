@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pinot.common.evaluator.FunctionEvaluatorFactory;
@@ -43,8 +44,8 @@ import org.testng.collections.Lists;
 import static org.apache.pinot.common.evaluator.GroovyStaticAnalyzerConfig.getDefaultAllowedImports;
 import static org.apache.pinot.common.evaluator.GroovyStaticAnalyzerConfig.getDefaultAllowedReceivers;
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
@@ -80,34 +81,34 @@ public class GroovyFunctionEvaluatorTest {
   @Test
   public void testIngestionCompilationStaysDisabledWhileSettingsChange()
       throws Exception {
-    Object controller = new Object();
+    CountDownLatch firstHandoff = new CountDownLatch(1);
     AtomicBoolean stopped = new AtomicBoolean();
-    GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, true);
-    CompletableFuture<Boolean> compiled = CompletableFuture.supplyAsync(() -> {
-      while (!stopped.get()) {
-        try {
-          GroovyFunctionEvaluator.parseGroovyScript("Groovy({6 * 7})");
-          return true;
-        } catch (IllegalStateException e) {
-          // Expected
+    CompletableFuture<Void> writer = CompletableFuture.runAsync(() -> {
+      Object controller = new Object();
+      GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, true);
+      try {
+        while (!stopped.get()) {
+          GroovyFunctionEvaluator.setIngestionGroovyDisabled(true);
+          GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, false);
+          firstHandoff.countDown();
+          GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, true);
+          GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
         }
-      }
-      return false;
-    });
-    try {
-      long endTimeNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
-      while (System.nanoTime() < endTimeNs && !compiled.isDone()) {
-        GroovyFunctionEvaluator.setIngestionGroovyDisabled(true);
+      } finally {
         GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, false);
-        GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, true);
         GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
       }
-      stopped.set(true);
-      assertFalse(compiled.get(10, TimeUnit.SECONDS));
+    });
+    try {
+      assertTrue(firstHandoff.await(10, TimeUnit.SECONDS));
+      for (int i = 0; i < 10_000; i++) {
+        assertEquals(expectThrows(IllegalStateException.class,
+            () -> GroovyFunctionEvaluator.parseGroovyScript("Groovy({6 * 7})")).getMessage(),
+            "Groovy ingestion compilation is disabled");
+      }
     } finally {
       stopped.set(true);
-      GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(controller, false);
-      GroovyFunctionEvaluator.setIngestionGroovyDisabled(false);
+      writer.get(10, TimeUnit.SECONDS);
     }
   }
 
