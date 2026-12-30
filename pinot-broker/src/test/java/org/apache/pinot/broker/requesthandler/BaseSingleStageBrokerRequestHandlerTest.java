@@ -2576,6 +2576,19 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   }
 
   @Test
+  public void testFingerprintRewriteHonorsGroovyPolicyAfterOverride()
+      throws Exception {
+    String table = "mytable_OFFLINE";
+    String sql = "SET useXXH3_128ForDistinctCount = true; "
+        + "SELECT COUNT(DISTINCT foo) FROM mytable WHERE ts >= 1000 AND REGEXP_LIKE(foo, '.*')";
+    assertGroovyOverride(List.of(table), table, Map.of(), true, false, sql);
+    BrokerRequest request = assertGroovyOverride(List.of(table), table, Map.of(), false, true, sql);
+    assertNotNull(request);
+    assertEquals(RequestUtils.unwrapAlias(request.getPinotQuery().getSelectList().get(0)),
+        CalciteSqlParser.compileToExpression("distinctCount(xxh3_128(toUtf8(foo)))"));
+  }
+
+  @Test
   public void testExpressionOverrideHonorsGroovyPolicy()
       throws Exception {
     List<String> hybrid = List.of("mytable_OFFLINE", "mytable_REALTIME");
@@ -2593,8 +2606,15 @@ public class BaseSingleStageBrokerRequestHandlerTest {
   private static void assertGroovyOverride(List<String> tables, String overriddenTable,
       Map<String, Object> brokerConfig, @Nullable Boolean tableDisableGroovy, boolean allowed)
       throws Exception {
+    assertGroovyOverride(tables, overriddenTable, brokerConfig, tableDisableGroovy, allowed,
+        "SELECT COUNT(*) FROM mytable WHERE ts >= 1000 AND REGEXP_LIKE(foo, '.*')");
+  }
+
+  @Nullable
+  private static BrokerRequest assertGroovyOverride(List<String> tables, String overriddenTable,
+      Map<String, Object> brokerConfig, @Nullable Boolean tableDisableGroovy, boolean allowed, String sql)
+      throws Exception {
     String override = "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', '6 * 7') = 42";
-    String sql = "SELECT COUNT(*) FROM mytable WHERE ts >= 1000 AND REGEXP_LIKE(foo, '.*')";
     AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
     BrokerResponseNative response = (BrokerResponseNative) newExpressionOverrideHandler(tables,
         List.of(overriddenTable), override, serverRequest, new PinotConfiguration(brokerConfig),
@@ -2607,6 +2627,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
           "Groovy transform functions are disabled for queries");
       assertNull(serverRequest.get());
     }
+    return serverRequest.get();
   }
 
   private static BaseSingleStageBrokerRequestHandler newExpressionOverrideHandler(List<String> tableNamesWithType,

@@ -2587,7 +2587,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
     query.getSelectList().replaceAll(expression -> {
       Expression rewritten = rewriteXXH128DistinctCount(expression, schema, overriddenExpressions);
-      if (rewritten == expression || expression.getFunctionCall().getOperator().equals("as")) {
+      if (rewritten == expression || RequestUtils.isAliased(expression)) {
         return rewritten;
       }
       // The implicit result column name must still describe the expression the user selected.
