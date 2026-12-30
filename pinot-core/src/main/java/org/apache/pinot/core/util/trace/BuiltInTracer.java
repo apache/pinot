@@ -18,6 +18,9 @@
  */
 package org.apache.pinot.core.util.trace;
 
+import com.google.common.annotations.VisibleForTesting;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import org.apache.pinot.spi.trace.BaseRecording;
 import org.apache.pinot.spi.trace.InvocationRecording;
 import org.apache.pinot.spi.trace.InvocationScope;
@@ -31,9 +34,20 @@ public class BuiltInTracer implements Tracer {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(BuiltInTracer.class);
 
-  private static final class MilliTimeSpan extends BaseRecording implements InvocationScope {
+  private final LongSupplier _nanoTimeSupplier;
 
-    private final long _startTimeMillis = System.currentTimeMillis();
+  public BuiltInTracer() {
+    this(System::nanoTime);
+  }
+
+  @VisibleForTesting
+  BuiltInTracer(LongSupplier nanoTimeSupplier) {
+    _nanoTimeSupplier = nanoTimeSupplier;
+  }
+
+  private final class MilliTimeSpan extends BaseRecording implements InvocationScope {
+
+    private final long _startTimeNanos = _nanoTimeSupplier.getAsLong();
     private final Class<?> _operator;
 
     public MilliTimeSpan(Class<?> operator) {
@@ -44,7 +58,7 @@ public class BuiltInTracer implements Tracer {
     @Override
     public void close() {
       String operatorName = _operator.getSimpleName();
-      long duration = System.currentTimeMillis() - _startTimeMillis;
+      long duration = TimeUnit.NANOSECONDS.toMillis(_nanoTimeSupplier.getAsLong() - _startTimeNanos);
       if (LOGGER.isTraceEnabled()) {
         LOGGER.trace("Time spent in {}: {}", operatorName, duration);
       }
