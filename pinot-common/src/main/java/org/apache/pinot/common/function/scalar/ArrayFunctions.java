@@ -629,16 +629,12 @@ public class ArrayFunctions {
   /// Length of the integral sequence `start, start + inc, ...` bounded by `end`, inclusive.
   private static int generatedArrayLength(long start, long end, long inc) {
     Preconditions.checkArgument(inc != 0, "Increment must not be zero");
-    long span;
-    try {
-      span = Math.subtractExact(end, start);
-    } catch (ArithmeticException e) {
-      // The span does not fit in a long, so the sequence is far past the length limit whatever the increment is.
-      throw new IllegalArgumentException(
-          String.format("Range from %s to %s is too wide to generate an array from", start, end));
-    }
-    checkIncrementLeadsToEnd(Long.signum(span), Long.signum(inc), start, end, inc);
-    return checkGeneratedArrayLength(span / inc);
+    checkIncrementLeadsToEnd(Long.compare(end, start), Long.signum(inc), start, end, inc);
+    // The span can be as large as 2^64 - 1 even for a short sequence. Keep both magnitudes unsigned,
+    // including the magnitude of Long.MIN_VALUE, until the step count has been checked.
+    long span = end >= start ? end - start : start - end;
+    long stride = inc > 0 ? inc : -inc;
+    return checkGeneratedArrayLength(Long.divideUnsigned(span, stride));
   }
 
   /// Length of the `float` sequence `start, start + inc, ...` bounded by `end`, inclusive. The step count is computed
@@ -677,8 +673,8 @@ public class ArrayFunctions {
   /// Checks the length of a sequence taking `steps` increments to reach its end, and returns it. The check is on the
   /// step count rather than on the length so that a span of `Long.MAX_VALUE` cannot overflow into a small length.
   private static int checkGeneratedArrayLength(long steps) {
-    Preconditions.checkArgument(steps < MAX_GENERATED_ARRAY_LENGTH,
-        "Generating more than %s elements exceeds the maximum of %s", steps, MAX_GENERATED_ARRAY_LENGTH);
+    Preconditions.checkArgument(Long.compareUnsigned(steps, MAX_GENERATED_ARRAY_LENGTH) < 0,
+        "Generated array exceeds the maximum of %s elements", MAX_GENERATED_ARRAY_LENGTH);
     return (int) steps + 1;
   }
 

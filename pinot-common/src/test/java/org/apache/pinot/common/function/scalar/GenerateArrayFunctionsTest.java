@@ -96,6 +96,22 @@ public class GenerateArrayFunctionsTest {
   }
 
   @Test
+  public void testWideRangeWithLargeSteps() {
+    assertEquals(ArrayFunctions.generateLongArray(Long.MIN_VALUE, Long.MAX_VALUE, Long.MAX_VALUE),
+        new long[]{Long.MIN_VALUE, -1, Long.MAX_VALUE - 1});
+    assertEquals(ArrayFunctions.generateLongArray(Long.MAX_VALUE, Long.MIN_VALUE, Long.MIN_VALUE),
+        new long[]{Long.MAX_VALUE, -1});
+    assertEquals(ArrayFunctions.generateLongArray(0, Long.MIN_VALUE, Long.MIN_VALUE), new long[]{0, Long.MIN_VALUE});
+  }
+
+  @Test
+  public void testDescendingStepCountOverflow() {
+    assertThrows(IllegalArgumentException.class, () -> ArrayFunctions.generateLongArray(0, Long.MIN_VALUE, -1));
+    assertThrows(IllegalArgumentException.class,
+        () -> ArrayFunctions.generateLongArray(Long.MAX_VALUE, Long.MIN_VALUE, -1));
+  }
+
+  @Test
   public void testRangeWiderThanLongRejected() {
     // The span overflows a long. It used to be truncated to an int, silently yielding an empty array.
     assertThrows(IllegalArgumentException.class,
