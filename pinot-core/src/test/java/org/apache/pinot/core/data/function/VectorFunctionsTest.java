@@ -44,6 +44,30 @@ public class VectorFunctionsTest {
     testFunction(functionExpression, expectedArguments, row, expectedResult);
   }
 
+  @Test
+  public void testProductsAtFloatLimits() {
+    for (float x : new float[]{Float.MAX_VALUE, Float.MIN_NORMAL}) {
+      GenericRow row = new GenericRow();
+      row.putValue("v", new float[]{x});
+      row.putValue("w", new float[]{x});
+      double square = (double) x * x;
+      testFunction("innerProduct(v, w)", List.of("v", "w"), row, square);
+      testFunction("dotProduct(v, w)", List.of("v", "w"), row, square);
+      testFunction("cosineDistance(v, w)", List.of("v", "w"), row, 0.0);
+    }
+  }
+
+  @Test
+  public void testDistancesBetweenOppositeExtremes() {
+    GenericRow row = new GenericRow();
+    row.putValue("v", new float[]{Float.MAX_VALUE});
+    row.putValue("w", new float[]{-Float.MAX_VALUE});
+    double distance = 2.0 * Float.MAX_VALUE;
+    testFunction("l1Distance(v, w)", List.of("v", "w"), row, distance);
+    testFunction("l2Distance(v, w)", List.of("v", "w"), row, distance);
+    testFunction("euclideanDistance(v, w)", List.of("v", "w"), row, distance * distance);
+  }
+
   @DataProvider(name = "vectorFunctionsDataProvider")
   public Object[][] vectorFunctionsDataProvider() {
     List<Object[]> inputs = new ArrayList<>();
@@ -52,16 +76,16 @@ public class VectorFunctionsTest {
     row.putValue("vector1", new float[]{0.1f, 0.2f, 0.3f, 0.4f, 0.5f});
     row.putValue("vector2", new float[]{0.6f, 0.7f, 0.8f, 0.9f, 1.0f});
     inputs.add(new Object[]{
-        "cosineDistance(vector1, vector2)", Lists.newArrayList("vector1", "vector2"), row, 0.03504950750101454
+        "cosineDistance(vector1, vector2)", Lists.newArrayList("vector1", "vector2"), row, 0.03504949644033539
     });
     inputs.add(new Object[]{
-        "innerProduct(vector1, vector2)", Lists.newArrayList("vector1", "vector2"), row, 1.2999999970197678
+        "innerProduct(vector1, vector2)", Lists.newArrayList("vector1", "vector2"), row, 1.300000011920929
     });
     inputs.add(new Object[]{
-        "l2Distance(vector1, vector2)", Lists.newArrayList("vector1", "vector2"), row, 1.1180339754218913
+        "l2Distance(vector1, vector2)", Lists.newArrayList("vector1", "vector2"), row, 1.1180339787538927
     });
     inputs.add(new Object[]{
-        "l1Distance(vector1, vector2)", Lists.newArrayList("vector1", "vector2"), row, 2.4999999701976776
+        "l1Distance(vector1, vector2)", Lists.newArrayList("vector1", "vector2"), row, 2.499999977648258
     });
     inputs.add(new Object[]{"vectorDims(vector1)", Lists.newArrayList("vector1"), row, 5});
     inputs.add(new Object[]{"vectorDims(vector2)", Lists.newArrayList("vector2"), row, 5});

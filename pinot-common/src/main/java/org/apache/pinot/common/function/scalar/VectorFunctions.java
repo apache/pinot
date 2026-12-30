@@ -52,7 +52,7 @@ public class VectorFunctions {
     double norm1 = 0.0;
     double norm2 = 0.0;
     for (int i = 0; i < vector1.length; i++) {
-      dotProduct += vector1[i] * vector2[i];
+      dotProduct += (double) vector1[i] * vector2[i];
       norm1 += Math.pow(vector1[i], 2);
       norm2 += Math.pow(vector2[i], 2);
     }
@@ -71,7 +71,7 @@ public class VectorFunctions {
     validateVectors(vector1, vector2);
     double dotProduct = 0.0;
     for (int i = 0; i < vector1.length; i++) {
-      dotProduct += vector1[i] * vector2[i];
+      dotProduct += (double) vector1[i] * vector2[i];
     }
     return dotProduct;
   }
@@ -85,7 +85,7 @@ public class VectorFunctions {
     validateVectors(vector1, vector2);
     double distance = 0.0;
     for (int i = 0; i < vector1.length; i++) {
-      distance += Math.pow(vector1[i] - vector2[i], 2);
+      distance += Math.pow((double) vector1[i] - vector2[i], 2);
     }
     return Math.sqrt(distance);
   }
@@ -99,7 +99,7 @@ public class VectorFunctions {
     validateVectors(vector1, vector2);
     double distance = 0.0;
     for (int i = 0; i < vector1.length; i++) {
-      distance += Math.abs(vector1[i] - vector2[i]);
+      distance += Math.abs((double) vector1[i] - vector2[i]);
     }
     return distance;
   }
@@ -113,7 +113,7 @@ public class VectorFunctions {
     validateVectors(vector1, vector2);
     double distance = 0;
     for (int i = 0; i < vector1.length; i++) {
-      distance += Math.pow(vector1[i] - vector2[i], 2);
+      distance += Math.pow((double) vector1[i] - vector2[i], 2);
     }
     return distance;
   }
@@ -127,7 +127,7 @@ public class VectorFunctions {
     validateVectors(vector1, vector2);
     double dotProduct = 0.0;
     for (int i = 0; i < vector1.length; i++) {
-      dotProduct += vector1[i] * vector2[i];
+      dotProduct += (double) vector1[i] * vector2[i];
     }
     return dotProduct;
   }
