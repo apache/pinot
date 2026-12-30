@@ -2581,6 +2581,30 @@ public class BaseTableDataManagerTest {
     assertFalse(tierDataDir.exists());
   }
 
+  /// On a server newly assigned a segment on another tier, the segment has a local copy on neither tier, so there is
+  /// nothing to move to the tier: the segment is downloaded and loaded on the tier.
+  @Test
+  public void testAddNewSegmentOnNewTierWithoutLocalCopyDownloadsSegment()
+      throws Exception {
+    File indexDir = createSegment(SegmentVersion.v3, 5);
+    SegmentZKMetadata zkMetadata = makeRawSegment(indexDir,
+        new File(TEMP_DIR, SEGMENT_NAME + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION), true);
+    zkMetadata.setTier(TIER_NAME);
+
+    BaseTableDataManager tableDataManager = createTableManager();
+    File tierDataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME, TIER_NAME, TIER_TABLE_CONFIG);
+    assertFalse(indexDir.exists());
+    assertFalse(tierDataDir.exists());
+    tableDataManager.addNewOnlineSegment(zkMetadata, createTierIndexLoadingConfig(TIER_TABLE_CONFIG));
+
+    assertEquals(tableDataManager.getNumSegments(), 1);
+    ImmutableSegment segment = (ImmutableSegment) tableDataManager.getSegmentDataManager(SEGMENT_NAME).getSegment();
+    assertEquals(segment.getTier(), TIER_NAME);
+    assertEquals(segment.getSegmentMetadata().getIndexDir(), tierDataDir);
+    assertEquals(new SegmentMetadataImpl(tierDataDir).getTotalDocs(), 5);
+    assertFalse(indexDir.exists());
+  }
+
   @Test
   public void testDownloadSegmentSyncsMovedSegment()
       throws Exception {

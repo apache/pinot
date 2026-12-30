@@ -87,6 +87,11 @@ public class TierBasedSegmentDirectoryLoader implements SegmentDirectoryLoader {
     String targetTierName = TierConfigUtils.normalizeTierName(targetTier);
     if (srcDir.equals(destDir)) {
       LOGGER.info("Keep segment: {} in current dataDir: {} on currentTier: {}", segmentName, destDir, targetTierName);
+    } else if (!srcDir.exists()) {
+      // No local copy to move, e.g. on a server newly assigned the segment: like a missing segment on the current tier,
+      // the segment directory created below has no metadata, so the segment is downloaded.
+      LOGGER.info("No local copy of segment: {} to move to destDir: {} on targetTier: {}", segmentName, destDir,
+          targetTierName);
     } else {
       LOGGER.info("Move segment: {} from srcDir: {} to destDir: {} on targetTier: {}", segmentName, srcDir, destDir,
           targetTierName);
