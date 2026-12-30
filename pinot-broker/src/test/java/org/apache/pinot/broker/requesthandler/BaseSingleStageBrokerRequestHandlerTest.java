@@ -2575,8 +2575,49 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         new DefaultRequestContext(), null);
   }
 
+  @Test
+  public void testExpressionOverrideHonorsGroovyPolicy()
+      throws Exception {
+    List<String> hybrid = List.of("mytable_OFFLINE", "mytable_REALTIME");
+    for (String overriddenTable : hybrid) {
+      for (List<String> tables : List.of(List.of(overriddenTable), hybrid)) {
+        // The table setting wins over the broker setting. The broker disables Groovy by default.
+        assertGroovyOverride(tables, overriddenTable, Map.of(), null, false);
+        assertGroovyOverride(tables, overriddenTable, Map.of(), false, true);
+        assertGroovyOverride(tables, overriddenTable, Map.of(Broker.DISABLE_GROOVY, false), null, true);
+        assertGroovyOverride(tables, overriddenTable, Map.of(Broker.DISABLE_GROOVY, false), true, false);
+      }
+    }
+  }
+
+  private static void assertGroovyOverride(List<String> tables, String overriddenTable,
+      Map<String, Object> brokerConfig, @Nullable Boolean tableDisableGroovy, boolean allowed)
+      throws Exception {
+    String override = "groovy('{\"returnType\":\"INT\",\"isSingleValue\":true}', '6 * 7') = 42";
+    String sql = "SELECT COUNT(*) FROM mytable WHERE ts >= 1000 AND REGEXP_LIKE(foo, '.*')";
+    AtomicReference<BrokerRequest> serverRequest = new AtomicReference<>();
+    BrokerResponseNative response = (BrokerResponseNative) newExpressionOverrideHandler(tables,
+        List.of(overriddenTable), override, serverRequest, new PinotConfiguration(brokerConfig),
+        new QueryConfig(null, tableDisableGroovy, null, null, null, null)).handleRequest(sql);
+    if (allowed) {
+      assertEquals(response.getExceptions(), List.of());
+      assertNotNull(serverRequest.get());
+    } else {
+      assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+          "Groovy transform functions are disabled for queries");
+      assertNull(serverRequest.get());
+    }
+  }
+
   private static BaseSingleStageBrokerRequestHandler newExpressionOverrideHandler(List<String> tableNamesWithType,
       String overrideValue, AtomicReference<BrokerRequest> capturedServerRequest) {
+    return newExpressionOverrideHandler(tableNamesWithType, tableNamesWithType, overrideValue, capturedServerRequest,
+        new PinotConfiguration(), null);
+  }
+
+  private static BaseSingleStageBrokerRequestHandler newExpressionOverrideHandler(List<String> tableNamesWithType,
+      List<String> overriddenTables, String overrideValue, AtomicReference<BrokerRequest> capturedServerRequest,
+      PinotConfiguration config, @Nullable QueryConfig queryConfig) {
     String rawTable = "mytable";
     Schema schema = new Schema.SchemaBuilder()
         .setSchemaName(rawTable)
@@ -2590,13 +2631,16 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     when(tableCache.getColumnNameMap(anyString())).thenReturn(Map.of("foo", "foo", "ts", "ts"));
     TableConfig tableCfg = mock(TableConfig.class);
     when(tableCfg.getTenantConfig()).thenReturn(new TenantConfig("t_BROKER", "t_SERVER", null));
+    when(tableCfg.getQueryConfig()).thenReturn(queryConfig);
     BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
     Map<Expression, Expression> overrides = Map.of(CalciteSqlParser.compileToExpression("REGEXP_LIKE(foo, '.*')"),
         CalciteSqlParser.compileToExpression(overrideValue));
     for (String tableNameWithType : tableNamesWithType) {
       when(tableCache.getTableConfig(tableNameWithType)).thenReturn(tableCfg);
-      when(tableCache.getExpressionOverrideMap(tableNameWithType)).thenReturn(overrides);
       when(routingManager.routingExists(tableNameWithType)).thenReturn(true);
+    }
+    for (String overriddenTable : overriddenTables) {
+      when(tableCache.getExpressionOverrideMap(overriddenTable)).thenReturn(overrides);
     }
     when(routingManager.getTimeBoundaryInfo("mytable_OFFLINE"))
         .thenReturn(new TimeBoundaryInfo("ts", "1000")).thenReturn(null);
@@ -2613,7 +2657,6 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     when(quotaManager.acquireApplication(anyString())).thenReturn(true);
 
     BrokerMetrics.register(mock(BrokerMetrics.class));
-    PinotConfiguration config = new PinotConfiguration();
     BrokerQueryEventListenerFactory.init(config);
 
     return new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(), routingManager,
@@ -2970,6 +3013,31 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     /// And the response must report the MV name (no false positive — the swap really did happen).
     Assert.assertEquals(response.getMaterializedViewQueried(), materializedViewOfflineTable,
         "Response must report the MV name when the swap was committed");
+
+    /// The view's Groovy setting decides about the view's expression overrides, so the base table says the opposite.
+    TableConfig viewConfig = mock(TableConfig.class);
+    when(viewConfig.getTenantConfig()).thenReturn(tenant);
+    when(tableCache.getTableConfig(materializedViewOfflineTable)).thenReturn(viewConfig);
+    Expression override = CalciteSqlParser.compileToExpression(
+        "groovy('{\"returnType\":\"STRING\",\"isSingleValue\":true}', '6 * 7')");
+    when(tableCache.getExpressionOverrideMap(materializedViewOfflineTable)).thenReturn(
+        Map.of(CalciteSqlParser.compileToExpression("ts"), override));
+    for (boolean viewDisablesGroovy : new boolean[]{true, false}) {
+      when(tableCfg.getQueryConfig()).thenReturn(new QueryConfig(null, !viewDisablesGroovy, null, null, null, null));
+      when(viewConfig.getQueryConfig()).thenReturn(new QueryConfig(null, viewDisablesGroovy, null, null, null, null));
+      capturedServerBrokerRequest.set(null);
+      response = (BrokerResponseNative) handler.handleRequest(userSql);
+      if (viewDisablesGroovy) {
+        assertSingleException(response, QueryErrorCode.QUERY_VALIDATION,
+            "Groovy transform functions are disabled for queries");
+        assertNull(capturedServerBrokerRequest.get());
+      } else {
+        assertEquals(response.getExceptions(), List.of());
+        PinotQuery viewServerQuery = capturedServerBrokerRequest.get().getPinotQuery();
+        assertEquals(viewServerQuery.getDataSource().getTableName(), materializedViewOfflineTable);
+        assertTrue(viewServerQuery.getSelectList().contains(override), viewServerQuery.toString());
+      }
+    }
   }
 
   /// Per-query opt-out: a query carrying `enableMaterializedViewRewrite=false` (the option the
@@ -3312,6 +3380,127 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     String serverTableName = serverBrokerRequest.getPinotQuery().getDataSource().getTableName();
     Assert.assertEquals(serverTableName, baseOfflineTable,
         "EXPLAIN must route to the base table, not the MV; SPLIT must not have swapped routing");
+  }
+
+  @DataProvider
+  public Object[][] splitGroovyOverrides() {
+    String groovy = "groovy('{\"returnType\":\"STRING\",\"isSingleValue\":true}', '6 * 7')";
+    return new Object[][]{
+        {"mv_baseTable_OFFLINE", "ts", groovy},
+        // Matches only the time boundary that the split adds, so the original query stays valid.
+        {"baseTable_OFFLINE", "ts >= '2026-06-01'", groovy + " = '42'"}
+    };
+  }
+
+  /// A Groovy override of either side must not reach its servers; the query falls back to the base table and must not
+  /// keep the time boundary of the split.
+  @Test(dataProvider = "splitGroovyOverrides")
+  public void testMaterializedViewSplitRejectsGroovyOverride(String overriddenTable, String overridden,
+      String override)
+      throws Exception {
+    String baseOfflineTable = "baseTable_OFFLINE";
+    String viewOfflineTable = "mv_baseTable_OFFLINE";
+    PinotQuery viewQuery =
+        CalciteSqlParser.compileToPinotQuery("SELECT ts, SUM(revenue) FROM mv_baseTable_OFFLINE GROUP BY ts");
+    Schema baseSchema = new Schema.SchemaBuilder().setSchemaName("baseTable")
+        .addSingleValueDimension("ts", DataType.STRING).addMetric("revenue", DataType.DOUBLE).build();
+    Schema viewSchema = new Schema.SchemaBuilder().setSchemaName("mv_baseTable")
+        .addSingleValueDimension("ts", DataType.STRING).addMetric("revenue", DataType.DOUBLE).build();
+
+    MaterializedViewHandler viewHandler = mock(MaterializedViewHandler.class);
+    when(viewHandler.compile(any(MaterializedViewCompileContext.class))).thenReturn(
+        MaterializedViewContext.forSplitRewrite(
+            new MaterializedViewRewritePlan(viewOfflineTable, MatchType.EXACT, ExecutionMode.SPLIT_REWRITE, viewQuery,
+                1.0), viewQuery, viewOfflineTable, viewSchema));
+    when(viewHandler.executeSplit(any(MaterializedViewSplitExecutionContext.class))).thenAnswer(invocation -> {
+      MaterializedViewSplitExecutionContext context = invocation.getArgument(0);
+      PinotQuery splitBaseQuery = context.getBaseServerPinotQuery().deepCopy();
+      splitBaseQuery.setFilterExpression(RequestUtils.getFunctionExpression("AND", splitBaseQuery.getFilterExpression(),
+          CalciteSqlParser.compileToExpression("ts >= '2026-06-01'")));
+      return context.getDispatcher().dispatch(context.getOriginalBrokerRequest(), splitBaseQuery,
+          context.getBaseRouteInfo(), baseSchema, viewQuery.deepCopy(), viewOfflineTable, viewSchema, 10000L);
+    });
+
+    TableCache tableCache = mock(TableCache.class);
+    when(tableCache.getActualTableName("baseTable")).thenReturn("baseTable");
+    when(tableCache.getSchema("baseTable")).thenReturn(baseSchema);
+    when(tableCache.getSchema("mv_baseTable")).thenReturn(viewSchema);
+    when(tableCache.getColumnNameMap(anyString())).thenReturn(Map.of("ts", "ts", "revenue", "revenue"));
+    TableConfig baseConfig = mock(TableConfig.class);
+    TableConfig viewConfig = mock(TableConfig.class);
+    when(baseConfig.getTenantConfig()).thenReturn(new TenantConfig("t_BROKER", "t_SERVER", null));
+    when(viewConfig.getTenantConfig()).thenReturn(new TenantConfig("t_BROKER", "t_SERVER", null));
+    when(tableCache.getTableConfig(baseOfflineTable)).thenReturn(baseConfig);
+    when(tableCache.getTableConfig(viewOfflineTable)).thenReturn(viewConfig);
+    Expression overrideExpression = CalciteSqlParser.compileToExpression(override);
+    when(tableCache.getExpressionOverrideMap(overriddenTable)).thenReturn(
+        Map.of(CalciteSqlParser.compileToExpression(overridden), overrideExpression));
+
+    BrokerRoutingManager routingManager = mock(BrokerRoutingManager.class);
+    when(routingManager.routingExists(anyString())).thenReturn(true);
+    when(routingManager.routingExists("baseTable_REALTIME")).thenReturn(false);
+    when(routingManager.getQueryTimeoutMs(anyString())).thenReturn(10000L);
+    RoutingTable routingTable = mock(RoutingTable.class);
+    when(routingTable.getServerInstanceToSegmentsMap()).thenReturn(
+        Map.of(new ServerInstance(new InstanceConfig("server01_9000")),
+            new SegmentsToQuery(List.of("seg01"), List.of())));
+    when(routingManager.getRoutingTable(any(), anyLong())).thenReturn(routingTable);
+    QueryQuotaManager quotaManager = mock(QueryQuotaManager.class);
+    when(quotaManager.acquireDatabase(anyString())).thenReturn(true);
+    when(quotaManager.acquireApplication(anyString())).thenReturn(true);
+    when(quotaManager.acquire(anyString())).thenReturn(true);
+    BrokerMetrics.register(mock(BrokerMetrics.class));
+
+    PinotConfiguration config = new PinotConfiguration();
+    for (boolean baseDisablesGroovy : new boolean[]{true, false}) {
+      // The base table's policy decides, so the view says the opposite.
+      when(baseConfig.getQueryConfig()).thenReturn(new QueryConfig(null, baseDisablesGroovy, null, null, null, null));
+      when(viewConfig.getQueryConfig()).thenReturn(new QueryConfig(null, !baseDisablesGroovy, null, null, null, null));
+      BrokerQueryEventListenerFactory.init(config);
+      AtomicReference<TableRouteInfo> fallbackRoute = new AtomicReference<>();
+      AtomicReference<TableRouteInfo> splitBaseRoute = new AtomicReference<>();
+      new BaseSingleStageBrokerRequestHandler(config, "broker1", new BrokerRequestIdGenerator(), routingManager,
+          new AllowAllAccessControlFactory(), quotaManager, tableCache, ThreadAccountantUtils.getNoOpAccountant(), null,
+          viewHandler) {
+        @Override
+        public void start() {
+        }
+
+        @Override
+        public void shutDown() {
+        }
+
+        @Override
+        protected BrokerResponseNative processBrokerRequest(long requestId, BrokerRequest originalBrokerRequest,
+            BrokerRequest serverBrokerRequest, TableRouteInfo route, long timeoutMs, ServerStats serverStats,
+            RequestContext requestContext) {
+          fallbackRoute.set(route);
+          return BrokerResponseNative.empty();
+        }
+
+        @Override
+        protected BrokerResponseNative processMaterializedViewSplitBrokerRequest(long requestId,
+            long materializedViewRequestId, BrokerRequest originalBrokerRequest, TableRouteInfo baseRoute,
+            TableRouteInfo materializedViewRoute, long timeoutMs, ServerStats serverStats,
+            RequestContext requestContext) {
+          splitBaseRoute.set(baseRoute);
+          return BrokerResponseNative.empty();
+        }
+      }.handleRequest("SELECT ts, SUM(revenue) FROM baseTable WHERE revenue > 5 GROUP BY ts");
+      TableRouteInfo executedRoute = baseDisablesGroovy ? fallbackRoute.get() : splitBaseRoute.get();
+      assertNull(baseDisablesGroovy ? splitBaseRoute.get() : fallbackRoute.get());
+      PinotQuery offlineQuery = executedRoute.getOfflineBrokerRequest().getPinotQuery();
+      assertEquals(offlineQuery.getDataSource().getTableName(), baseOfflineTable);
+      Expression fullFilter = CalciteSqlParser.compileToExpression("revenue > 5");
+      if (baseDisablesGroovy) {
+        assertEquals(offlineQuery.getFilterExpression(), fullFilter);
+      } else {
+        List<Expression> filters = offlineQuery.getFilterExpression().getFunctionCall().getOperands();
+        assertEquals(filters.size(), 2);
+        assertTrue(filters.contains(fullFilter), filters.toString());
+        assertEquals(filters.contains(overrideExpression), overriddenTable.equals(baseOfflineTable));
+      }
+    }
   }
 
   @Test

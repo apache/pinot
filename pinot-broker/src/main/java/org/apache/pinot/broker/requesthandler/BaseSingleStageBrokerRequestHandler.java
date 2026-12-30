@@ -921,14 +921,12 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     }
 
     // Validate the actual server requests, including expressions introduced by table rewrites.
-    if (!transportSupportsGroovy) {
+    GroovyPolicy groovyPolicy = transportSupportsGroovy ? GroovyPolicy.fromDisableFlag(handlerContext._disableGroovy)
+        : GroovyPolicy.DISABLED_FOR_GRPC;
+    if (!transportSupportsGroovy || offlineOverrides != null || realtimeOverrides != null) {
       try {
-        if (offlineBrokerRequest != null) {
-          validateGroovyScript(offlineBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC, subqueries);
-        }
-        if (realtimeBrokerRequest != null) {
-          validateGroovyScript(realtimeBrokerRequest.getPinotQuery(), GroovyPolicy.DISABLED_FOR_GRPC, subqueries);
-        }
+        rejectDisabledGroovy(new BrokerRequest[]{offlineBrokerRequest, realtimeBrokerRequest}, groovyPolicy,
+            subqueries);
       } catch (BadQueryRequestException e) {
         requestContext.setErrorCode(QueryErrorCode.QUERY_VALIDATION);
         _brokerMetrics.addMeteredTableValue(rawTableName, BrokerMeter.QUERY_VALIDATION_EXCEPTIONS, 1);
@@ -1143,8 +1141,11 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
           requesterIdentity, requestContext, brokerRequest, serverPinotQuery, schema, materializedViewContext,
           routeInfo, remainingTimeMs, errorMsgs, numPrunedSegmentsTotal, database, tableName, userRawTableName,
           rlsFiltersApplied, serverStats, selectedRoutingManager, routeProvider, queryWasLogged,
-          requests -> authorizeRewrittenLookups(requests, lookupTableNames, requestId, query,
-              requestContext, userTableName, requesterIdentity, httpHeaders, accessControl, getCursor, subqueries));
+          requests -> {
+            authorizeRewrittenLookups(requests, lookupTableNames, requestId, query, requestContext, userTableName,
+                requesterIdentity, httpHeaders, accessControl, getCursor, subqueries);
+            rejectDisabledGroovy(requests, groovyPolicy, subqueries);
+          });
       if (viewSplitResponse != null) {
         return viewSplitResponse;
       }
@@ -2356,6 +2357,19 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     validateGroovyScript(pinotQuery, GroovyPolicy.fromDisableFlag(disableGroovy), new PartitionedSubqueries());
   }
 
+  /// Rejects Groovy that a table rewrite, such as an expression override, added to the server requests.
+  private static void rejectDisabledGroovy(BrokerRequest[] requests, GroovyPolicy policy,
+      PartitionedSubqueries subqueries) {
+    if (policy == GroovyPolicy.ALLOWED) {
+      return;
+    }
+    for (BrokerRequest request : requests) {
+      if (request != null) {
+        validateGroovyScript(request.getPinotQuery(), policy, subqueries);
+      }
+    }
+  }
+
   private static void validateGroovyScript(PinotQuery pinotQuery, GroovyPolicy policy,
       PartitionedSubqueries subqueries) {
     List<Expression> selectList = pinotQuery.getSelectList();
@@ -3160,13 +3174,13 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       List<QueryProcessingException> errorMsgs, int numPrunedSegmentsTotal, String database,
       String tableName, String userRawTableName, boolean rlsFiltersApplied, ServerStats serverStats,
       RoutingManager selectedRoutingManager, TableRouteProvider routeProvider, boolean queryWasLogged,
-      Consumer<BrokerRequest[]> authorizeRewrittenLookups) {
+      Consumer<BrokerRequest[]> validateRewrittenRequests) {
     String clientRequestId = extractClientRequestId(sqlNodeAndOptions);
     MaterializedViewSplitDispatcher dispatcher =
         (originalReq, baseQ, baseRoute, baseSch, viewQ, viewTable, viewSch, timeoutMs) ->
             dispatchMaterializedViewSplit(requestId, originalReq, baseQ, baseRoute, baseSch, viewQ, viewTable,
                 viewSch, timeoutMs, serverStats, requestContext, selectedRoutingManager, routeProvider,
-                clientRequestId, query, authorizeRewrittenLookups);
+                clientRequestId, query, validateRewrittenRequests);
     MaterializedViewSplitExecutionContext splitCtx = MaterializedViewSplitExecutionContext.builder()
         .originalBrokerRequest(brokerRequest)
         .baseServerPinotQuery(serverPinotQuery)
@@ -3223,7 +3237,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
       Schema baseSchema, PinotQuery viewQueryWithTimeFilter, String viewTableNameWithType, Schema viewSchema,
       long timeoutMs, ServerStats serverStats, RequestContext requestContext, RoutingManager routingManager,
       TableRouteProvider routeProvider, @Nullable String clientRequestId, String query,
-      Consumer<BrokerRequest[]> authorizeRewrittenLookups) throws Exception {
+      Consumer<BrokerRequest[]> validateRewrittenRequests) throws Exception {
     /// 1. Optimize and route the base-table side (handles hybrid offline/realtime split).
     _queryOptimizer.optimize(baseQueryWithTimeFilter, baseSchema);
     BrokerRequest baseBrokerRequest = CalciteSqlCompiler.convertToBrokerRequest(baseQueryWithTimeFilter);
@@ -3251,7 +3265,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     handleTimestampIndexOverride(viewQueryWithTimeFilter, _tableCache.getTableConfig(viewTableNameWithType));
     _queryOptimizer.optimize(viewQueryWithTimeFilter, viewSchema);
     BrokerRequest viewBrokerRequest = CalciteSqlCompiler.convertToBrokerRequest(viewQueryWithTimeFilter);
-    authorizeRewrittenLookups.accept(
+    validateRewrittenRequests.accept(
         new BrokerRequest[]{baseOfflineBrokerRequest, baseRealtimeBrokerRequest, viewBrokerRequest});
     validateSplitGroovyTextFilters(baseOfflineBrokerRequest, baseRealtimeBrokerRequest, viewBrokerRequest);
     TableRouteInfo viewRouteInfo = routeProvider.getTableRouteInfo(viewTableNameWithType, _tableCache, routingManager);
