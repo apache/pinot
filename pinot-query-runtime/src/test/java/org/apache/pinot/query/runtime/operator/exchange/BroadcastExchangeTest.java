@@ -42,13 +42,14 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.*;
 
 
 public class BroadcastExchangeTest {
@@ -90,8 +91,8 @@ public class BroadcastExchangeTest {
     route(block, _mailbox1, _mailbox2);
 
     // Blocks without OBJECT columns are shared by reference with all the destinations
-    assertSame(capturedBlock(_mailbox1), block);
-    assertSame(capturedBlock(_mailbox2), block);
+    assertThat(capturedBlock(_mailbox1)).isSameAs(block);
+    assertThat(capturedBlock(_mailbox2)).isSameAs(block);
   }
 
   // getAggFunctions() is deprecated, but the copy must preserve it for downstream serialization, so assert on it
@@ -110,25 +111,25 @@ public class BroadcastExchangeTest {
 
     // Then: the first destination receives the original block, the second one receives a copy that shares no OBJECT
     // cells with the original
-    assertSame(capturedBlock(_mailbox1), block);
+    assertThat(capturedBlock(_mailbox1)).isSameAs(block);
     MseBlock.Data copiedBlock = capturedBlock(_mailbox2);
-    assertNotSame(copiedBlock, block);
-    assertTrue(copiedBlock.isRowHeap());
+    assertThat(copiedBlock).isNotSameAs(block);
+    assertThat(copiedBlock.isRowHeap()).isTrue();
     RowHeapDataBlock copiedRowHeapBlock = (RowHeapDataBlock) copiedBlock;
-    assertSame(copiedRowHeapBlock.getDataSchema(), OBJECT_SCHEMA);
-    assertEquals(copiedRowHeapBlock.getAggFunctions(), new AggregationFunction[]{_aggFunction});
+    assertThat(copiedRowHeapBlock.getDataSchema()).isSameAs(OBJECT_SCHEMA);
+    assertThat(copiedRowHeapBlock.getAggFunctions()).isEqualTo(new AggregationFunction[]{_aggFunction});
     Object[] copiedRow = copiedRowHeapBlock.getRows().get(0);
-    assertEquals(copiedRow[0], "user0");
-    assertNotSame(copiedRow[1], stepEvents);
+    assertThat(copiedRow[0]).isEqualTo("user0");
+    assertThat(copiedRow[1]).isNotSameAs(stepEvents);
     @SuppressWarnings("unchecked")
     PriorityQueue<FunnelStepEvent> copiedStepEvents = (PriorityQueue<FunnelStepEvent>) copiedRow[1];
-    assertEquals(copiedStepEvents.size(), 2);
+    assertThat(copiedStepEvents).hasSize(2);
     // Draining the copy (like extracting the final result does) must not affect the original
-    assertEquals(copiedStepEvents.poll(), new FunnelStepEvent(1000L, 0));
-    assertEquals(copiedStepEvents.poll(), new FunnelStepEvent(2000L, 1));
-    assertEquals(stepEvents.size(), 2);
+    assertThat(copiedStepEvents.poll()).isEqualTo(new FunnelStepEvent(1000L, 0));
+    assertThat(copiedStepEvents.poll()).isEqualTo(new FunnelStepEvent(2000L, 1));
+    assertThat(stepEvents).hasSize(2);
     // Null intermediate results stay null in the copy
-    assertEquals(copiedRowHeapBlock.getRows().get(1), new Object[]{"user1", null});
+    assertThat(copiedRowHeapBlock.getRows().get(1)).containsExactly("user1", null);
   }
 
   @Test
@@ -142,9 +143,9 @@ public class BroadcastExchangeTest {
 
     // Then: the remote destination serializes the original, the first by-reference destination receives the original
     // after all other reads of it, and the extra by-reference destination receives a copy
-    assertSame(capturedBlock(remoteMailbox), block);
-    assertSame(capturedBlock(_mailbox1), block);
-    assertNotSame(capturedBlock(_mailbox2), block);
+    assertThat(capturedBlock(remoteMailbox)).isSameAs(block);
+    assertThat(capturedBlock(_mailbox1)).isSameAs(block);
+    assertThat(capturedBlock(_mailbox2)).isNotSameAs(block);
     InOrder inOrder = Mockito.inOrder(remoteMailbox, _mailbox2, _mailbox1);
     inOrder.verify(remoteMailbox).send(Mockito.any(MseBlock.Data.class));
     inOrder.verify(_mailbox2).send(Mockito.any(MseBlock.Data.class));
@@ -163,8 +164,8 @@ public class BroadcastExchangeTest {
 
     // Then: no copies are made, because every worker of both stages serializes the block
     Mockito.verify(_aggFunction, Mockito.never()).serializeIntermediateResult(Mockito.any());
-    assertSame(capturedBlock(remoteMailbox1), block);
-    assertSame(capturedBlock(remoteMailbox2), block);
+    assertThat(capturedBlock(remoteMailbox1)).isSameAs(block);
+    assertThat(capturedBlock(remoteMailbox2)).isSameAs(block);
   }
 
   @Test
@@ -179,11 +180,11 @@ public class BroadcastExchangeTest {
 
     // Then: one copy is made, because a single by-reference worker makes the whole stage share the block
     Mockito.verify(_aggFunction, Mockito.times(1)).serializeIntermediateResult(Mockito.any());
-    assertSame(capturedBlock(_mailbox1), block);
+    assertThat(capturedBlock(_mailbox1)).isSameAs(block);
     MseBlock.Data copiedBlock = capturedBlock(_mailbox2);
-    assertNotSame(copiedBlock, block);
+    assertThat(copiedBlock).isNotSameAs(block);
     // Within that stage the copy is shared again: only one of its workers keeps a reference to it
-    assertSame(capturedBlock(remoteMailbox), copiedBlock);
+    assertThat(capturedBlock(remoteMailbox)).isSameAs(copiedBlock);
     // The original block reaches its receiver last, after every other destination has read it
     InOrder inOrder = Mockito.inOrder(remoteMailbox, _mailbox2, _mailbox1);
     inOrder.verify(remoteMailbox).send(Mockito.any(MseBlock.Data.class));
@@ -203,8 +204,8 @@ public class BroadcastExchangeTest {
     route(block, remoteMailbox1, remoteMailbox2);
 
     // Then: no copies are made and both destinations receive the original block
-    assertSame(capturedBlock(remoteMailbox1), block);
-    assertSame(capturedBlock(remoteMailbox2), block);
+    assertThat(capturedBlock(remoteMailbox1)).isSameAs(block);
+    assertThat(capturedBlock(remoteMailbox2)).isSameAs(block);
     Mockito.verify(_aggFunction, Mockito.never()).serializeIntermediateResult(Mockito.any());
   }
 
@@ -217,7 +218,7 @@ public class BroadcastExchangeTest {
 
     // The early-terminated destination is skipped and the first active one receives the original without a copy
     Mockito.verify(_mailbox1, Mockito.never()).send(Mockito.any(MseBlock.Data.class));
-    assertSame(capturedBlock(_mailbox2), block);
+    assertThat(capturedBlock(_mailbox2)).isSameAs(block);
   }
 
   @Test
@@ -239,10 +240,10 @@ public class BroadcastExchangeTest {
     Mockito.verify(_aggFunction, Mockito.times(1)).serializeIntermediateResult(Mockito.same(stepEvents1));
     Mockito.verify(otherAggFunction, Mockito.times(1)).serializeIntermediateResult(Mockito.same(stepEvents2));
     Object[] copiedRow = ((RowHeapDataBlock) capturedBlock(_mailbox2)).getRows().get(0);
-    assertNotSame(copiedRow[1], stepEvents1);
-    assertNotSame(copiedRow[2], stepEvents2);
-    assertEquals(((PriorityQueue<FunnelStepEvent>) copiedRow[1]).peek(), new FunnelStepEvent(1000L, 0));
-    assertEquals(((PriorityQueue<FunnelStepEvent>) copiedRow[2]).peek(), new FunnelStepEvent(2000L, 1));
+    assertThat(copiedRow[1]).isNotSameAs(stepEvents1);
+    assertThat(copiedRow[2]).isNotSameAs(stepEvents2);
+    assertThat(((PriorityQueue<FunnelStepEvent>) copiedRow[1]).peek()).isEqualTo(new FunnelStepEvent(1000L, 0));
+    assertThat(((PriorityQueue<FunnelStepEvent>) copiedRow[2]).peek()).isEqualTo(new FunnelStepEvent(2000L, 1));
   }
 
   @Test
@@ -253,15 +254,16 @@ public class BroadcastExchangeTest {
 
     route(serializedBlock, _mailbox1, _mailbox2);
 
-    assertSame(capturedBlock(_mailbox1), serializedBlock);
-    assertSame(capturedBlock(_mailbox2), serializedBlock);
+    assertThat(capturedBlock(_mailbox1)).isSameAs(serializedBlock);
+    assertThat(capturedBlock(_mailbox2)).isSameAs(serializedBlock);
   }
 
   @Test
   public void shouldFailToCopyBlocksWithObjectColumnsWithoutAggFunctions() {
     RowHeapDataBlock block = new RowHeapDataBlock(
         List.<Object[]>of(new Object[]{"user0", stepEvents(new FunnelStepEvent(1000L, 0))}), OBJECT_SCHEMA);
-    assertThrows(IllegalStateException.class, block::copyObjectColumns);
+    assertThatThrownBy(block::copyObjectColumns)
+        .isInstanceOf(IllegalStateException.class);
   }
 
   @Test
@@ -271,7 +273,7 @@ public class BroadcastExchangeTest {
     route(block, _mailbox1);
 
     // With a single destination there is no sharing across destinations, so no copy is needed
-    assertSame(capturedBlock(_mailbox1), block);
+    assertThat(capturedBlock(_mailbox1)).isSameAs(block);
   }
 
   @Test
@@ -288,21 +290,21 @@ public class BroadcastExchangeTest {
     when(mailbox3.deliversByReference()).thenReturn(true);
     doAnswer(inv -> {
       // A full local mailbox can wait here, before the original reaches the first receiver.
-      assertFalse(block.isTableBacked());
-      assertFalse(inv.<MseBlock.Data>getArgument(0).asRowHeap().isTableBacked());
+      assertThat(block.isTableBacked()).isFalse();
+      assertThat(inv.<MseBlock.Data>getArgument(0).asRowHeap().isTableBacked()).isFalse();
       return null;
     }).when(_mailbox2).send(any(MseBlock.Data.class));
 
     route(block, _mailbox1, _mailbox2, mailbox3);
 
     verify(table, times(1)).iterator();
-    assertSame(capturedBlock(_mailbox1), block);
+    assertThat(capturedBlock(_mailbox1)).isSameAs(block);
     Object copiedEvents = capturedBlock(_mailbox2).asRowHeap().getRows().get(0)[1];
     Object otherCopiedEvents = capturedBlock(mailbox3).asRowHeap().getRows().get(0)[1];
-    assertNotSame(copiedEvents, events);
-    assertNotSame(otherCopiedEvents, events);
-    assertNotSame(otherCopiedEvents, copiedEvents);
-    assertEquals(events.size(), 1);
+    assertThat(copiedEvents).isNotSameAs(events);
+    assertThat(otherCopiedEvents).isNotSameAs(events);
+    assertThat(otherCopiedEvents).isNotSameAs(copiedEvents);
+    assertThat(events).hasSize(1);
   }
 
   /// Returns a spy on an aggregation function whose intermediate result is a queue of funnel step events.

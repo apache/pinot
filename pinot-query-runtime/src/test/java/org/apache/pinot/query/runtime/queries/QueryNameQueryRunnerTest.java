@@ -63,11 +63,9 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
 
 
 /// Runs multi-stage queries on tables whose schema resolves aliases (see [ColumnNameMode]) against servers with real
@@ -330,9 +328,9 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
         "SELECT col1 FROM swapped WHERE col3 > 0")) {
       // Calcite reports an unknown column either as not found or, when the select item is the name itself, as an
       // alias defined by itself
-      Exception e = expectThrows(Exception.class, () -> planQuery(sql));
-      assertTrue(e.getMessage().contains("not found") || e.getMessage().contains("depends on itself"),
-          sql + ": " + e.getMessage());
+      assertThatThrownBy(() -> planQuery(sql), sql)
+          .isInstanceOf(Exception.class)
+          .hasMessageFindingMatch("not found|depends on itself");
     }
   }
 
@@ -375,8 +373,9 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
       throws Exception {
     String sql = "SELECT col2 AS col1, COUNT(*) FROM swapped GROUP BY col1";
     // Groups by the column queried as `col1`, so the select item `col2` is not grouped
-    Exception e = expectThrows(Exception.class, () -> planQuery(sql));
-    assertTrue(e.getMessage().contains("not being grouped"), e.getMessage());
+    assertThatThrownBy(() -> planQuery(sql))
+        .isInstanceOf(Exception.class)
+        .hasMessageContaining("not being grouped");
     assertQuery("SET preferSelectAliasInGroupBy=true; " + sql, "SELECT col1, COUNT(*) FROM swapped GROUP BY col1",
         List.of("col1", "EXPR$1"));
   }
@@ -396,7 +395,7 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
       collectScanColumns(fragment.getPlanFragment().getFragmentRoot(), scanColumns);
     }
     // Fields in display name order: amount (physical col3), col1 (physical col2), col2 (physical col1), ts
-    assertEquals(scanColumns, List.of("col3", "col2", "col1", "ts"));
+    assertThat(scanColumns).containsExactly("col3", "col2", "col1", "ts");
   }
 
   private static void collectScanColumns(PlanNode node, List<String> scanColumns) {
@@ -477,15 +476,15 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
       ResultTable literalResultTable = runOrNull(query.replace("swapped", "literal"), errors);
       if (expectedColumns == null) {
         // Fails the same way
-        assertNull(resultTable, query);
-        assertNull(literalResultTable, query);
-        assertEquals(errors.get(0), errors.get(1), query);
+        assertThat(resultTable).as(query).isNull();
+        assertThat(literalResultTable).as(query).isNull();
+        assertThat(errors.get(0)).as(query).isEqualTo(errors.get(1));
         continue;
       }
-      assertTrue(errors.isEmpty(), query + ": " + errors);
-      assertEquals(List.of(resultTable.getDataSchema().getColumnNames()), expectedColumns, query);
-      assertEquals(resultTable.getDataSchema(), literalResultTable.getDataSchema(), query);
-      assertFalse(literalResultTable.getRows().isEmpty(), query);
+      assertThat(errors).as(query + ": " + errors).isEmpty();
+      assertThat(resultTable.getDataSchema().getColumnNames()).as(query).containsExactlyElementsOf(expectedColumns);
+      assertThat(resultTable.getDataSchema()).as(query).isEqualTo(literalResultTable.getDataSchema());
+      assertThat(literalResultTable.getRows()).as(query).isNotEmpty();
       compareRowEquals(resultTable, literalResultTable.getRows(), sql.contains("ORDER BY"));
     }
   }
@@ -516,11 +515,11 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     // Same columns, in the same order, as a table without aliases
     QueryDispatcher.QueryResult star = queryRunner("SELECT * FROM ignored", false);
     QueryDispatcher.QueryResult plainStar = queryRunner("SELECT * FROM a", false);
-    assertEquals(star.getResultTable().getDataSchema(), plainStar.getResultTable().getDataSchema());
+    assertThat(star.getResultTable().getDataSchema()).isEqualTo(plainStar.getResultTable().getDataSchema());
     for (String sql : List.of("SELECT amount FROM ignored", "SELECT m2 FROM ignored WHERE col1 <> 'foo'")) {
-      Exception e = expectThrows(Exception.class, () -> planQuery(sql));
-      assertTrue(e.getMessage().contains("not found") || e.getMessage().contains("depends on itself"),
-          sql + ": " + e.getMessage());
+      assertThatThrownBy(() -> planQuery(sql), sql)
+          .isInstanceOf(Exception.class)
+          .hasMessageFindingMatch("not found|depends on itself");
     }
   }
 
@@ -552,9 +551,9 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
       // Other spellings, and the names the aliases replace, are unknown
       for (String sql : List.of("SELECT NAME FROM special", "SELECT \"order id\" FROM special",
           "SELECT col1 FROM special", "SELECT name FROM (SELECT \"Name\" FROM special)")) {
-        Exception e = expectThrows(Exception.class, () -> planQuery(sql));
-        assertTrue(e.getMessage().contains("not found") || e.getMessage().contains("depends on itself"),
-            sql + ": " + e.getMessage());
+        assertThatThrownBy(() -> planQuery(sql), sql)
+            .isInstanceOf(Exception.class)
+            .hasMessageFindingMatch("not found|depends on itself");
       }
     } finally {
       _queryEnvironment = queryEnvironment;
@@ -568,8 +567,9 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
       throws Exception {
     assertQuery("SELECT \"Name\", name, \"order id\" FROM special", "SELECT col1, col2, col3 FROM special",
         List.of("Name", "name", "order id"));
-    Exception e = expectThrows(Exception.class, () -> planQuery("SELECT NAME FROM special"));
-    assertTrue(e.getMessage().contains("ambiguous"), e.getMessage());
+    assertThatThrownBy(() -> planQuery("SELECT NAME FROM special"))
+        .isInstanceOf(Exception.class)
+        .hasMessageContaining("ambiguous");
   }
 
   /// `*` in a subquery or `WITH` item names its columns after their display names only, so a `SELECT` reading it with
@@ -586,8 +586,9 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
         "SELECT col1 FROM (SELECT col1 FROM (SELECT * FROM renamed))",
         // `m2` is a query name of the column displayed as `amount`
         "SELECT amount FROM (SELECT * FROM swapped)")) {
-      Exception e = expectThrows(Exception.class, () -> planQuery(sql));
-      assertTrue(e.getMessage().contains("is not supported in a subquery or WITH clause"), sql + ": " + e.getMessage());
+      assertThatThrownBy(() -> planQuery(sql), sql)
+          .isInstanceOf(Exception.class)
+          .hasMessageContaining("is not supported in a subquery or WITH clause");
     }
   }
 
@@ -650,9 +651,10 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
         "SELECT DISTINCTCOUNTTHETASKETCH(col2, '', 'col1 = ''foo''', 'SET_UNION($1)') FROM swapped",
         "SELECT col1, DISTINCTCOUNTRAWTHETASKETCH(col2, '', 'col1 = ''foo''', '$1') FROM swapped GROUP BY col1",
         "SELECT DISTINCTCOUNTTHETASKETCH(a.col2) FROM a JOIN swapped ON a.col1 = swapped.col1")) {
-      Exception e = expectThrows(Exception.class, () -> planQuery(sql));
-      assertTrue(e.getMessage().contains("THETASKETCH is not supported on table: swapped with column name mode: "
-          + "ALIASES_OVERRIDE"), sql + ": " + e.getMessage());
+      assertThatThrownBy(() -> planQuery(sql), sql)
+          .isInstanceOf(Exception.class)
+          .hasMessageContaining(
+              "THETASKETCH is not supported on table: swapped with column name mode: ALIASES_OVERRIDE");
     }
     // Still allowed in the default mode
     planQuery("SELECT DISTINCTCOUNTTHETASKETCH(col2, '', 'col1 = ''foo''', 'SET_UNION($1)') FROM a");
@@ -662,9 +664,9 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
   /// swap two names
   @Test
   public void testUnrecognizedColumnNameModeRejected() {
-    Exception e = expectThrows(Exception.class, () -> planQuery("SELECT col1 FROM future"));
-    assertTrue(e.getMessage().contains("Unrecognized column name mode: SOME_FUTURE_MODE of table: future"),
-        e.getMessage());
+    assertThatThrownBy(() -> planQuery("SELECT col1 FROM future"))
+        .isInstanceOf(Exception.class)
+        .hasMessageContaining("Unrecognized column name mode: SOME_FUTURE_MODE of table: future");
   }
 
   /// MAP keys, JSON functions and a filter served by the JSON index, through query names: each query must return on
@@ -690,20 +692,25 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
       QueryDispatcher.QueryResult result = queryRunner(options + sql, false);
       QueryDispatcher.QueryResult expected =
           queryRunner(options + sql.replace("FROM nested", "FROM literalNested"), false);
-      assertNull(result.getProcessingException(), options + sql);
-      assertNull(expected.getProcessingException(), options + sql);
-      assertEquals(result.getResultTable().getDataSchema(), expected.getResultTable().getDataSchema(), options + sql);
-      assertFalse(expected.getResultTable().getRows().isEmpty(), options + sql);
-      assertEquals(toLists(result.getResultTable().getRows()), toLists(expected.getResultTable().getRows()),
-          options + sql);
+      assertThat(result.getProcessingException()).as(options + sql).isNull();
+      assertThat(expected.getProcessingException()).as(options + sql).isNull();
+      assertThat(result.getResultTable().getDataSchema())
+          .as(options + sql)
+          .isEqualTo(expected.getResultTable().getDataSchema());
+      assertThat(expected.getResultTable().getRows()).as(options + sql).isNotEmpty();
+      assertThat(toLists(result.getResultTable().getRows()))
+          .as(options + sql)
+          .isEqualTo(toLists(expected.getResultTable().getRows()));
     }
   }
 
   private void assertQuery(String sql, String physicalSql, List<String> expectedColumns)
       throws Exception {
     QueryDispatcher.QueryResult result = queryRunner(sql, false);
-    assertNull(result.getProcessingException(), sql);
-    assertEquals(List.of(result.getResultTable().getDataSchema().getColumnNames()), expectedColumns, sql);
+    assertThat(result.getProcessingException()).as(sql).isNull();
+    assertThat(result.getResultTable().getDataSchema().getColumnNames())
+        .as(sql)
+        .containsExactlyElementsOf(expectedColumns);
     compareRowEquals(result.getResultTable(), queryH2(physicalSql));
   }
 }

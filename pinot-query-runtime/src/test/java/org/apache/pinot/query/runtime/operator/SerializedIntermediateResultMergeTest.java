@@ -35,8 +35,7 @@ import org.apache.pinot.query.runtime.blocks.RowHeapDataBlock;
 import org.apache.pinot.segment.local.customobject.AvgPair;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Checks that merging serialized custom object intermediate results straight from a data block gives the same result
@@ -60,8 +59,8 @@ public class SerializedIntermediateResultMergeTest {
 
     List<Object[]> expected = rowHeapExecutor.getResult(100);
     List<Object[]> actual = serializedExecutor.getResult(100);
-    assertEquals(actual.size(), 3);
-    assertEquals(toMap(actual), toMap(expected));
+    assertThat(actual).hasSize(3);
+    assertThat(toMap(actual)).isEqualTo(toMap(expected));
   }
 
   @Test
@@ -75,8 +74,9 @@ public class SerializedIntermediateResultMergeTest {
 
     Object[] expected = rowHeapExecutor.getResult().get(0);
     Object[] actual = serializedExecutor.getResult().get(0);
-    assertTrue(actual[0] instanceof Double && actual[1] instanceof Double);
-    assertEquals(actual, expected);
+    assertThat(actual[0]).isInstanceOf(Double.class);
+    assertThat(actual[1]).isInstanceOf(Double.class);
+    assertThat(actual).isEqualTo(expected);
   }
 
   /// Three blocks. Group 1 and 2 span blocks, a null state is skipped, and group 3 only has an empty list.

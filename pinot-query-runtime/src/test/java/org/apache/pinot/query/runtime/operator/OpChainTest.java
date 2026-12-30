@@ -40,12 +40,11 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertNotEquals;
-import static org.testng.Assert.assertTrue;
 
 
 public class OpChainTest {
@@ -117,15 +116,16 @@ public class OpChainTest {
     OpChain opChain = new OpChain(context, dummyMultiStageOperator);
     MseBlock.Eos eosBlock = drainOpChain(opChain);
 
-    assertTrue(eosBlock.isSuccess(), "Expected end of stream block to be successful");
+    assertThat(eosBlock.isSuccess()).as("Expected end of stream block to be successful").isTrue();
 
     @SuppressWarnings("unchecked")
     StatMap<LiteralValueOperator.StatKey> lastOperatorStats = (StatMap<LiteralValueOperator.StatKey>) opChain.getRoot()
         .calculateStats()
         .getCurrentStats()
         .getLastOperatorStats();
-    assertNotEquals(lastOperatorStats.getLong(LiteralValueOperator.StatKey.EXECUTION_TIME_MS), 0L,
-        "Expected execution time to be non-zero");
+    assertThat(lastOperatorStats.getLong(LiteralValueOperator.StatKey.EXECUTION_TIME_MS))
+        .as("Expected execution time to be non-zero")
+        .isNotEqualTo(0L);
   }
 
   @Test
@@ -136,15 +136,16 @@ public class OpChainTest {
     OpChain opChain = new OpChain(context, dummyMultiStageOperator);
     MseBlock.Eos eosBlock = drainOpChain(opChain);
 
-    assertTrue(eosBlock.isSuccess(), "Expected end of stream block to be successful");
+    assertThat(eosBlock.isSuccess()).as("Expected end of stream block to be successful").isTrue();
 
     @SuppressWarnings("unchecked")
     StatMap<LiteralValueOperator.StatKey> lastOperatorStats = (StatMap<LiteralValueOperator.StatKey>) opChain.getRoot()
         .calculateStats()
         .getCurrentStats()
         .getLastOperatorStats();
-    assertNotEquals(lastOperatorStats.getLong(LiteralValueOperator.StatKey.EXECUTION_TIME_MS), 0L,
-        "Expected execution time to be collected");
+    assertThat(lastOperatorStats.getLong(LiteralValueOperator.StatKey.EXECUTION_TIME_MS))
+        .as("Expected execution time to be collected")
+        .isNotEqualTo(0L);
   }
 
   private MseBlock.Eos drainOpChain(OpChain opChain) {

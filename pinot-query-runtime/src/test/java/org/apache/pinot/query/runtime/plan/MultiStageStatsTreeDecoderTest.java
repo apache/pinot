@@ -30,8 +30,9 @@ import org.apache.pinot.query.runtime.operator.BaseMailboxReceiveOperator;
 import org.apache.pinot.query.runtime.operator.MailboxSendOperator;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.SortOperator;
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Unit tests for [MultiStageStatsTreeDecoder] and [StageStatsTreeNode#merge(StageStatsTreeNode)].
@@ -66,18 +67,18 @@ public class MultiStageStatsTreeDecoderTest {
         .build();
 
     MultiStageStatsTreeDecoder.Decoded decoded = MultiStageStatsTreeDecoder.decode(proto);
-    Assert.assertEquals(decoded.getCurrentStageId(), 2);
+    assertThat(decoded.getCurrentStageId()).isEqualTo(2);
     StageStatsTreeNode root = decoded.getCurrentStage();
-    Assert.assertEquals(root.getType(), MultiStageOperator.Type.MAILBOX_SEND);
-    Assert.assertEquals(root.getPlanNodeIds(), List.of(0));
-    Assert.assertEquals(root.getStatMap(), sendStat);
-    Assert.assertEquals(root.getChildren().size(), 1);
+    assertThat(root.getType()).isEqualTo(MultiStageOperator.Type.MAILBOX_SEND);
+    assertThat(root.getPlanNodeIds()).containsExactly(0);
+    assertThat(root.getStatMap()).isEqualTo(sendStat);
+    assertThat(root.getChildren()).hasSize(1);
 
     StageStatsTreeNode receive = root.getChildren().get(0);
-    Assert.assertEquals(receive.getType(), MultiStageOperator.Type.MAILBOX_RECEIVE);
-    Assert.assertEquals(receive.getPlanNodeIds(), List.of(7));
-    Assert.assertEquals(receive.getStatMap(), receiveStat);
-    Assert.assertTrue(receive.getChildren().isEmpty());
+    assertThat(receive.getType()).isEqualTo(MultiStageOperator.Type.MAILBOX_RECEIVE);
+    assertThat(receive.getPlanNodeIds()).containsExactly(7);
+    assertThat(receive.getStatMap()).isEqualTo(receiveStat);
+    assertThat(receive.getChildren()).isEmpty();
   }
 
   /// Merging two trees of the same shape sums the counters per node.
@@ -92,7 +93,7 @@ public class MultiStageStatsTreeDecoderTest {
     a.merge(b);
     @SuppressWarnings("unchecked")
     StatMap<AggregateOperator.StatKey> merged = (StatMap<AggregateOperator.StatKey>) a.getStatMap();
-    Assert.assertEquals(merged.getLong(AggregateOperator.StatKey.EMITTED_ROWS), 12);
+    assertThat(merged.getLong(AggregateOperator.StatKey.EMITTED_ROWS)).isEqualTo(12);
   }
 
   /// Merging a tree with mismatched operator type at the root throws ShapeMismatchException.

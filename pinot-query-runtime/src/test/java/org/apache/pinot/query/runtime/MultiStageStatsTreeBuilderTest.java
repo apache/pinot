@@ -36,8 +36,9 @@ import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.OperatorTypeDescriptor;
 import org.apache.pinot.query.runtime.plan.MultiStageQueryStats;
 import org.apache.pinot.query.runtime.plan.StageStatsTreeNode;
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Tests the explicit-tree `stageStats` rendering mode of [MultiStageStatsTreeBuilder], in particular
@@ -136,18 +137,18 @@ public class MultiStageStatsTreeBuilderTest {
         fragments(Map.of(1, stage1Root, 2, stage2Root)), List.of(), Map.of(1, stage1Tree, 2, stage2Tree));
     ObjectNode json = builder.jsonStatsByStage(1);
 
-    Assert.assertEquals(json.get("type").asText(), "TEST_PLUGIN_SEND");
-    Assert.assertEquals(json.get("customCounter").asLong(), 7);
-    Assert.assertEquals(json.get("emittedRows").asLong(), 10);
-    Assert.assertEquals(json.get("planNodeIds").get(0).asInt(), 0);
+    assertThat(json.get("type").asText()).isEqualTo("TEST_PLUGIN_SEND");
+    assertThat(json.get("customCounter").asLong()).isEqualTo(7);
+    assertThat(json.get("emittedRows").asLong()).isEqualTo(10);
+    assertThat(json.get("planNodeIds").get(0).asInt()).isEqualTo(0);
 
     ObjectNode receive = (ObjectNode) json.get("children").get(0);
-    Assert.assertEquals(receive.get("type").asText(), "TEST_PLUGIN_RECEIVE");
-    Assert.assertEquals(receive.get("customCounter").asLong(), 3);
+    assertThat(receive.get("type").asText()).isEqualTo("TEST_PLUGIN_RECEIVE");
+    assertThat(receive.get("customCounter").asLong()).isEqualTo(3);
 
     ObjectNode nestedStage2 = (ObjectNode) receive.get("children").get(0);
-    Assert.assertEquals(nestedStage2.get("type").asText(), "TEST_PLUGIN_SEND");
-    Assert.assertEquals(nestedStage2.get("emittedRows").asLong(), 5);
+    assertThat(nestedStage2.get("type").asText()).isEqualTo("TEST_PLUGIN_SEND");
+    assertThat(nestedStage2.get("emittedRows").asLong()).isEqualTo(5);
   }
 
   /// PIPELINE_BREAKER nodes must be collapsed (children hoisted into the parent) so the JSON shape matches the
@@ -166,9 +167,9 @@ public class MultiStageStatsTreeBuilderTest {
         fragments(Map.of(1, sendNode(1, List.of(), 0))), List.of(), Map.of(1, tree));
     ObjectNode json = builder.jsonStatsByStage(1);
 
-    Assert.assertEquals(json.get("type").asText(), "LEAF");
-    Assert.assertEquals(json.get("children").size(), 1, "PIPELINE_BREAKER must be collapsed, not rendered");
-    Assert.assertEquals(json.get("children").get(0).get("type").asText(), "MAILBOX_RECEIVE");
+    assertThat(json.get("type").asText()).isEqualTo("LEAF");
+    assertThat(json.get("children")).as("PIPELINE_BREAKER must be collapsed, not rendered").hasSize(1);
+    assertThat(json.get("children").get(0).get("type").asText()).isEqualTo("MAILBOX_RECEIVE");
   }
 
   /// Legacy-path regression: a flat stats list with a plugin type at the send position must not throw
@@ -197,7 +198,7 @@ public class MultiStageStatsTreeBuilderTest {
     // The legacy renderer cannot pair plugin types against the PlanNode tree, so the nodes are not rendered —
     // but it must not throw either.
     ObjectNode json = builder.jsonStatsByStage(1);
-    Assert.assertNotNull(json);
+    assertThat(json).isNotNull();
   }
 
   @SuppressWarnings({"unchecked", "rawtypes"})

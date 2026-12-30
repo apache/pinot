@@ -36,10 +36,7 @@ import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Exercises serialized composite keys across merging and filtered aggregation. Each test owns its executor and blocks.
@@ -80,8 +77,8 @@ public class MultistageGroupByExecutorTest {
         new Object[]{1000, -0.0, "BB", 13L},
         new Object[]{1000, Double.NaN, "Aa", 46L},
         new Object[]{1000, Double.POSITIVE_INFINITY, null, 19L});
-    assertEquals(asMap(executor.getResult(100), numKeys), expectedMap(expected, numKeys));
-    assertEquals(executor.getNumGroups(), 8);
+    assertThat(asMap(executor.getResult(100), numKeys)).isEqualTo(expectedMap(expected, numKeys));
+    assertThat(executor.getNumGroups()).isEqualTo(8);
   }
 
   @Test(dataProvider = "mergeModes")
@@ -97,9 +94,10 @@ public class MultistageGroupByExecutorTest {
         new Object[]{1.5, 100L, null, "Aa"},
         new Object[]{1.5, 11L, 1000, "Aa"}).asSerialized());
 
-    assertEquals(asMap(executor.getResult(100), numKeys), expectedMap(List.of(
-        new Object[]{1000, 1.5, "Aa", 18L}, new Object[]{null, null, null, 10L}), numKeys));
-    assertTrue(executor.isNumGroupsLimitReached());
+    assertThat(asMap(executor.getResult(100), numKeys))
+        .isEqualTo(expectedMap(List.of(
+            new Object[]{1000, 1.5, "Aa", 18L}, new Object[]{null, null, null, 10L}), numKeys));
+    assertThat(executor.isNumGroupsLimitReached()).isTrue();
   }
 
   @DataProvider
@@ -134,8 +132,8 @@ public class MultistageGroupByExecutorTest {
     if (!skipEmptyGroups) {
       expected.put(Arrays.asList(Arrays.copyOf(new Object[]{9000, 9.5, "unmatched"}, numKeys)), 0L);
     }
-    assertEquals(asMap(executor.getResult(100), numKeys), expected);
-    assertEquals(executor.getNumGroups(), expected.size());
+    assertThat(asMap(executor.getResult(100), numKeys)).isEqualTo(expected);
+    assertThat(executor.getNumGroups()).isEqualTo(expected.size());
   }
 
   @Test
@@ -165,18 +163,18 @@ public class MultistageGroupByExecutorTest {
     for (int repeat = 0; repeat < 2; repeat++) {
       for (int order = 0; order < orders.size(); order++) {
         List<Object[]> result = executor.getResult(orders.get(order), 3);
-        assertEquals(result.size(), 3);
+        assertThat(result).hasSize(3);
         for (int i = 0; i < result.size(); i++) {
           int group = expectedGroups[order][i];
-          assertEquals(result.get(i)[0], group);
-          assertSame(result.get(i)[1], pairs[group]);
+          assertThat(result.get(i)[0]).isEqualTo(group);
+          assertThat(result.get(i)[1]).isSameAs(pairs[group]);
         }
       }
     }
     for (int i = 0; i < pairs.length; i++) {
       if (pairs[i] != null) {
-        assertEquals(pairs[i].getSum(), averages[i] * (i + 1));
-        assertEquals(pairs[i].getCount(), i + 1);
+        assertThat(pairs[i].getSum()).isEqualTo(averages[i] * (i + 1));
+        assertThat(pairs[i].getCount()).isEqualTo(i + 1);
       }
     }
   }
@@ -213,7 +211,9 @@ public class MultistageGroupByExecutorTest {
   private static Map<List<Object>, Long> asMap(List<Object[]> rows, int numKeys) {
     Map<List<Object>, Long> result = new HashMap<>();
     for (Object[] row : rows) {
-      assertNull(result.put(Arrays.asList(Arrays.copyOf(row, numKeys)), (Long) row[numKeys]), "Duplicate output group");
+      assertThat(result.put(Arrays.asList(Arrays.copyOf(row, numKeys)), (Long) row[numKeys]))
+          .as("Duplicate output group")
+          .isNull();
     }
     return result;
   }

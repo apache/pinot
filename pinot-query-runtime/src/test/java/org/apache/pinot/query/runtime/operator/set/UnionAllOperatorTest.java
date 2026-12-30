@@ -27,8 +27,9 @@ import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.query.runtime.operator.BlockListMultiStageOperator;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.OperatorTestUtil;
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class UnionAllOperatorTest {
@@ -61,10 +62,7 @@ public class UnionAllOperatorTest {
     List<Object[]> expectedRows =
         Arrays.asList(new Object[]{1, "AA"}, new Object[]{2, "BB"}, new Object[]{3, "aa"}, new Object[]{3, "aa"},
             new Object[]{4, "bb"}, new Object[]{5, "cc"});
-    Assert.assertEquals(resultRows.size(), expectedRows.size());
-    for (int i = 0; i < resultRows.size(); i++) {
-      Assert.assertEquals(resultRows.get(i), expectedRows.get(i));
-    }
+    assertThat(resultRows).containsExactlyElementsOf(expectedRows);
   }
 
   @Test
@@ -87,7 +85,7 @@ public class UnionAllOperatorTest {
     while (!result.isEos()) {
       result = unionAllOperator.nextBlock();
     }
-    Assert.assertTrue(result.isError());
+    assertThat(result.isError()).isTrue();
   }
 
   @Test
@@ -110,6 +108,6 @@ public class UnionAllOperatorTest {
     while (!result.isEos()) {
       result = unionAllOperator.nextBlock();
     }
-    Assert.assertTrue(result.isError());
+    assertThat(result.isError()).isTrue();
   }
 }

@@ -40,16 +40,12 @@ import org.apache.pinot.core.query.aggregation.function.funnel.window.FunnelMaxS
 import org.apache.pinot.core.util.DataBlockExtractUtils;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotSame;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertThrows;
 
 
 public class RowHeapDataBlockProjectionTest {
@@ -69,14 +65,14 @@ public class RowHeapDataBlockProjectionTest {
   @Test
   public void viewHoldsTheSelectedColumns() {
     RowHeapDataBlock view = block().project(new int[]{2, 0}, PROJECTED);
-    assertEquals(view.getNumRows(), 5);
-    assertSame(view.getDataSchema(), PROJECTED);
+    assertThat(view.getNumRows()).isEqualTo(5);
+    assertThat(view.getDataSchema()).isSameAs(PROJECTED);
     List<Object[]> rows = view.getRows();
     for (int i = 0; i < 5; i++) {
-      assertEquals(rows.get(i), new Object[]{i * 10L, i});
+      assertThat(rows.get(i)).containsExactly(i * 10L, i);
     }
     // The rows are created once.
-    assertSame(view.getRows(), rows);
+    assertThat(view.getRows()).isSameAs(rows);
   }
 
   /// The view serializes from the source rows. The result must be the same as serializing the projected rows.
@@ -86,7 +82,7 @@ public class RowHeapDataBlockProjectionTest {
     DataBlock serialized = view.asSerialized().getDataBlock();
     DataBlock expected = new RowHeapDataBlock(view.getRows(), PROJECTED).asSerialized().getDataBlock();
     assertRows(DataBlockExtractUtils.extractRows(serialized), DataBlockExtractUtils.extractRows(expected));
-    assertEquals(serialized.getDataSchema(), PROJECTED);
+    assertThat(serialized.getDataSchema()).isEqualTo(PROJECTED);
   }
 
   @Test
@@ -96,7 +92,7 @@ public class RowHeapDataBlockProjectionTest {
     RowHeapDataBlock viewOfView = view.project(new int[]{1}, onlyI);
     List<Object[]> rows = viewOfView.getRows();
     for (int i = 0; i < 5; i++) {
-      assertEquals(rows.get(i), new Object[]{i});
+      assertThat(rows.get(i)).containsExactly(i);
     }
     assertRows(DataBlockExtractUtils.extractRows(viewOfView.asSerialized().getDataBlock()), rows);
   }
@@ -119,23 +115,25 @@ public class RowHeapDataBlockProjectionTest {
       });
       barrier.await(10, TimeUnit.SECONDS);
       RowHeapDataBlock view = block.project(new int[]{2, 0}, PROJECTED);
-      assertSame(rows.get(10, TimeUnit.SECONDS), block.getRows());
-      assertFalse(block.isTableBacked());
-      assertFalse(view.isTableBacked());
+      assertThat(rows.get(10, TimeUnit.SECONDS)).isSameAs(block.getRows());
+      assertThat(block.isTableBacked()).isFalse();
+      assertThat(view.isTableBacked()).isFalse();
       assertRows(DataBlockExtractUtils.extractRows(view.asSerialized().getDataBlock()),
           List.of(new Object[]{10L, 1}, new Object[]{20L, 2}));
-      assertEquals(view.getRowIterator().next(), new Object[]{10L, 1});
+      assertThat(view.getRowIterator().next()).containsExactly(10L, 1);
     }
     // The earlier cursor stays valid after the block drops the table. Only one other scan built the list.
-    assertSame(cursor.next(), records.get(0).getValues());
-    assertSame(cursor.next(), records.get(1).getValues());
+    assertThat(cursor.next()).isSameAs(records.get(0).getValues());
+    assertThat(cursor.next()).isSameAs(records.get(1).getValues());
     verify(table, times(2)).iterator();
   }
 
   @Test
   public void invalidProjectionsAreRejected() {
-    assertThrows(IllegalArgumentException.class, () -> block().project(new int[]{3, 0}, PROJECTED));
-    assertThrows(IllegalArgumentException.class, () -> block().project(new int[]{0}, PROJECTED));
+    assertThatThrownBy(() -> block().project(new int[]{3, 0}, PROJECTED))
+        .isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> block().project(new int[]{0}, PROJECTED))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
@@ -148,16 +146,16 @@ public class RowHeapDataBlockProjectionTest {
     assertIteratorIsReadOnly(tableBlock.getRowIterator());
     tableBlock.getRows();
     assertIteratorIsReadOnly(tableBlock.getRowIterator());
-    assertEquals(tableBlock.getRows().size(), tableBlock.getNumRows());
+    assertThat(tableBlock.getRows()).hasSize(tableBlock.getNumRows());
 
     RowHeapDataBlock listBlock = block();
     assertIteratorIsReadOnly(listBlock.getRowIterator());
-    assertEquals(listBlock.getRows().size(), 5);
+    assertThat(listBlock.getRows()).hasSize(5);
   }
 
   private static void assertIteratorIsReadOnly(Iterator<Object[]> iterator) {
     iterator.next();
-    assertThrows(UnsupportedOperationException.class, iterator::remove);
+    assertThatThrownBy(iterator::remove).isInstanceOf(UnsupportedOperationException.class);
   }
 
   /// The aggregation functions of a view follow its columns: the function of an OBJECT column moves with the column.
@@ -181,23 +179,23 @@ public class RowHeapDataBlockProjectionTest {
 
     // One function per column of the view: the OBJECT column keeps its function, the key column has none.
     AggregationFunction[] viewAggFunctions = view.getAggFunctions();
-    assertEquals(viewAggFunctions.length, 2);
-    assertSame(viewAggFunctions[0], aggFunction);
-    assertNull(viewAggFunctions[1]);
+    assertThat(viewAggFunctions).hasSize(2);
+    assertThat(viewAggFunctions[0]).isSameAs(aggFunction);
+    assertThat(viewAggFunctions[1]).isNull();
     RowHeapDataBlock copy = view.copyObjectColumns();
     Object[] copiedRow = copy.getRows().get(0);
-    assertNotSame(copiedRow[0], stepEvents);
-    assertEquals(((PriorityQueue<FunnelStepEvent>) copiedRow[0]).peek(), new FunnelStepEvent(1000L, 0));
-    assertEquals(copiedRow[1], "user0");
+    assertThat(copiedRow[0]).isNotSameAs(stepEvents);
+    assertThat(((PriorityQueue<FunnelStepEvent>) copiedRow[0]).peek()).isEqualTo(new FunnelStepEvent(1000L, 0));
+    assertThat(copiedRow[1]).isEqualTo("user0");
 
     // A remote mailbox serializes the view. The receiver deserializes the OBJECT column with the same function.
     DataBlock dataBlock = view.asSerialized().getDataBlock();
-    assertEquals(dataBlock.getDataSchema(), projected);
+    assertThat(dataBlock.getDataSchema()).isEqualTo(projected);
     Object[] funnel = DataBlockExtractUtils.extractAggResult(dataBlock, 0, aggFunction);
-    assertEquals(funnel.length, 1);
-    assertNotSame(funnel[0], stepEvents);
-    assertEquals(((PriorityQueue<FunnelStepEvent>) funnel[0]).peek(), new FunnelStepEvent(1000L, 0));
-    assertEquals(DataBlockExtractUtils.extractKey(dataBlock, 1), new Object[]{"user0"});
+    assertThat(funnel).hasSize(1);
+    assertThat(funnel[0]).isNotSameAs(stepEvents);
+    assertThat(((PriorityQueue<FunnelStepEvent>) funnel[0]).peek()).isEqualTo(new FunnelStepEvent(1000L, 0));
+    assertThat(DataBlockExtractUtils.extractKey(dataBlock, 1)).containsExactly("user0");
   }
 
   /// Sort operators emit a sublist of a larger buffer. The view keeps only the rows of the block, not that buffer.
@@ -241,7 +239,7 @@ public class RowHeapDataBlockProjectionTest {
           boolean serialize = thread % 2 == 0;
           results.add(executor.submit(() -> {
             barrier.await();
-            assertEquals(view.getNumRows(), 2000);
+            assertThat(view.getNumRows()).isEqualTo(2000);
             return serialize ? DataBlockExtractUtils.extractRows(view.asSerialized().getDataBlock()) : view.getRows();
           }));
         }
@@ -255,9 +253,6 @@ public class RowHeapDataBlockProjectionTest {
   }
 
   private static void assertRows(List<Object[]> actual, List<Object[]> expected) {
-    assertEquals(actual.size(), expected.size(), "Number of rows");
-    for (int i = 0; i < expected.size(); i++) {
-      assertEquals(actual.get(i), expected.get(i), "Row " + i);
-    }
+    assertThat(actual.toArray()).isEqualTo(expected.toArray());
   }
 }

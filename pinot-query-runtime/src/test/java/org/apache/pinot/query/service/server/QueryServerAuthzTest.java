@@ -53,8 +53,9 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static io.grpc.Metadata.ASCII_STRING_MARSHALLER;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
-import static org.testng.Assert.assertSame;
 
 
 public class QueryServerAuthzTest {
@@ -115,14 +116,10 @@ public class QueryServerAuthzTest {
     DispatchableSubPlan queryPlan = _queryEnvironment.planQuery("SELECT * FROM a");
     Worker.QueryRequest queryRequest = getQueryRequest(queryPlan, 1);
     Map<String, String> requestMetadata = QueryPlanSerDeUtils.fromProtoProperties(queryRequest.getMetadata());
-    try {
-      submitRequest(queryRequest, requestMetadata, "the-wrong-password");
-    } catch (StatusRuntimeException ex) {
-      assertSame(ex.getStatus().getCode(), Status.PERMISSION_DENIED.getCode(),
-          "Expected permission denied from DenyAllQueryAccessControl");
-      return;
-    }
-    throw new RuntimeException("Expected DenyAllQueryAccessControl to raise a StatusRuntimeException");
+    assertThatThrownBy(() -> submitRequest(queryRequest, requestMetadata, "the-wrong-password"),
+        "Expected DenyAllQueryAccessControl to deny permission")
+        .isInstanceOfSatisfying(StatusRuntimeException.class,
+            e -> assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.PERMISSION_DENIED));
   }
 
   @Test

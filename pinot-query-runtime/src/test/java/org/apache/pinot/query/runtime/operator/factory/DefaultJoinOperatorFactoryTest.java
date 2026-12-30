@@ -20,7 +20,9 @@ package org.apache.pinot.query.runtime.operator.factory;
 
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertThrows;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+
 
 
 public class DefaultJoinOperatorFactoryTest {
@@ -31,7 +33,7 @@ public class DefaultJoinOperatorFactoryTest {
   @SuppressWarnings("deprecation")
   public void createEnrichedJoinOperatorThrows() {
     DefaultJoinOperatorFactory factory = new DefaultJoinOperatorFactory();
-    assertThrows(UnsupportedOperationException.class,
-        () -> factory.createEnrichedJoinOperator(null, null, null, null, null, null));
+    assertThatThrownBy(() -> factory.createEnrichedJoinOperator(null, null, null, null, null, null))
+        .isInstanceOf(UnsupportedOperationException.class);
   }
 }

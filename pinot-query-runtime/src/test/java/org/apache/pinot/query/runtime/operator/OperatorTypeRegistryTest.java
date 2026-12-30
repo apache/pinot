@@ -18,8 +18,9 @@
  */
 package org.apache.pinot.query.runtime.operator;
 
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class OperatorTypeRegistryTest {
@@ -28,33 +29,36 @@ public class OperatorTypeRegistryTest {
   public void testAllBuiltInTypesRegistered() {
     for (MultiStageOperator.Type builtIn : MultiStageOperator.Type.values()) {
       OperatorTypeDescriptor descriptor = OperatorTypeRegistry.fromId(builtIn.getId());
-      Assert.assertNotNull(descriptor, "Built-in type " + builtIn + " (id=" + builtIn.getId() + ") not in registry");
-      Assert.assertSame(descriptor, builtIn,
-          "Registry entry for id=" + builtIn.getId() + " should be the enum constant");
+      assertThat(descriptor)
+          .as("Built-in type " + builtIn + " (id=" + builtIn.getId() + ") not in registry")
+          .isNotNull()
+          .as("Registry entry for id=" + builtIn.getId() + " should be the enum constant")
+          .isSameAs(builtIn);
     }
   }
 
   @Test
   public void testRegistryContainsExactlyBuiltIns() {
     // No extra plugins on the test classpath: registry size == Type.values().length
-    Assert.assertEquals(OperatorTypeRegistry.size(), MultiStageOperator.Type.values().length,
-        "Registry should contain exactly the built-in types when no plugins are present");
+    assertThat(OperatorTypeRegistry.size())
+        .as("Registry should contain exactly the built-in types when no plugins are present")
+        .isEqualTo(MultiStageOperator.Type.values().length);
   }
 
   @Test
   public void testFromIdUnknownReturnsNull() {
     // Pick an id well outside the current built-in range
-    Assert.assertNull(OperatorTypeRegistry.fromId(9999));
-    Assert.assertNull(OperatorTypeRegistry.fromId(-1));
+    assertThat(OperatorTypeRegistry.fromId(9999)).isNull();
+    assertThat(OperatorTypeRegistry.fromId(-1)).isNull();
   }
 
   @Test
   public void testBuiltInDescriptorMethodsDelegateToEnum() {
     MultiStageOperator.Type aggregate = MultiStageOperator.Type.AGGREGATE;
     OperatorTypeDescriptor descriptor = OperatorTypeRegistry.fromId(aggregate.getId());
-    Assert.assertNotNull(descriptor);
-    Assert.assertEquals(descriptor.getId(), aggregate.getId());
-    Assert.assertEquals(descriptor.name(), aggregate.name());
-    Assert.assertEquals(descriptor.getStatKeyClass(), aggregate.getStatKeyClass());
+    assertThat(descriptor).isNotNull();
+    assertThat(descriptor.getId()).isEqualTo(aggregate.getId());
+    assertThat(descriptor.name()).isEqualTo(aggregate.name());
+    assertThat(descriptor.getStatKeyClass()).isEqualTo(aggregate.getStatKeyClass());
   }
 }

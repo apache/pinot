@@ -22,7 +22,7 @@ import java.math.BigDecimal;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.*;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class WindowValueAggregatorTest {
@@ -33,84 +33,64 @@ public class WindowValueAggregatorTest {
 
   @Test
   public void testFactoryReturnsSumAggregatorByType() {
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.INT, false)
-            instanceof SumLongWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.LONG, false)
-            instanceof SumLongWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.DOUBLE, false)
-            instanceof SumDoubleWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.FLOAT, false)
-            instanceof SumDoubleWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.BIG_DECIMAL, false)
-            instanceof SumBigDecimalWindowValueAggregator);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.INT, false))
+        .isInstanceOf(SumLongWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.LONG, false))
+        .isInstanceOf(SumLongWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.DOUBLE, false))
+        .isInstanceOf(SumDoubleWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.FLOAT, false))
+        .isInstanceOf(SumDoubleWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.BIG_DECIMAL, false))
+        .isInstanceOf(SumBigDecimalWindowValueAggregator.class);
   }
 
   @Test
   public void testFactoryReturnsSumAggregatorForStoredTypes() {
     // BOOLEAN stored as INT → LongSum
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.BOOLEAN, false)
-            instanceof SumLongWindowValueAggregator);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.BOOLEAN, false))
+        .isInstanceOf(SumLongWindowValueAggregator.class);
     // TIMESTAMP stored as LONG → LongSum
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.TIMESTAMP, false)
-            instanceof SumLongWindowValueAggregator);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("SUM", ColumnDataType.TIMESTAMP, false))
+        .isInstanceOf(SumLongWindowValueAggregator.class);
   }
 
   @Test
   public void testFactoryReturnsSum0AggregatorByType() {
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("SUM0", ColumnDataType.INT, false)
-            instanceof SumLongWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("$SUM0", ColumnDataType.LONG, false)
-            instanceof SumLongWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("SUM0", ColumnDataType.DOUBLE, false)
-            instanceof SumDoubleWindowValueAggregator);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("SUM0", ColumnDataType.INT, false))
+        .isInstanceOf(SumLongWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("$SUM0", ColumnDataType.LONG, false))
+        .isInstanceOf(SumLongWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("SUM0", ColumnDataType.DOUBLE, false))
+        .isInstanceOf(SumDoubleWindowValueAggregator.class);
   }
 
   @Test
   public void testFactoryReturnsMinAggregatorByType() {
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.INT, false)
-            instanceof MinIntWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.LONG, false)
-            instanceof MinLongWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.FLOAT, false)
-            instanceof MinDoubleWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.DOUBLE, false)
-            instanceof MinDoubleWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.BIG_DECIMAL, false)
-            instanceof MinComparableWindowValueAggregator);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.INT, false))
+        .isInstanceOf(MinIntWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.LONG, false))
+        .isInstanceOf(MinLongWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.FLOAT, false))
+        .isInstanceOf(MinDoubleWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.DOUBLE, false))
+        .isInstanceOf(MinDoubleWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MIN", ColumnDataType.BIG_DECIMAL, false))
+        .isInstanceOf(MinComparableWindowValueAggregator.class);
   }
 
   @Test
   public void testFactoryReturnsMaxAggregatorByType() {
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.INT, false)
-            instanceof MaxIntWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.LONG, false)
-            instanceof MaxLongWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.FLOAT, false)
-            instanceof MaxDoubleWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.DOUBLE, false)
-            instanceof MaxDoubleWindowValueAggregator);
-    assertTrue(
-        WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.BIG_DECIMAL, false)
-            instanceof MaxComparableWindowValueAggregator);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.INT, false))
+        .isInstanceOf(MaxIntWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.LONG, false))
+        .isInstanceOf(MaxLongWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.FLOAT, false))
+        .isInstanceOf(MaxDoubleWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.DOUBLE, false))
+        .isInstanceOf(MaxDoubleWindowValueAggregator.class);
+    assertThat(WindowValueAggregatorFactory.getWindowValueAggregator("MAX", ColumnDataType.BIG_DECIMAL, false))
+        .isInstanceOf(MaxComparableWindowValueAggregator.class);
   }
 
   // ========================
@@ -123,8 +103,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(1);
     agg.addValue(2);
     agg.addValue(3);
-    assertEquals(agg.getCurrentAggregatedValue(), 6L);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(6L).isInstanceOf(Long.class);
   }
 
   @Test
@@ -134,20 +113,19 @@ public class WindowValueAggregatorTest {
     long largeValue = (1L << 53) + 1;  // 9007199254740993
     agg.addValue(largeValue);
     agg.addValue(1L);
-    assertEquals(agg.getCurrentAggregatedValue(), largeValue + 1);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(largeValue + 1).isInstanceOf(Long.class);
   }
 
   @Test
   public void testLongSumNullHandling() {
     WindowValueAggregator<Object> agg = new SumLongWindowValueAggregator();
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(null);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(5);
-    assertEquals(agg.getCurrentAggregatedValue(), 5L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5L);
     agg.addValue(null);
-    assertEquals(agg.getCurrentAggregatedValue(), 5L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5L);
   }
 
   @Test
@@ -156,13 +134,13 @@ public class WindowValueAggregatorTest {
     agg.addValue(10L);
     agg.addValue(20L);
     agg.addValue(30L);
-    assertEquals(agg.getCurrentAggregatedValue(), 60L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(60L);
     agg.removeValue(10L);
-    assertEquals(agg.getCurrentAggregatedValue(), 50L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(50L);
     agg.removeValue(20L);
-    assertEquals(agg.getCurrentAggregatedValue(), 30L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(30L);
     agg.removeValue(30L);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   @Test
@@ -170,7 +148,7 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new SumLongWindowValueAggregator();
     agg.addValue(100L);
     agg.clear();
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   // ========================
@@ -183,8 +161,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(new BigDecimal("123456789.123456789"));
     agg.addValue(new BigDecimal("987654321.987654321"));
     Object result = agg.getCurrentAggregatedValue();
-    assertTrue(result instanceof BigDecimal);
-    assertEquals(result, new BigDecimal("1111111111.111111110"));
+    assertThat(result).isInstanceOf(BigDecimal.class).isEqualTo(new BigDecimal("1111111111.111111110"));
   }
 
   @Test
@@ -193,18 +170,17 @@ public class WindowValueAggregatorTest {
     agg.addValue(1.5);
     agg.addValue(2.5);
     Object result = agg.getCurrentAggregatedValue();
-    assertTrue(result instanceof BigDecimal);
-    assertEquals(((BigDecimal) result).doubleValue(), 4.0);
+    assertThat(result).isInstanceOfSatisfying(BigDecimal.class, sum -> assertThat(sum.doubleValue()).isEqualTo(4.0));
   }
 
   @Test
   public void testBigDecimalSumNullHandling() {
     WindowValueAggregator<Object> agg = new SumBigDecimalWindowValueAggregator();
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(null);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(BigDecimal.TEN);
-    assertEquals(agg.getCurrentAggregatedValue(), BigDecimal.TEN);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(BigDecimal.TEN);
   }
 
   @Test
@@ -212,9 +188,9 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new SumBigDecimalWindowValueAggregator();
     agg.addValue(new BigDecimal("10"));
     agg.addValue(new BigDecimal("20"));
-    assertEquals(agg.getCurrentAggregatedValue(), new BigDecimal("30"));
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(new BigDecimal("30"));
     agg.removeValue(new BigDecimal("10"));
-    assertEquals(agg.getCurrentAggregatedValue(), new BigDecimal("20"));
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(new BigDecimal("20"));
   }
 
   @Test
@@ -225,7 +201,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(largeValue);
     agg.addValue(1L);
     BigDecimal result = (BigDecimal) agg.getCurrentAggregatedValue();
-    assertEquals(result, BigDecimal.valueOf(largeValue + 1));
+    assertThat(result).isEqualTo(BigDecimal.valueOf(largeValue + 1));
   }
 
   @Test
@@ -233,7 +209,7 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new SumBigDecimalWindowValueAggregator();
     agg.addValue(BigDecimal.ONE);
     agg.clear();
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   // ========================
@@ -246,18 +222,17 @@ public class WindowValueAggregatorTest {
     agg.addValue(3);
     agg.addValue(1);
     agg.addValue(2);
-    assertEquals(agg.getCurrentAggregatedValue(), 1);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Integer);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(1).isInstanceOf(Integer.class);
   }
 
   @Test
   public void testIntMinNullHandling() {
     WindowValueAggregator<Object> agg = new MinIntWindowValueAggregator(false);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(null);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(5);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
   }
 
   @Test
@@ -266,13 +241,13 @@ public class WindowValueAggregatorTest {
     agg.addValue(10);
     agg.addValue(5);
     agg.addValue(8);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
 
     agg.removeValue(10);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
 
     agg.removeValue(5);
-    assertEquals(agg.getCurrentAggregatedValue(), 8);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(8);
   }
 
   @Test
@@ -280,7 +255,7 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new MinIntWindowValueAggregator(true);
     agg.addValue(5);
     agg.removeValue(5);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   @Test(expectedExceptions = UnsupportedOperationException.class)
@@ -300,8 +275,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(1);
     agg.addValue(3);
     agg.addValue(2);
-    assertEquals(agg.getCurrentAggregatedValue(), 3);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Integer);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(3).isInstanceOf(Integer.class);
   }
 
   @Test
@@ -310,13 +284,13 @@ public class WindowValueAggregatorTest {
     agg.addValue(5);
     agg.addValue(10);
     agg.addValue(8);
-    assertEquals(agg.getCurrentAggregatedValue(), 10);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(10);
 
     agg.removeValue(5);
-    assertEquals(agg.getCurrentAggregatedValue(), 10);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(10);
 
     agg.removeValue(10);
-    assertEquals(agg.getCurrentAggregatedValue(), 8);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(8);
   }
 
   @Test(expectedExceptions = UnsupportedOperationException.class)
@@ -336,18 +310,17 @@ public class WindowValueAggregatorTest {
     agg.addValue(300L);
     agg.addValue(100L);
     agg.addValue(200L);
-    assertEquals(agg.getCurrentAggregatedValue(), 100L);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(100L).isInstanceOf(Long.class);
   }
 
   @Test
   public void testLongMinNullHandling() {
     WindowValueAggregator<Object> agg = new MinLongWindowValueAggregator(false);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(null);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(5L);
-    assertEquals(agg.getCurrentAggregatedValue(), 5L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5L);
   }
 
   @Test
@@ -356,13 +329,13 @@ public class WindowValueAggregatorTest {
     agg.addValue(10L);
     agg.addValue(5L);
     agg.addValue(8L);
-    assertEquals(agg.getCurrentAggregatedValue(), 5L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5L);
 
     agg.removeValue(10L);
-    assertEquals(agg.getCurrentAggregatedValue(), 5L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5L);
 
     agg.removeValue(5L);
-    assertEquals(agg.getCurrentAggregatedValue(), 8L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(8L);
   }
 
   @Test
@@ -371,8 +344,7 @@ public class WindowValueAggregatorTest {
     long largeVal = (1L << 53) + 1;
     agg.addValue(largeVal);
     agg.addValue(largeVal + 1);
-    assertEquals(agg.getCurrentAggregatedValue(), largeVal);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(largeVal).isInstanceOf(Long.class);
   }
 
   @Test(expectedExceptions = UnsupportedOperationException.class)
@@ -392,8 +364,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(100L);
     agg.addValue(300L);
     agg.addValue(200L);
-    assertEquals(agg.getCurrentAggregatedValue(), 300L);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(300L).isInstanceOf(Long.class);
   }
 
   @Test
@@ -402,13 +373,13 @@ public class WindowValueAggregatorTest {
     agg.addValue(5L);
     agg.addValue(10L);
     agg.addValue(8L);
-    assertEquals(agg.getCurrentAggregatedValue(), 10L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(10L);
 
     agg.removeValue(5L);
-    assertEquals(agg.getCurrentAggregatedValue(), 10L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(10L);
 
     agg.removeValue(10L);
-    assertEquals(agg.getCurrentAggregatedValue(), 8L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(8L);
   }
 
   @Test
@@ -417,8 +388,7 @@ public class WindowValueAggregatorTest {
     long largeVal = (1L << 53) + 1;
     agg.addValue(largeVal);
     agg.addValue(largeVal - 1);
-    assertEquals(agg.getCurrentAggregatedValue(), largeVal);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(largeVal).isInstanceOf(Long.class);
   }
 
   @Test(expectedExceptions = UnsupportedOperationException.class)
@@ -438,8 +408,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(3);
     agg.addValue(1);
     agg.addValue(2);
-    assertEquals(agg.getCurrentAggregatedValue(), 1);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Integer);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(1).isInstanceOf(Integer.class);
   }
 
   @Test
@@ -448,8 +417,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(300L);
     agg.addValue(100L);
     agg.addValue(200L);
-    assertEquals(agg.getCurrentAggregatedValue(), 100L);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(100L).isInstanceOf(Long.class);
   }
 
   @Test
@@ -458,20 +426,19 @@ public class WindowValueAggregatorTest {
     agg.addValue(new BigDecimal("3.0"));
     agg.addValue(new BigDecimal("1.0"));
     agg.addValue(new BigDecimal("2.0"));
-    assertEquals(agg.getCurrentAggregatedValue(), new BigDecimal("1.0"));
-    assertTrue(agg.getCurrentAggregatedValue() instanceof BigDecimal);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(new BigDecimal("1.0")).isInstanceOf(BigDecimal.class);
   }
 
   @Test
   public void testComparableMinNullHandling() {
     WindowValueAggregator<Object> agg = new MinComparableWindowValueAggregator(false);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(null);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(5);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
     agg.addValue(null);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
   }
 
   @Test
@@ -480,22 +447,22 @@ public class WindowValueAggregatorTest {
     // Simulate sliding window: [3, 1, 4, 1, 5]
     agg.addValue(3);
     agg.addValue(1);
-    assertEquals(agg.getCurrentAggregatedValue(), 1);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(1);
 
     // Remove 3 (oldest), add 4
     agg.removeValue(3);
     agg.addValue(4);
-    assertEquals(agg.getCurrentAggregatedValue(), 1);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(1);
 
     // Remove 1, add 1
     agg.removeValue(1);
     agg.addValue(1);
-    assertEquals(agg.getCurrentAggregatedValue(), 1);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(1);
 
     // Remove 4, add 5
     agg.removeValue(4);
     agg.addValue(5);
-    assertEquals(agg.getCurrentAggregatedValue(), 1);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(1);
   }
 
   @Test
@@ -503,7 +470,7 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new MinComparableWindowValueAggregator(true);
     agg.addValue(5L);
     agg.removeValue(5L);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   @Test(expectedExceptions = UnsupportedOperationException.class)
@@ -518,7 +485,7 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new MinComparableWindowValueAggregator(false);
     agg.addValue(42);
     agg.clear();
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   @Test
@@ -528,17 +495,15 @@ public class WindowValueAggregatorTest {
     agg.addValue(10L);
     agg.addValue(5L);
     agg.addValue(8L);
-    assertEquals(agg.getCurrentAggregatedValue(), 5L);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5L).isInstanceOf(Long.class);
 
     // Remove 10 (was already discarded from deque since 5 < 10)
     agg.removeValue(10L);
-    assertEquals(agg.getCurrentAggregatedValue(), 5L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5L);
 
     // Remove 5
     agg.removeValue(5L);
-    assertEquals(agg.getCurrentAggregatedValue(), 8L);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(8L).isInstanceOf(Long.class);
   }
 
   // ========================
@@ -551,8 +516,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(1);
     agg.addValue(3);
     agg.addValue(2);
-    assertEquals(agg.getCurrentAggregatedValue(), 3);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Integer);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(3).isInstanceOf(Integer.class);
   }
 
   @Test
@@ -561,8 +525,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(100L);
     agg.addValue(300L);
     agg.addValue(200L);
-    assertEquals(agg.getCurrentAggregatedValue(), 300L);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(300L).isInstanceOf(Long.class);
   }
 
   @Test
@@ -571,20 +534,19 @@ public class WindowValueAggregatorTest {
     agg.addValue(new BigDecimal("1.0"));
     agg.addValue(new BigDecimal("3.0"));
     agg.addValue(new BigDecimal("2.0"));
-    assertEquals(agg.getCurrentAggregatedValue(), new BigDecimal("3.0"));
-    assertTrue(agg.getCurrentAggregatedValue() instanceof BigDecimal);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(new BigDecimal("3.0")).isInstanceOf(BigDecimal.class);
   }
 
   @Test
   public void testComparableMaxNullHandling() {
     WindowValueAggregator<Object> agg = new MaxComparableWindowValueAggregator(false);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(null);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(5);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
     agg.addValue(null);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
   }
 
   @Test
@@ -592,16 +554,16 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new MaxComparableWindowValueAggregator(true);
     agg.addValue(3);
     agg.addValue(5);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
 
     // Remove 3 (was already discarded from deque since 5 > 3)
     agg.removeValue(3);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
 
     // Remove 5, add 2
     agg.removeValue(5);
     agg.addValue(2);
-    assertEquals(agg.getCurrentAggregatedValue(), 2);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(2);
   }
 
   @Test
@@ -609,7 +571,7 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new MaxComparableWindowValueAggregator(true);
     agg.addValue(5L);
     agg.removeValue(5L);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   @Test(expectedExceptions = UnsupportedOperationException.class)
@@ -624,7 +586,7 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new MaxComparableWindowValueAggregator(false);
     agg.addValue(42);
     agg.clear();
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   @Test
@@ -633,15 +595,13 @@ public class WindowValueAggregatorTest {
     agg.addValue(5L);
     agg.addValue(10L);
     agg.addValue(8L);
-    assertEquals(agg.getCurrentAggregatedValue(), 10L);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(10L).isInstanceOf(Long.class);
 
     agg.removeValue(5L);
-    assertEquals(agg.getCurrentAggregatedValue(), 10L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(10L);
 
     agg.removeValue(10L);
-    assertEquals(agg.getCurrentAggregatedValue(), 8L);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Long);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(8L).isInstanceOf(Long.class);
   }
 
   // ========================
@@ -653,14 +613,13 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new SumDoubleWindowValueAggregator();
     agg.addValue(1.5);
     agg.addValue(2.5);
-    assertEquals(agg.getCurrentAggregatedValue(), 4.0);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Double);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(4.0).isInstanceOf(Double.class);
   }
 
   @Test
   public void testDoubleSumNullReturnsNull() {
     WindowValueAggregator<Object> agg = new SumDoubleWindowValueAggregator();
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   @Test
@@ -669,8 +628,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(3.0);
     agg.addValue(1.0);
     agg.addValue(2.0);
-    assertEquals(agg.getCurrentAggregatedValue(), 1.0);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Double);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(1.0).isInstanceOf(Double.class);
   }
 
   @Test
@@ -679,8 +637,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(1.0);
     agg.addValue(3.0);
     agg.addValue(2.0);
-    assertEquals(agg.getCurrentAggregatedValue(), 3.0);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Double);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(3.0).isInstanceOf(Double.class);
   }
 
   @Test
@@ -688,8 +645,7 @@ public class WindowValueAggregatorTest {
     WindowValueAggregator<Object> agg = new AvgWindowValueAggregator();
     agg.addValue(2.0);
     agg.addValue(4.0);
-    assertEquals(agg.getCurrentAggregatedValue(), 3.0);
-    assertTrue(agg.getCurrentAggregatedValue() instanceof Double);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(3.0).isInstanceOf(Double.class);
   }
 
   @Test
@@ -698,7 +654,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(1);
     agg.addValue(null);
     agg.addValue(3);
-    assertEquals(agg.getCurrentAggregatedValue(), 2L);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(2L);
   }
 
   // ========================
@@ -715,12 +671,13 @@ public class WindowValueAggregatorTest {
     agg.addValue(val2);
 
     long result = (Long) agg.getCurrentAggregatedValue();
-    assertEquals(result, val1 + val2);
+    assertThat(result).isEqualTo(val1 + val2);
 
     // Verify that double would have lost precision
     double doubleSum = (double) val1 + (double) val2;
-    assertNotEquals((long) doubleSum, val1 + val2,
-        "Double should lose precision for this value, confirming the need for LongSum");
+    assertThat((long) doubleSum)
+        .as("Double should lose precision for this value, confirming the need for LongSum")
+        .isNotEqualTo(val1 + val2);
   }
 
   @Test
@@ -729,7 +686,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(new BigDecimal("0.1"));
     agg.addValue(new BigDecimal("0.2"));
     BigDecimal result = (BigDecimal) agg.getCurrentAggregatedValue();
-    assertEquals(result, new BigDecimal("0.3"));
+    assertThat(result).isEqualTo(new BigDecimal("0.3"));
   }
 
   @Test
@@ -739,8 +696,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(largeVal);
     agg.addValue(largeVal + 1);
     Object result = agg.getCurrentAggregatedValue();
-    assertTrue(result instanceof Long);
-    assertEquals(result, largeVal);
+    assertThat(result).isInstanceOf(Long.class).isEqualTo(largeVal);
   }
 
   @Test
@@ -750,8 +706,7 @@ public class WindowValueAggregatorTest {
     agg.addValue(largeVal);
     agg.addValue(largeVal - 1);
     Object result = agg.getCurrentAggregatedValue();
-    assertTrue(result instanceof Long);
-    assertEquals(result, largeVal);
+    assertThat(result).isInstanceOf(Long.class).isEqualTo(largeVal);
   }
 
   // ========================
@@ -761,22 +716,22 @@ public class WindowValueAggregatorTest {
   @Test
   public void testSortedMultisetMin() {
     WindowValueAggregator<Object> agg = new SortedMultisetMinMaxWindowValueAggregator(true);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
     agg.addValue(5);
     agg.addValue(2);
     agg.addValue(2);
     agg.addValue(8);
-    assertEquals(agg.getCurrentAggregatedValue(), 2);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(2);
     // Removing one occurrence of the duplicate min leaves the other
     agg.removeValue(2);
-    assertEquals(agg.getCurrentAggregatedValue(), 2);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(2);
     agg.removeValue(2);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
     // Out-of-order removal still works (we remove the max next)
     agg.removeValue(8);
-    assertEquals(agg.getCurrentAggregatedValue(), 5);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(5);
     agg.removeValue(5);
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   @Test
@@ -785,13 +740,13 @@ public class WindowValueAggregatorTest {
     agg.addValue(null);
     agg.addValue(7);
     agg.addValue(3);
-    assertEquals(agg.getCurrentAggregatedValue(), 7);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(7);
     // Removing a value never added is a no-op
     agg.removeValue(99);
     agg.removeValue(null);
-    assertEquals(agg.getCurrentAggregatedValue(), 7);
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(7);
     agg.clear();
-    assertNull(agg.getCurrentAggregatedValue());
+    assertThat(agg.getCurrentAggregatedValue()).isNull();
   }
 
   @Test
@@ -800,8 +755,8 @@ public class WindowValueAggregatorTest {
     agg.addValue(new BigDecimal("3.14"));
     agg.addValue(new BigDecimal("2.71"));
     agg.addValue(new BigDecimal("1.41"));
-    assertEquals(agg.getCurrentAggregatedValue(), new BigDecimal("1.41"));
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(new BigDecimal("1.41"));
     agg.removeValue(new BigDecimal("1.41"));
-    assertEquals(agg.getCurrentAggregatedValue(), new BigDecimal("2.71"));
+    assertThat(agg.getCurrentAggregatedValue()).isEqualTo(new BigDecimal("2.71"));
   }
 }

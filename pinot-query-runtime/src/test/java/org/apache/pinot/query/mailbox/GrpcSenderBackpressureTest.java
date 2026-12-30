@@ -41,7 +41,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Validates that sender-side gRPC back-pressure keeps a fast sender roughly in step with a slow receiver.
@@ -209,10 +209,11 @@ public class GrpcSenderBackpressureTest {
     // the receiver actually polled, since the receiver cannot poll a block the sender never pushed. Note we do NOT
     // assert exact equality: a send() that races the cancel / early-termination is counted by the loop but skipped
     // before RAW_MESSAGES is incremented, so RAW_MESSAGES legitimately trails sendCount by a few at the tail.
-    assertTrue(rawMessages <= sendCount + 1,
-        "RAW_MESSAGES (" + rawMessages + ") cannot exceed sendCount + 1 (" + (sendCount + 1) + ")");
-    assertTrue(rawMessages >= polledCount,
-        "RAW_MESSAGES (" + rawMessages + ") cannot be less than the polled count (" + polledCount + ")");
+    assertThat((long) rawMessages)
+        .as("RAW_MESSAGES (" + rawMessages + ") cannot exceed sendCount + 1 (" + (sendCount + 1) + ")")
+        .isLessThanOrEqualTo(sendCount + 1)
+        .as("RAW_MESSAGES (" + rawMessages + ") cannot be less than the polled count (" + polledCount + ")")
+        .isGreaterThanOrEqualTo(polledCount);
 
     // (1) Bounded in-flight pipeline.
     //
@@ -222,9 +223,10 @@ public class GrpcSenderBackpressureTest {
     // If all back-pressure were removed the sender would exhaust direct memory within the 3-second
     // budget at a ratio several orders of magnitude higher — so this threshold still catches that.
     long allowedSendCount = polledCount * 7000;
-    assertTrue(sendCount < allowedSendCount,
-        "Sender outpaced the receiver beyond the in-flight allowance. sent=" + sendCount
-            + " polled=" + polledCount + " allowed=" + allowedSendCount);
+    assertThat((long) sendCount)
+        .as("Sender outpaced the receiver beyond the in-flight allowance. sent=" + sendCount
+            + " polled=" + polledCount + " allowed=" + allowedSendCount)
+        .isLessThan(allowedSendCount);
 
     // (2) Bounded sender-side direct memory growth.
     //
@@ -232,9 +234,10 @@ public class GrpcSenderBackpressureTest {
     // chunk (~16 MB) during the 3-second run.  Observed peak growth is ~8 MB; we cap at 25 MB
     // (~3×) to accommodate variation while still catching unbounded allocation regressions.
     long clientGrowthCap = 25L * 1024 * 1024;
-    assertTrue(clientGrowth < clientGrowthCap,
-        "Sender client allocator grew beyond expected steady-state. growth=" + clientGrowth
-            + " cap=" + clientGrowthCap);
+    assertThat(clientGrowth)
+        .as("Sender client allocator grew beyond expected steady-state. growth=" + clientGrowth
+            + " cap=" + clientGrowthCap)
+        .isLessThan(clientGrowthCap);
   }
 
   private static void sleepQuiet(long ms) {

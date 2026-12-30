@@ -34,8 +34,9 @@ import org.apache.pinot.query.runtime.operator.AggregateOperator;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Unit tests for [StreamingDispatchObserver]. Drives ServerToBroker messages directly into
@@ -65,17 +66,17 @@ public class StreamingDispatchObserverTest {
 
     Worker.QueryResponse okResponse = Worker.QueryResponse.newBuilder().putMetadata("STATUS_OK", "").build();
     observer.onNext(Worker.ServerToBroker.newBuilder().setSubmitAck(okResponse).build());
-    Assert.assertEquals(ackResponse.get(), okResponse);
-    Assert.assertNull(ackError.get());
+    assertThat(ackResponse.get()).isEqualTo(okResponse);
+    assertThat(ackError.get()).isNull();
 
     observer.onNext(Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 0, 5)).build());
     observer.onNext(Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 1, 7)).build());
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS));
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS)).isTrue();
 
     observer.onNext(Worker.ServerToBroker.newBuilder().setDone(Worker.ServerDone.getDefaultInstance()).build());
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
-    Assert.assertEquals((int) coverage.getRespondedByStage().get(1), 2);
+    assertThat(coverage.getRespondedByStage()).containsEntry(1, 2);
   }
 
   @Test
@@ -87,11 +88,12 @@ public class StreamingDispatchObserverTest {
     observer.onNext(first);
     observer.onNext(first);
     observer.onNext(Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 42, 7)).build());
-    Assert.assertFalse(session.awaitCompletion(0, TimeUnit.MILLISECONDS),
-        "duplicate and unassigned workers must not consume the remaining report");
+    assertThat(session.awaitCompletion(0, TimeUnit.MILLISECONDS))
+        .as("duplicate and unassigned workers must not consume the remaining report")
+        .isFalse();
     observer.onNext(Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 1, 7)).build());
-    Assert.assertTrue(session.awaitCompletion(0, TimeUnit.MILLISECONDS));
-    Assert.assertEquals((int) session.snapshotCoverage().getRespondedByStage().get(1), 2);
+    assertThat(session.awaitCompletion(0, TimeUnit.MILLISECONDS)).isTrue();
+    assertThat(session.snapshotCoverage().getRespondedByStage()).containsEntry(1, 2);
   }
 
   /// onError before submit_ack: ack callback receives the error (so the dispatcher's ack-await doesn't hang) and the
@@ -111,10 +113,11 @@ public class StreamingDispatchObserverTest {
     RuntimeException transport = new RuntimeException("transport fault");
     observer.onError(transport);
 
-    Assert.assertSame(ackError.get(), transport);
+    assertThat(ackError.get()).isSameAs(transport);
     // Latch should be drained by remaining-expected (4 since none reported before error).
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
-        "expected session to complete after stream error drained latch");
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS))
+        .as("expected session to complete after stream error drained latch")
+        .isTrue();
   }
 
   /// Cancel via the StreamingServerHandle interface writes a BrokerToServer.cancel onto the outbound stream.
@@ -134,8 +137,8 @@ public class StreamingDispatchObserverTest {
     ArgumentCaptor<Worker.BrokerToServer> captor = ArgumentCaptor.forClass(Worker.BrokerToServer.class);
     Mockito.verify(outbound).onNext(captor.capture());
     Worker.BrokerToServer sent = captor.getValue();
-    Assert.assertTrue(sent.hasCancel());
-    Assert.assertEquals(sent.getCancel().getRequestId(), 42L);
+    assertThat(sent.hasCancel()).isTrue();
+    assertThat(sent.getCancel().getRequestId()).isEqualTo(42L);
   }
 
   /// STATUS_ERROR ack followed by ServerDone with no opchains: the DONE handler must drain the remaining expected count
@@ -159,15 +162,16 @@ public class StreamingDispatchObserverTest {
     Worker.QueryResponse errorResponse =
         Worker.QueryResponse.newBuilder().putMetadata("STATUS_ERROR", "submit failed").build();
     observer.onNext(Worker.ServerToBroker.newBuilder().setSubmitAck(errorResponse).build());
-    Assert.assertEquals(ackResponse.get(), errorResponse);
-    Assert.assertNull(ackError.get(), "STATUS_ERROR ack is not a transport error; ackError must be null");
+    assertThat(ackResponse.get()).isEqualTo(errorResponse);
+    assertThat(ackError.get()).as("STATUS_ERROR ack is not a transport error; ackError must be null").isNull();
 
     // Server sends DONE without any OpChainCompletes — 2 latch counts still outstanding
     observer.onNext(Worker.ServerToBroker.newBuilder().setDone(Worker.ServerDone.getDefaultInstance()).build());
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
-        "awaitCompletion must return promptly after DONE drains remaining latch count");
-    Assert.assertEquals(session.getOutstandingCount(), 0L);
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS))
+        .as("awaitCompletion must return promptly after DONE drains remaining latch count")
+        .isTrue();
+    assertThat(session.getOutstandingCount()).isEqualTo(0L);
   }
 
   /// Partial reports + DONE (not onError): server reports 1 of 3 opchains then sends DONE early. The DONE handler must
@@ -189,9 +193,10 @@ public class StreamingDispatchObserverTest {
     // Server sends DONE early — 2 still owed
     observer.onNext(Worker.ServerToBroker.newBuilder().setDone(Worker.ServerDone.getDefaultInstance()).build());
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
-        "awaitCompletion must return after DONE drains remaining 2 counts");
-    Assert.assertEquals(session.getOutstandingCount(), 0L);
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS))
+        .as("awaitCompletion must return after DONE drains remaining 2 counts")
+        .isTrue();
+    assertThat(session.getOutstandingCount()).isEqualTo(0L);
   }
 
   /// Partial reports + onError: the latch is drained by exactly remaining-expected, not the full per-server count
@@ -213,8 +218,8 @@ public class StreamingDispatchObserverTest {
     // 3 of 5 still owed; stream errors.
     observer.onError(new RuntimeException("died"));
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS));
-    Assert.assertEquals(session.getOutstandingCount(), 0L);
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS)).isTrue();
+    assertThat(session.getOutstandingCount()).isEqualTo(0L);
   }
 
   /// DONE with remaining > 0 followed by onError: the onError must not double-drain the latch. The DONE handler
@@ -242,15 +247,16 @@ public class StreamingDispatchObserverTest {
     observer2.onNext(Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 1, 1)).build());
     observer2.onNext(Worker.ServerToBroker.newBuilder().setDone(Worker.ServerDone.getDefaultInstance()).build());
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
-        "session should complete after both servers report");
-    Assert.assertEquals(session.getOutstandingCount(), 0L);
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS))
+        .as("session should complete after both servers report")
+        .isTrue();
+    assertThat(session.getOutstandingCount()).isEqualTo(0L);
 
     // Now simulate a late onError on observer (stream reset after DONE was already processed).
     // Outstanding count is already 0; onError must not go negative (CountDownLatch clamps to 0, but we verify
     // getOutstandingCount remains 0 and no exception is thrown).
     observer.onError(new RuntimeException("stream reset after done"));
-    Assert.assertEquals(session.getOutstandingCount(), 0L, "double-drain guard: onError after DONE must be no-op");
+    assertThat(session.getOutstandingCount()).as("double-drain guard: onError after DONE must be no-op").isEqualTo(0L);
   }
 
   /// onCompleted fires after a clean DONE (remaining == 0): unregisterStream is idempotent, no exception.
@@ -268,12 +274,12 @@ public class StreamingDispatchObserverTest {
     observer.onNext(Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 1, 1)).build());
     observer.onNext(Worker.ServerToBroker.newBuilder().setDone(Worker.ServerDone.getDefaultInstance()).build());
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS));
-    Assert.assertEquals(session.getOutstandingCount(), 0L);
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS)).isTrue();
+    assertThat(session.getOutstandingCount()).isEqualTo(0L);
 
     // gRPC calls onCompleted after DONE; must not throw or change state.
     observer.onCompleted();
-    Assert.assertEquals(session.getOutstandingCount(), 0L);
+    assertThat(session.getOutstandingCount()).isEqualTo(0L);
   }
 
   /// A misbehaving server sending more OpChainCompletes than expected must not over-drain the session's global
@@ -293,13 +299,16 @@ public class StreamingDispatchObserverTest {
     // Buggy extra report — must be dropped, not forwarded to the session.
     observer.onNext(Worker.ServerToBroker.newBuilder().setOpchain(buildOpChainComplete(1, 1, 7)).build());
 
-    Assert.assertEquals(session.getOutstandingCount(), 1,
-        "the extra OpChainComplete must not count down the other server's slot");
-    Assert.assertFalse(session.awaitCompletion(10, TimeUnit.MILLISECONDS),
-        "session must keep waiting for the other server");
+    assertThat(session.getOutstandingCount())
+        .as("the extra OpChainComplete must not count down the other server's slot")
+        .isEqualTo(1);
+    assertThat(session.awaitCompletion(10, TimeUnit.MILLISECONDS))
+        .as("session must keep waiting for the other server")
+        .isFalse();
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
-    Assert.assertEquals((int) coverage.getRespondedByStage().get(1), 1,
-        "only the expected report should be recorded");
+    assertThat(coverage.getRespondedByStage())
+        .as("only the expected report should be recorded")
+        .containsEntry(1, 1);
   }
 
   /// onError must be idempotent. gRPC guarantees at most one terminal callback per stream, but
@@ -322,11 +331,13 @@ public class StreamingDispatchObserverTest {
     observer.onError(new RuntimeException("submit send failed"));
     observer.onError(new RuntimeException("grpc-initiated error for the same call"));
 
-    Assert.assertEquals(ackCallbacks.get(), 1, "the ack callback must fire exactly once");
-    Assert.assertEquals(session.getOutstandingCount(), 1,
-        "the second onError must not drain the other server's slot");
-    Assert.assertFalse(session.awaitCompletion(10, TimeUnit.MILLISECONDS),
-        "session must keep waiting for the other server");
+    assertThat(ackCallbacks).as("the ack callback must fire exactly once").hasValue(1);
+    assertThat(session.getOutstandingCount())
+        .as("the second onError must not drain the other server's slot")
+        .isEqualTo(1);
+    assertThat(session.awaitCompletion(10, TimeUnit.MILLISECONDS))
+        .as("session must keep waiting for the other server")
+        .isFalse();
   }
 
   // ---- helpers ----

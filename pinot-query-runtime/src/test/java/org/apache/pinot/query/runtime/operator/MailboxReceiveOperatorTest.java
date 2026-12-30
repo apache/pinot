@@ -53,6 +53,7 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.INT;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.eq;
@@ -61,10 +62,6 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
 
 
 public class MailboxReceiveOperatorTest {
@@ -121,10 +118,9 @@ public class MailboxReceiveOperatorTest {
     try (MailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON,
         System.currentTimeMillis() + 100L)) {
       MseBlock block = operator.nextBlock();
-      assertTrue(block.isError());
+      assertThat(block.isError()).isTrue();
       Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) block).getErrorMessages();
-      assertTrue(errorMessages.containsKey(QueryErrorCode.EXECUTION_TIMEOUT),
-          "Error messages " + errorMessages + " should contain " + QueryErrorCode.EXECUTION_TIMEOUT);
+      assertThat(errorMessages).containsKey(QueryErrorCode.EXECUTION_TIMEOUT);
     }
   }
 
@@ -133,7 +129,7 @@ public class MailboxReceiveOperatorTest {
     when(_mailboxService.getReceivingMailbox(eq(MAILBOX_ID_1))).thenReturn(_mailbox1);
     when(_mailbox1.poll()).thenReturn(OperatorTestUtil.eosWithEmptyStats());
     try (MailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON)) {
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
     }
   }
 
@@ -145,9 +141,8 @@ public class MailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     try (MailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON)) {
       List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-      assertEquals(resultRows.size(), 1);
-      assertEquals(resultRows.get(0), row);
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(resultRows).containsExactly(row);
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
     }
   }
 
@@ -160,8 +155,9 @@ public class MailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     try (MailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON)) {
       drain(operator);
-      assertEquals(operator.copyStatMaps().getInt(BaseMailboxReceiveOperator.StatKey.NON_ACTIVE_WORKERS), 0,
-          "expected receiving a row to keep this worker out of the idle count");
+      assertThat(operator.copyStatMaps().getInt(BaseMailboxReceiveOperator.StatKey.NON_ACTIVE_WORKERS))
+          .as("expected receiving a row to keep this worker out of the idle count")
+          .isEqualTo(0);
     }
   }
 
@@ -174,8 +170,9 @@ public class MailboxReceiveOperatorTest {
       // Collected more than once, as the runtime does, so a derivation moved onto the shared stat map would show up
       // here as a doubled count.
       operator.copyStatMaps();
-      assertEquals(operator.copyStatMaps().getInt(BaseMailboxReceiveOperator.StatKey.NON_ACTIVE_WORKERS), 1,
-          "expected a worker that received no row to be counted as idle");
+      assertThat(operator.copyStatMaps().getInt(BaseMailboxReceiveOperator.StatKey.NON_ACTIVE_WORKERS))
+          .as("expected a worker that received no row to be counted as idle")
+          .isEqualTo(1);
     }
   }
 
@@ -193,8 +190,8 @@ public class MailboxReceiveOperatorTest {
     when(_mailbox1.poll()).thenReturn(OperatorTestUtil.errorWithStats(new RuntimeException(errorMessage), List.of()));
     try (MailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON)) {
       MseBlock block = operator.nextBlock();
-      assertTrue(block.isError());
-      assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN).contains(errorMessage));
+      assertThat(block.isError()).isTrue();
+      assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN)).contains(errorMessage);
     }
   }
 
@@ -208,9 +205,8 @@ public class MailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     try (MailboxReceiveOperator operator = getOperator(_stageMetadataBoth, RelDistribution.Type.HASH_DISTRIBUTED)) {
       List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-      assertEquals(resultRows.size(), 1);
-      assertEquals(resultRows.get(0), row);
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(resultRows).containsExactly(row);
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
     }
   }
 
@@ -227,12 +223,12 @@ public class MailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     try (MailboxReceiveOperator operator = getOperator(_stageMetadataBoth, RelDistribution.Type.HASH_DISTRIBUTED)) {
       // Receive first block from server1
-      assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0), row1);
+      assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0)).isEqualTo(row1);
       // Receive second block from server2
-      assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0), row2);
+      assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0)).isEqualTo(row2);
       // Receive third block from server1
-      assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0), row3);
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0)).isEqualTo(row3);
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
     }
   }
 
@@ -247,8 +243,8 @@ public class MailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     try (MailboxReceiveOperator operator = getOperator(_stageMetadataBoth, RelDistribution.Type.HASH_DISTRIBUTED)) {
       MseBlock block = operator.nextBlock();
-      assertTrue(block.isError());
-      assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN).contains(errorMessage));
+      assertThat(block.isError()).isTrue();
+      assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN)).contains(errorMessage);
     }
   }
 
@@ -262,16 +258,16 @@ public class MailboxReceiveOperatorTest {
     when(_mailboxService.getReceivingMailbox(eq(MAILBOX_ID_1))).thenReturn(mailbox);
     MailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON);
     mailbox.offer(ErrorMseBlock.fromException(new RuntimeException("TEST ERROR")), List.of(), 1000L);
-    assertTrue(operator.nextBlock().isError());
+    assertThat(operator.nextBlock().isError()).isTrue();
     operator.cancel(new RuntimeException("TEST ERROR"));
     operator.close();
 
     ReferenceQueue<MailboxReceiveOperator> queue = new ReferenceQueue<>();
     WeakReference<MailboxReceiveOperator> operatorRef = new WeakReference<>(operator, queue);
     operator = null;
-    assertTrue(awaitCleared(operatorRef, queue), "the mailbox must not keep the closed operator reachable");
+    assertThat(awaitCleared(operatorRef, queue)).as("the mailbox must not keep the closed operator reachable").isTrue();
     // The mailbox is the retention path under test, so it has to stay strongly reachable until this point.
-    assertEquals(mailbox.getId(), MAILBOX_ID_1);
+    assertThat(mailbox.getId()).isEqualTo(MAILBOX_ID_1);
   }
 
   /// A mailbox whose sender has not finished stays in the service's cache after the operator is done with it, so that
@@ -288,14 +284,14 @@ public class MailboxReceiveOperatorTest {
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
       operator = getOperator(_stageMetadataBoth, RelDistribution.Type.HASH_DISTRIBUTED);
     }
-    assertNotNull(mailbox1.getReceiveOperatorThreadContext());
-    assertNotNull(mailbox2.getReceiveOperatorThreadContext());
+    assertThat(mailbox1.getReceiveOperatorThreadContext()).isNotNull();
+    assertThat(mailbox2.getReceiveOperatorThreadContext()).isNotNull();
 
     // Closed before the senders send anything, like a receive operator whose data another runtime reads
     operator.close();
 
-    assertNull(mailbox1.getReceiveOperatorThreadContext());
-    assertNull(mailbox2.getReceiveOperatorThreadContext());
+    assertThat(mailbox1.getReceiveOperatorThreadContext()).isNull();
+    assertThat(mailbox2.getReceiveOperatorThreadContext()).isNull();
     verify(_mailboxService, never()).releaseReceivingMailbox(any());
   }
 
@@ -314,12 +310,12 @@ public class MailboxReceiveOperatorTest {
     mailbox2.offer(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{1, 1}), List.of(), 1000L);
     mailbox2.offer(SuccessMseBlock.INSTANCE, List.of(), 1000L);
 
-    assertTrue(operator.nextBlock().isError());
+    assertThat(operator.nextBlock().isError()).isTrue();
     operator.cancel(new RuntimeException("TEST ERROR"));
     operator.close();
 
-    assertNull(mailbox1.getReceiveOperatorThreadContext());
-    assertNull(mailbox2.getReceiveOperatorThreadContext());
+    assertThat(mailbox1.getReceiveOperatorThreadContext()).isNull();
+    assertThat(mailbox2.getReceiveOperatorThreadContext()).isNull();
     verify(_mailboxService, atLeastOnce()).releaseReceivingMailbox(mailbox1);
     verify(_mailboxService, atLeastOnce()).releaseReceivingMailbox(mailbox2);
   }
@@ -354,11 +350,11 @@ public class MailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     try (MailboxReceiveOperator operator = getOperator(_stageMetadataBoth, RelDistribution.Type.HASH_DISTRIBUTED)) {
       // Receive first block from server1
-      assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0), row1);
+      assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0)).isEqualTo(row1);
       // at this point operator received a signal to early terminate
       operator.earlyTerminate();
       // Receive next block should be EOS even if upstream keep sending normal block.
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
       // Assure that early terminate signal goes into each mailbox
       verify(_mailbox1).earlyTerminate();
       verify(_mailbox2).earlyTerminate();
@@ -392,7 +388,7 @@ public class MailboxReceiveOperatorTest {
 
       MultiStageQueryStats stats = operator.calculateStats();
       MultiStageQueryStats.StageStats.Closed upstreamStats = stats.getUpstreamStageStats(1);
-      assertNull(upstreamStats, "Upstream stats should be null in case of error merging stats");
+      assertThat(upstreamStats).as("Upstream stats should be null in case of error merging stats").isNull();
     }
   }
 

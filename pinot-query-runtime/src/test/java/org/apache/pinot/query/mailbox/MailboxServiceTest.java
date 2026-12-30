@@ -20,7 +20,6 @@ package org.apache.pinot.query.mailbox;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,10 +45,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeTest;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class MailboxServiceTest {
@@ -102,21 +98,19 @@ public class MailboxServiceTest {
     receivingMailbox.registeredReader(() -> {
     });
     for (int i = 0; i < ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - 1; i++) {
-      assertEquals(receivingMailbox.getNumPendingBlocks(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - i - 1);
-      List<Object[]> rows = getRows(receivingMailbox);
-      assertEquals(rows.size(), 1);
-      assertEquals(rows.get(0), new Object[]{Integer.toString(i)});
+      assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - i - 1);
+      assertThat(getRows(receivingMailbox)).containsExactly(new Object[]{Integer.toString(i)});
     }
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     ReceivingMailbox.MseBlockWithStats block = receivingMailbox.poll();
-    assertNotNull(block);
-    assertTrue(block.getBlock().isSuccess());
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(block).isNotNull();
+    assertThat(block.getBlock().isSuccess()).isTrue();
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
 
     // Following calls to poll() should return the same eos block
     block = receivingMailbox.poll();
-    assertNotNull(block);
-    assertTrue(block.getBlock().isSuccess());
+    assertThat(block).isNotNull();
+    assertThat(block.getBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -127,8 +121,8 @@ public class MailboxServiceTest {
     ReceivingMailbox receivingMailbox = _mailboxService1.getReceivingMailbox(mailboxId);
     AtomicInteger numCallbacks = new AtomicInteger();
     receivingMailbox.registeredReader(numCallbacks::getAndIncrement);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
-    assertNull(receivingMailbox.poll());
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
+    assertThat(receivingMailbox.poll()).isNull();
 
     // Sends are non-blocking as long as channel capacity is not breached
     SendingMailbox sendingMailbox =
@@ -138,19 +132,17 @@ public class MailboxServiceTest {
     }
     sendingMailbox.send(SuccessMseBlock.INSTANCE, MultiStageQueryStats.emptyStats(SENDER_STAGE_ID).serialize());
 
-    assertEquals(numCallbacks.get(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS);
+    assertThat(numCallbacks).hasValue(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS);
 
     for (int i = 0; i < ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - 1; i++) {
-      assertEquals(receivingMailbox.getNumPendingBlocks(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - i - 1);
-      List<Object[]> rows = getRows(receivingMailbox);
-      assertEquals(rows.size(), 1);
-      assertEquals(rows.get(0), new Object[]{Integer.toString(i)});
+      assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - i - 1);
+      assertThat(getRows(receivingMailbox)).containsExactly(new Object[]{Integer.toString(i)});
     }
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isEos());
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(block).isNotNull();
+    assertThat(block.isEos()).isTrue();
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -166,19 +158,19 @@ public class MailboxServiceTest {
     // Send one data block and then cancel
     sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"0"}));
     sendingMailbox.cancel(new Exception("TEST ERROR"));
-    assertEquals(numCallbacks.get(), 2);
+    assertThat(numCallbacks).hasValue(2);
 
     // Data blocks will be cleaned up
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
 
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 2);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(2);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -193,19 +185,19 @@ public class MailboxServiceTest {
 
     // Directly cancel
     sendingMailbox.cancel(new Exception("TEST ERROR"));
-    assertEquals(numCallbacks.get(), 1);
+    assertThat(numCallbacks).hasValue(1);
 
     // Data blocks will be cleaned up
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
 
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 1);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(1);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -221,19 +213,19 @@ public class MailboxServiceTest {
     // Send one data block and then cancel
     sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"0"}));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 2);
+    assertThat(numCallbacks).hasValue(2);
 
     // Data blocks will be cleaned up
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
 
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 2);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(2);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -253,20 +245,20 @@ public class MailboxServiceTest {
     sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"1"}));
 
     // Mailbox should be terminated due to timeout
-    assertTrue(sendingMailbox.isTerminated());
+    assertThat(sendingMailbox.isTerminated()).isTrue();
 
     // Data blocks will be cleaned up
-    assertEquals(numCallbacks.get(), 2);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(2);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
 
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 2);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(2);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -289,20 +281,20 @@ public class MailboxServiceTest {
     sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{Integer.toString(1)}));
 
     // Mailbox should be terminated due to timeout
-    assertTrue(sendingMailbox.isTerminated());
+    assertThat(sendingMailbox.isTerminated()).isTrue();
 
     // Data blocks will be cleaned up
-    assertEquals(numCallbacks.get(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS + 1);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS + 1);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
 
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS + 1);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS + 1);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -320,16 +312,16 @@ public class MailboxServiceTest {
     // receiving-side early terminates after pulling the first block
     MseBlock block = readBlock(receivingMailbox);
     receivingMailbox.earlyTerminate();
-    assertNotNull(block);
-    assertTrue(block.isData());
-    assertEquals(((MseBlock.Data) block).getNumRows(), 1);
+    assertThat(block).isNotNull();
+    assertThat(block.isData()).isTrue();
+    assertThat(((MseBlock.Data) block).getNumRows()).isEqualTo(1);
     // send another block b/c it doesn't guarantee the next block must be EOS
     sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"0"}));
     // send a metadata block
     sendingMailbox.send(SuccessMseBlock.INSTANCE, MultiStageQueryStats.emptyStats(SENDER_STAGE_ID).serialize());
 
     // sending side should early terminate
-    assertTrue(sendingMailbox.isEarlyTerminated());
+    assertThat(sendingMailbox.isEarlyTerminated()).isTrue();
   }
 
   @Test
@@ -354,19 +346,17 @@ public class MailboxServiceTest {
         10000L, "Failed to deliver mails");
 
     for (int i = 0; i < ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS; i++) {
-      assertEquals(receivingMailbox.getNumPendingBlocks(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - i);
-      List<Object[]> rows = getRows(receivingMailbox);
-      assertEquals(rows.size(), 1);
-      assertEquals(rows.get(0), new Object[]{Integer.toString(i)});
+      assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - i);
+      assertThat(getRows(receivingMailbox)).containsExactly(new Object[]{Integer.toString(i)});
     }
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     // EOS is not included in the pending data block count and may arrive later.
     TestUtils.waitForCondition(aVoid -> {
       MseBlock block = readBlock(receivingMailbox);
       if (block == null) {
         return false;
       }
-      assertTrue(block.isSuccess());
+      assertThat(block.isSuccess()).isTrue();
       return true;
     }, 10000L, "Failed to deliver EOS");
   }
@@ -383,8 +373,8 @@ public class MailboxServiceTest {
       numCallbacks.getAndIncrement();
       receiveMailLatch.countDown();
     });
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
-    assertNull(receivingMailbox.poll());
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
+    assertThat(receivingMailbox.poll()).isNull();
 
     // Sends are non-blocking as long as channel capacity is not breached
     SendingMailbox sendingMailbox =
@@ -395,20 +385,20 @@ public class MailboxServiceTest {
     sendingMailbox.send(SuccessMseBlock.INSTANCE, MultiStageQueryStats.emptyStats(SENDER_STAGE_ID).serialize());
 
     // Wait until all the mails are delivered
-    assertTrue(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS), "Timed out waiting for mailbox to receive");
-    assertEquals(numCallbacks.get(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS);
+    assertThat(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS))
+        .as("Timed out waiting for mailbox to receive")
+        .isTrue();
+    assertThat(numCallbacks).hasValue(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS);
 
     for (int i = 0; i < ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - 1; i++) {
-      assertEquals(receivingMailbox.getNumPendingBlocks(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - i - 1);
-      List<Object[]> rows = getRows(receivingMailbox);
-      assertEquals(rows.size(), 1);
-      assertEquals(rows.get(0), new Object[]{Integer.toString(i)});
+      assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS - i - 1);
+      assertThat(getRows(receivingMailbox)).containsExactly(new Object[]{Integer.toString(i)});
     }
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isSuccess());
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(block).isNotNull();
+    assertThat(block.isSuccess()).isTrue();
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -430,20 +420,22 @@ public class MailboxServiceTest {
     sendingMailbox.cancel(new Exception("TEST ERROR"));
 
     // Wait until all the mails are delivered
-    assertTrue(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS), "Timed out waiting for mailbox to receive");
-    assertEquals(numCallbacks.get(), 2);
+    assertThat(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS))
+        .as("Timed out waiting for mailbox to receive")
+        .isTrue();
+    assertThat(numCallbacks).hasValue(2);
 
     // Data blocks will be cleaned up
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
 
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 2);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(2);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -464,20 +456,22 @@ public class MailboxServiceTest {
     sendingMailbox.cancel(new Exception("TEST ERROR"));
 
     // Wait until cancellation is delivered
-    assertTrue(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS), "Timed out waiting for mailbox to receive");
-    assertEquals(numCallbacks.get(), 1);
+    assertThat(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS))
+        .as("Timed out waiting for mailbox to receive")
+        .isTrue();
+    assertThat(numCallbacks).hasValue(1);
 
     // Data blocks will be cleaned up
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
 
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 1);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(1);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -496,21 +490,23 @@ public class MailboxServiceTest {
 
     // Send one data block and then cancel
     sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"0"}));
-    assertTrue(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS), "Timed out waiting for mailbox to receive");
+    assertThat(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS))
+        .as("Timed out waiting for mailbox to receive")
+        .isTrue();
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 2);
+    assertThat(numCallbacks).hasValue(2);
 
     // Data blocks will be cleaned up
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
 
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 2);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(2);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -531,14 +527,16 @@ public class MailboxServiceTest {
     // Send one data block, receiver will time out after deadline
     sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"0"}));
     Thread.sleep(deadlineMs - System.currentTimeMillis() + 10);
-    assertTrue(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS), "Timed out waiting for mailbox to receive");
-    assertEquals(numCallbacks.get(), 2);
+    assertThat(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS))
+        .as("Timed out waiting for mailbox to receive")
+        .isTrue();
+    assertThat(numCallbacks).hasValue(2);
 
     // Data blocks will be cleaned up
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
 
     // Sender side should be terminated after receiver side times out and closes the connection
     TestUtils.waitForCondition(aVoid -> sendingMailbox.isTerminated(), 1000L, "Failed to terminate sender");
@@ -546,8 +544,8 @@ public class MailboxServiceTest {
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), 2);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(2);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -581,23 +579,25 @@ public class MailboxServiceTest {
     // Next send will be blocked on the receiver side and cause exception after timeout
     // We need to send a data block, given we don't block on EOS
     sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"0"}));
-    assertTrue(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS), "Timed out waiting for mailbox to receive");
-    assertEquals(numCallbacks.get(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS + 1);
+    assertThat(receiveMailLatch.await(10000, TimeUnit.MILLISECONDS))
+        .as("Timed out waiting for mailbox to receive")
+        .isTrue();
+    assertThat(numCallbacks).hasValue(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS + 1);
 
     // Data blocks will be cleaned up
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
     MseBlock block = readBlock(receivingMailbox);
-    assertNotNull(block);
-    assertTrue(block.isError());
+    assertThat(block).isNotNull();
+    assertThat(block.isError()).isTrue();
     // The error must come from the buffer-full timeout on the receiver side, not from the deadline cancelling the
     // stream before the overflowing block is parked, which reports INTERNAL instead
-    assertEquals(((ErrorMseBlock) block).getErrorMessages().keySet(), Set.of(QueryErrorCode.EXECUTION_TIMEOUT));
+    assertThat(((ErrorMseBlock) block).getErrorMessages()).containsOnlyKeys(QueryErrorCode.EXECUTION_TIMEOUT);
 
     // Cancel is idempotent for both sending and receiving mailbox, so safe to call multiple times
     sendingMailbox.cancel(new Exception("TEST ERROR"));
     receivingMailbox.cancel();
-    assertEquals(numCallbacks.get(), ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS + 1);
-    assertEquals(receivingMailbox.getNumPendingBlocks(), 0);
+    assertThat(numCallbacks).hasValue(ReceivingMailbox.DEFAULT_MAX_PENDING_BLOCKS + 1);
+    assertThat(receivingMailbox.getNumPendingBlocks()).isEqualTo(0);
   }
 
   @Test
@@ -636,8 +636,8 @@ public class MailboxServiceTest {
 
   private static List<Object[]> getRows(ReceivingMailbox receivingMailbox) {
     ReceivingMailbox.MseBlockWithStats block = receivingMailbox.poll();
-    assertNotNull(block);
-    assertTrue(block.getBlock().isData());
+    assertThat(block).isNotNull();
+    assertThat(block.getBlock().isData()).isTrue();
     return ((MseBlock.Data) block.getBlock()).asRowHeap().getRows();
   }
 

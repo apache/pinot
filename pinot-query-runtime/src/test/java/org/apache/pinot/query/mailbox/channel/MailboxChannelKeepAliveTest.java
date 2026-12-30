@@ -47,10 +47,7 @@ import org.apache.pinot.query.grpc.GrpcKeepAliveConfig;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Proves that a mailbox channel notices a peer that stops answering *without* closing its socket, which is the
@@ -94,21 +91,24 @@ public class MailboxChannelKeepAliveTest {
         // connections. Accepting happens before a single HTTP/2 byte is relayed, so black-holing on that signal can
         // strand the RPC before it ever starts — and with `withoutCalls` off, a channel with no active call is
         // never pinged, so the test would fail with keep-alive working perfectly.
-        assertTrue(silentPeer.awaitStreams(30_000), "streams did not reach the peer");
+        assertThat(silentPeer.awaitStreams(30_000)).as("streams did not reach the peer").isTrue();
 
         relay.blackHole();
 
-        assertTrue(withKeepAlive.await(DETECTION_BUDGET_MS),
-            "keep-alive channel never failed: a silent peer must not be able to park a mailbox send forever");
+        assertThat(withKeepAlive.await(DETECTION_BUDGET_MS))
+            .as("keep-alive channel never failed: a silent peer must not be able to park a mailbox send forever")
+            .isTrue();
         Throwable error = withKeepAlive._error.get();
-        assertNotNull(error);
-        assertEquals(Status.fromThrowable(error).getCode(), Status.Code.UNAVAILABLE,
-            "expected the transport to be declared dead, got: " + error);
+        assertThat(error).isNotNull();
+        assertThat(Status.fromThrowable(error).getCode())
+            .as("expected the transport to be declared dead, got: " + error)
+            .isEqualTo(Status.Code.UNAVAILABLE);
 
         // Same black hole, same elapsed time, keep-alive off: still believed healthy. This is the state the
         // production default used to leave every mailbox channel in.
-        assertNull(withoutKeepAlive._error.get(),
-            "channel without keep-alive should still believe the dead peer is healthy");
+        assertThat(withoutKeepAlive._error.get())
+            .as("channel without keep-alive should still believe the dead peer is healthy")
+            .isNull();
       } finally {
         keepAliveChannel.shutdownNow();
         noKeepAliveChannel.shutdownNow();

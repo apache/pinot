@@ -28,7 +28,7 @@ import org.apache.pinot.query.runtime.operator.groupby.GroupIdGenerator.GroupKey
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.query.runtime.operator.groupby.GroupIdGenerator.INVALID_ID;
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class MultiKeysGroupIdGeneratorTest {
@@ -43,21 +43,22 @@ public class MultiKeysGroupIdGeneratorTest {
     // The caller reuses the same array for all the rows
     Object[] key = new Object[NUM_KEY_COLUMNS];
 
-    assertEquals(getGroupId(generator, key, "a", 1, 10L), 0);
-    assertEquals(getGroupId(generator, key, "b", 2, 20L), 1);
+    assertThat(getGroupId(generator, key, "a", 1, 10L)).isEqualTo(0);
+    assertThat(getGroupId(generator, key, "b", 2, 20L)).isEqualTo(1);
     // Same keys should map to the same group ids
-    assertEquals(getGroupId(generator, key, "a", 1, 10L), 0);
-    assertEquals(getGroupId(generator, key, "b", 2, 20L), 1);
+    assertThat(getGroupId(generator, key, "a", 1, 10L)).isEqualTo(0);
+    assertThat(getGroupId(generator, key, "b", 2, 20L)).isEqualTo(1);
     // Keys sharing a prefix with an existing group should get new group ids
-    assertEquals(getGroupId(generator, key, "a", 1, 20L), 2);
-    assertEquals(getGroupId(generator, key, "a", 2, 10L), 3);
-    assertEquals(generator.getNumGroups(), 4);
+    assertThat(getGroupId(generator, key, "a", 1, 20L)).isEqualTo(2);
+    assertThat(getGroupId(generator, key, "a", 2, 10L)).isEqualTo(3);
+    assertThat(generator.getNumGroups()).isEqualTo(4);
 
-    assertEquals(getGroupKeys(generator), Map.of(
-        0, Arrays.asList("a", 1, 10L, null),
-        1, Arrays.asList("b", 2, 20L, null),
-        2, Arrays.asList("a", 1, 20L, null),
-        3, Arrays.asList("a", 2, 10L, null)));
+    assertThat(getGroupKeys(generator))
+        .isEqualTo(Map.of(
+            0, Arrays.asList("a", 1, 10L, null),
+            1, Arrays.asList("b", 2, 20L, null),
+            2, Arrays.asList("a", 1, 20L, null),
+            3, Arrays.asList("a", 2, 10L, null)));
   }
 
   @Test
@@ -65,16 +66,17 @@ public class MultiKeysGroupIdGeneratorTest {
     GroupIdGenerator generator = new MultiKeysGroupIdGenerator(KEY_TYPES, NUM_KEY_COLUMNS, 100, 10);
     Object[] key = new Object[NUM_KEY_COLUMNS];
 
-    assertEquals(getGroupId(generator, key, null, 1, 10L), 0);
-    assertEquals(getGroupId(generator, key, "a", null, 10L), 1);
-    assertEquals(getGroupId(generator, key, null, 1, 10L), 0);
-    assertEquals(getGroupId(generator, key, null, null, null), 2);
-    assertEquals(generator.getNumGroups(), 3);
+    assertThat(getGroupId(generator, key, null, 1, 10L)).isEqualTo(0);
+    assertThat(getGroupId(generator, key, "a", null, 10L)).isEqualTo(1);
+    assertThat(getGroupId(generator, key, null, 1, 10L)).isEqualTo(0);
+    assertThat(getGroupId(generator, key, null, null, null)).isEqualTo(2);
+    assertThat(generator.getNumGroups()).isEqualTo(3);
 
-    assertEquals(getGroupKeys(generator), Map.of(
-        0, Arrays.asList(null, 1, 10L, null),
-        1, Arrays.asList("a", null, 10L, null),
-        2, Arrays.asList(null, null, null, null)));
+    assertThat(getGroupKeys(generator))
+        .isEqualTo(Map.of(
+            0, Arrays.asList(null, 1, 10L, null),
+            1, Arrays.asList("a", null, 10L, null),
+            2, Arrays.asList(null, null, null, null)));
   }
 
   @Test
@@ -82,23 +84,22 @@ public class MultiKeysGroupIdGeneratorTest {
     GroupIdGenerator generator = new MultiKeysGroupIdGenerator(KEY_TYPES, NUM_KEY_COLUMNS, 2, 10);
     Object[] key = new Object[NUM_KEY_COLUMNS];
 
-    assertEquals(getGroupId(generator, key, "a", 1, 10L), 0);
-    assertEquals(getGroupId(generator, key, "b", 2, 20L), 1);
+    assertThat(getGroupId(generator, key, "a", 1, 10L)).isEqualTo(0);
+    assertThat(getGroupId(generator, key, "b", 2, 20L)).isEqualTo(1);
 
     // Limit is reached, new keys should not be added
-    assertEquals(getGroupId(generator, key, "c", 3, 30L), INVALID_ID);
+    assertThat(getGroupId(generator, key, "c", 3, 30L)).isEqualTo(INVALID_ID);
     // The first key value is known, but the second one is not
-    assertEquals(getGroupId(generator, key, "a", 3, 30L), INVALID_ID);
+    assertThat(getGroupId(generator, key, "a", 3, 30L)).isEqualTo(INVALID_ID);
     // All the key values are known, but the combination is not an existing group
-    assertEquals(getGroupId(generator, key, "a", 2, 20L), INVALID_ID);
+    assertThat(getGroupId(generator, key, "a", 2, 20L)).isEqualTo(INVALID_ID);
     // Existing groups should still be resolved after the failed lookups
-    assertEquals(getGroupId(generator, key, "a", 1, 10L), 0);
-    assertEquals(getGroupId(generator, key, "b", 2, 20L), 1);
-    assertEquals(generator.getNumGroups(), 2);
+    assertThat(getGroupId(generator, key, "a", 1, 10L)).isEqualTo(0);
+    assertThat(getGroupId(generator, key, "b", 2, 20L)).isEqualTo(1);
+    assertThat(generator.getNumGroups()).isEqualTo(2);
 
-    assertEquals(getGroupKeys(generator), Map.of(
-        0, Arrays.asList("a", 1, 10L, null),
-        1, Arrays.asList("b", 2, 20L, null)));
+    assertThat(getGroupKeys(generator))
+        .isEqualTo(Map.of(0, Arrays.asList("a", 1, 10L, null), 1, Arrays.asList("b", 2, 20L, null)));
   }
 
   /// Every row creates a new group, which forces the map to grow while the keys are generated from the same reusable
@@ -110,18 +111,18 @@ public class MultiKeysGroupIdGeneratorTest {
     Object[] key = new Object[NUM_KEY_COLUMNS];
 
     for (int i = 0; i < numGroups; i++) {
-      assertEquals(getGroupId(generator, key, "k" + i, i, (long) i), i);
+      assertThat(getGroupId(generator, key, "k" + i, i, (long) i)).isEqualTo(i);
     }
     // Replay the same rows in reverse order
     for (int i = numGroups - 1; i >= 0; i--) {
-      assertEquals(getGroupId(generator, key, "k" + i, i, (long) i), i);
+      assertThat(getGroupId(generator, key, "k" + i, i, (long) i)).isEqualTo(i);
     }
-    assertEquals(generator.getNumGroups(), numGroups);
+    assertThat(generator.getNumGroups()).isEqualTo(numGroups);
 
     Map<Integer, List<Object>> groupKeys = getGroupKeys(generator);
-    assertEquals(groupKeys.size(), numGroups);
+    assertThat(groupKeys).hasSize(numGroups);
     for (int i = 0; i < numGroups; i++) {
-      assertEquals(groupKeys.get(i), Arrays.asList("k" + i, i, (long) i, null));
+      assertThat(groupKeys.get(i)).isEqualTo(Arrays.asList("k" + i, i, (long) i, null));
     }
   }
 

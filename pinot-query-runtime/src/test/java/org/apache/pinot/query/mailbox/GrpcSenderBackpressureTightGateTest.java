@@ -41,7 +41,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Pins the application-level back-pressure gate in [GrpcSendingMailbox#awaitReady]
@@ -205,9 +205,10 @@ public class GrpcSenderBackpressureTightGateTest {
     // burst before the first awaitReady park. If the application gate is silently
     // removed, the sender races to hundreds of thousands of sends and this fails.
     long allowedSendCount = polledCount * 50 + 10_000;
-    assertTrue(sendCount <= allowedSendCount,
-        "Sender ran away despite narrow transport, suggesting the application gate did not engage. "
-            + "sendCount=" + sendCount + " polledCount=" + polledCount + " allowed=" + allowedSendCount);
+    assertThat((long) sendCount)
+        .as("Sender ran away despite narrow transport, suggesting the application gate did not engage. "
+            + "sendCount=" + sendCount + " polledCount=" + polledCount + " allowed=" + allowedSendCount)
+        .isLessThanOrEqualTo(allowedSendCount);
   }
 
   private static void sleepQuiet(long ms) {

@@ -45,7 +45,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Runs queries over a table that is routed with optional segments, i.e. new segments the broker has not seen online
@@ -143,7 +143,7 @@ public class OptionalSegmentsQueryRunnerTest extends QueryRunnerTestBase {
     ResultTable resultTable = queryRunner(
         "SET usePhysicalOptimizer=" + usePhysicalOptimizer + "; SELECT COUNT(*) FROM " + TABLE_NAME, false)
         .getResultTable();
-    assertEquals(resultTable.getRows().get(0)[0], 2L * NUM_ROWS_PER_SEGMENT);
+    assertThat(resultTable.getRows().get(0)[0]).isEqualTo(2L * NUM_ROWS_PER_SEGMENT);
   }
 
   @Test
@@ -151,7 +151,7 @@ public class OptionalSegmentsQueryRunnerTest extends QueryRunnerTestBase {
     ResultTable resultTable = queryRunner("SELECT COUNT(*) FROM " + TABLE_NAME
         + " /*+ tableOptions(partition_function='hashcode', partition_key='col1', partition_size='1') */", false)
         .getResultTable();
-    assertEquals(resultTable.getRows().get(0)[0], 2L * NUM_ROWS_PER_SEGMENT);
+    assertThat(resultTable.getRows().get(0)[0]).isEqualTo(2L * NUM_ROWS_PER_SEGMENT);
   }
 
   @Test
@@ -160,6 +160,6 @@ public class OptionalSegmentsQueryRunnerTest extends QueryRunnerTestBase {
         "SELECT /*+ joinOptions(left_distribution_type='local', right_distribution_type='local') */ COUNT(*) FROM "
             + TABLE_NAME + " JOIN " + NEW_TABLE_NAME + " /*+ tableOptions(is_replicated='true') */ ON " + TABLE_NAME
             + ".col1 = " + NEW_TABLE_NAME + ".col1", false).getResultTable();
-    assertEquals(resultTable.getRows().get(0)[0], 0L);
+    assertThat(resultTable.getRows().get(0)[0]).isEqualTo(0L);
   }
 }

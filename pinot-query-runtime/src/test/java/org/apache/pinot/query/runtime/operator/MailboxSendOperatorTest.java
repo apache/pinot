@@ -44,13 +44,11 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
 
 
 public class MailboxSendOperatorTest {
@@ -90,7 +88,7 @@ public class MailboxSendOperatorTest {
     MseBlock block = getOperator().nextBlock();
 
     // Then:
-    assertSame(block, errorBlock, "expected error block to propagate");
+    assertThat(block).as("expected error block to propagate").isSameAs(errorBlock);
     verify(_exchange).send(eq(errorBlock), anyList());
   }
 
@@ -104,10 +102,10 @@ public class MailboxSendOperatorTest {
     MseBlock block = getOperator().nextBlock();
 
     // Then:
-    assertTrue(block.isError(), "expected error block to propagate");
+    assertThat(block.isError()).as("expected error block to propagate").isTrue();
     ArgumentCaptor<MseBlock.Eos> captor = ArgumentCaptor.forClass(MseBlock.Eos.class);
     verify(_exchange).send(captor.capture(), anyList());
-    assertTrue(captor.getValue().isError(), "expected to send error block to exchange");
+    assertThat(captor.getValue().isError()).as("expected to send error block to exchange").isTrue();
   }
 
   @Test
@@ -121,10 +119,10 @@ public class MailboxSendOperatorTest {
     MseBlock block = getOperator().nextBlock();
 
     // Then:
-    assertSame(block, eosBlock, "expected EOS block to propagate");
+    assertThat(block).as("expected EOS block to propagate").isSameAs(eosBlock);
     ArgumentCaptor<MseBlock.Eos> captor = ArgumentCaptor.forClass(MseBlock.Eos.class);
     verify(_exchange).send(captor.capture(), anyList());
-    assertTrue(captor.getValue().isSuccess(), "expected to send EOS block to exchange");
+    assertThat(captor.getValue().isSuccess()).as("expected to send EOS block to exchange").isTrue();
   }
 
   @Test
@@ -140,27 +138,27 @@ public class MailboxSendOperatorTest {
     MailboxSendOperator mailboxSendOperator = getOperator();
     MseBlock block = mailboxSendOperator.nextBlock();
     // Then:
-    assertSame(block, dataBlock1, "expected first data block to propagate");
+    assertThat(block).as("expected first data block to propagate").isSameAs(dataBlock1);
 
     // When:
     block = mailboxSendOperator.nextBlock();
     // Then:
-    assertSame(block, dataBlock2, "expected second data block to propagate");
+    assertThat(block).as("expected second data block to propagate").isSameAs(dataBlock2);
 
     // When:
     block = mailboxSendOperator.nextBlock();
     // Then:
-    assertSame(block, eosBlock, "expected EOS block to propagate");
+    assertThat(block).as("expected EOS block to propagate").isSameAs(eosBlock);
 
     ArgumentCaptor<MseBlock.Data> dataCaptor = ArgumentCaptor.forClass(MseBlock.Data.class);
     verify(_exchange, times(2)).send(dataCaptor.capture());
     List<MseBlock.Data> blocks = dataCaptor.getAllValues();
-    assertSame(blocks.get(0), dataBlock1, "expected to send first data block to exchange on first call");
-    assertSame(blocks.get(1), dataBlock2, "expected to send second data block to exchange on second call");
+    assertThat(blocks.get(0)).as("expected to send first data block to exchange on first call").isSameAs(dataBlock1);
+    assertThat(blocks.get(1)).as("expected to send second data block to exchange on second call").isSameAs(dataBlock2);
 
     ArgumentCaptor<MseBlock.Eos> eosCaptor = ArgumentCaptor.forClass(MseBlock.Eos.class);
     verify(_exchange, times(1)).send(eosCaptor.capture(), anyList());
-    assertTrue(eosCaptor.getValue().isSuccess(), "expected to send EOS block to exchange");
+    assertThat(eosCaptor.getValue().isSuccess()).as("expected to send EOS block to exchange").isTrue();
   }
 
   @Test
@@ -207,15 +205,18 @@ public class MailboxSendOperatorTest {
     long wallTimeMs = (System.nanoTime() - startNs) / 1_000_000;
 
     // Then: the time the input spent is already part of what this operator reports when it hands its stats over.
-    assertTrue(reportedAtSendTime[0] > 0,
-        "expected the current block to be accounted before the stats are collected, got " + reportedAtSendTime[0]);
+    assertThat(reportedAtSendTime[0])
+        .as("expected the current block to be accounted before the stats are collected")
+        .isPositive();
     long total = operator.copyStatMaps().getLong(MailboxSendOperator.StatKey.EXECUTION_TIME_MS);
-    assertTrue(total >= reportedAtSendTime[0],
-        "total " + total + " must not be below what was already reported " + reportedAtSendTime[0]);
+    assertThat(total)
+        .as("total must not be below what was already reported")
+        .isGreaterThanOrEqualTo(reportedAtSendTime[0]);
     // What was accounted early must not be counted a second time when the call returns. An operator can never have
     // spent more than the call it was made from took, so double counting shows up as exceeding the wall time.
-    assertTrue(total <= wallTimeMs,
-        "total " + total + " exceeds the " + wallTimeMs + "ms the call actually took, so it was counted twice");
+    assertThat(total)
+        .as("total " + total + " exceeds the " + wallTimeMs + "ms the call actually took, so it was counted twice")
+        .isLessThanOrEqualTo(wallTimeMs);
   }
 
   @Test
@@ -230,9 +231,11 @@ public class MailboxSendOperatorTest {
 
     // Then: the per-worker view is this single worker, so the max is its own emitted rows and it is not idle
     StatMap<MailboxSendOperator.StatKey> statMap = operator.copyStatMaps();
-    assertEquals(statMap.getLong(MailboxSendOperator.StatKey.EMITTED_ROWS), 2L, "expected 2 emitted rows");
-    assertEquals(statMap.getLong(MailboxSendOperator.StatKey.MAX_EMITTED_ROWS), 2L, "expected max to be 2");
-    assertEquals(statMap.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS), 0, "expected no idle worker");
+    assertThat(statMap.getLong(MailboxSendOperator.StatKey.EMITTED_ROWS)).as("expected 2 emitted rows").isEqualTo(2L);
+    assertThat(statMap.getLong(MailboxSendOperator.StatKey.MAX_EMITTED_ROWS)).as("expected max to be 2").isEqualTo(2L);
+    assertThat(statMap.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS))
+        .as("expected no idle worker")
+        .isEqualTo(0);
   }
 
   /// A send operator is idle exactly when it sent no row, so a worker that sent nothing is counted however much
@@ -249,8 +252,10 @@ public class MailboxSendOperatorTest {
 
     // Then:
     StatMap<MailboxSendOperator.StatKey> statMap = operator.copyStatMaps();
-    assertEquals(statMap.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS), 1, "expected one idle worker");
-    assertEquals(statMap.getLong(MailboxSendOperator.StatKey.MAX_EMITTED_ROWS), 0L, "expected no max");
+    assertThat(statMap.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS))
+        .as("expected one idle worker")
+        .isEqualTo(1);
+    assertThat(statMap.getLong(MailboxSendOperator.StatKey.MAX_EMITTED_ROWS)).as("expected no max").isEqualTo(0L);
   }
 
   /// [MultiStageOperator#calculateStats()] runs more than once per opchain, so the derived stats must not
@@ -269,7 +274,7 @@ public class MailboxSendOperatorTest {
     StatMap<MailboxSendOperator.StatKey> statMap = operator.copyStatMaps();
 
     // Then: the worker is still counted exactly once
-    assertEquals(statMap.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS), 1, "expected counted once");
+    assertThat(statMap.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS)).as("expected counted once").isEqualTo(1);
   }
 
   /// Every stat is merged across the workers of the stage before being reported, which is where these stats stop
@@ -282,9 +287,15 @@ public class MailboxSendOperatorTest {
     stage.merge(workerStats(0));
 
     // Then:
-    assertEquals(stage.getLong(MailboxSendOperator.StatKey.EMITTED_ROWS), 105L, "expected rows to be summed");
-    assertEquals(stage.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS), 1, "expected 1 of 3 workers idle");
-    assertEquals(stage.getLong(MailboxSendOperator.StatKey.MAX_EMITTED_ROWS), 100L, "expected max across workers");
+    assertThat(stage.getLong(MailboxSendOperator.StatKey.EMITTED_ROWS))
+        .as("expected rows to be summed")
+        .isEqualTo(105L);
+    assertThat(stage.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS))
+        .as("expected 1 of 3 workers idle")
+        .isEqualTo(1);
+    assertThat(stage.getLong(MailboxSendOperator.StatKey.MAX_EMITTED_ROWS))
+        .as("expected max across workers")
+        .isEqualTo(100L);
   }
 
   /// The stage's clock time is derived by dividing the summed execution time by the parallelism, which assumes the
@@ -299,8 +310,9 @@ public class MailboxSendOperatorTest {
 
     slow.merge(fast);
 
-    assertEquals(slow.getLong(MailboxSendOperator.StatKey.MAX_CLOCK_TIME_MS), 500L,
-        "expected the slowest worker to win the merge, not the sum of the two");
+    assertThat(slow.getLong(MailboxSendOperator.StatKey.MAX_CLOCK_TIME_MS))
+        .as("expected the slowest worker to win the merge, not the sum of the two")
+        .isEqualTo(500L);
   }
 
   @Test
@@ -315,8 +327,12 @@ public class MailboxSendOperatorTest {
     stage.merge(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
 
     // Then:
-    assertEquals(stage.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS), 1, "expected one idle worker");
-    assertEquals(stage.getLong(MailboxSendOperator.StatKey.MAX_EMITTED_ROWS), 100L, "expected max across workers");
+    assertThat(stage.getInt(MailboxSendOperator.StatKey.NON_ACTIVE_WORKERS))
+        .as("expected one idle worker")
+        .isEqualTo(1);
+    assertThat(stage.getLong(MailboxSendOperator.StatKey.MAX_EMITTED_ROWS))
+        .as("expected max across workers")
+        .isEqualTo(100L);
   }
 
   /// Builds the stats a single worker sending `emittedRows` rows would report.

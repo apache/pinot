@@ -25,7 +25,7 @@ import org.apache.pinot.core.data.table.Key;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.*;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class LookupTableTest {
@@ -44,17 +44,20 @@ public class LookupTableTest {
   @Test(dataProvider = "lookupTableProvider")
   public void testEmptyTable(LookupTable table, String tableName) {
     // Empty table should have unique keys by default
-    assertTrue(table.isKeysUnique(), tableName + " should start with unique keys");
+    assertThat(table.isKeysUnique()).as(tableName + " should start with unique keys").isTrue();
 
     // Lookup on empty table should return null
-    assertNull(table.lookup(getTestKey(table, 1)), tableName + " lookup should return null for empty table");
+    assertThat(table.lookup(getTestKey(table, 1)))
+        .as(tableName + " lookup should return null for empty table")
+        .isNull();
 
     // ContainsKey on empty table should return false
-    assertFalse(table.containsKey(getTestKey(table, 1)),
-        tableName + " containsKey should return false for empty table");
+    assertThat(table.containsKey(getTestKey(table, 1)))
+        .as(tableName + " containsKey should return false for empty table")
+        .isFalse();
 
     // EntrySet should be empty
-    assertTrue(table.entrySet().isEmpty(), tableName + " entrySet should be empty");
+    assertThat(table.entrySet()).as(tableName + " entrySet should be empty").isEmpty();
 
     // Finish should work on empty table
     table.finish();
@@ -69,23 +72,27 @@ public class LookupTableTest {
     table.finish();
 
     // Should still be unique
-    assertTrue(table.isKeysUnique(), tableName + " should remain unique with single row");
+    assertThat(table.isKeysUnique()).as(tableName + " should remain unique with single row").isTrue();
 
     // Should contain the key
-    assertTrue(table.containsKey(key1), tableName + " should contain the added key");
+    assertThat(table.containsKey(key1)).as(tableName + " should contain the added key").isTrue();
 
     // Lookup should return the row directly (not as list)
     Object result = table.lookup(key1);
-    assertNotNull(result, tableName + " lookup should not return null");
-    assertTrue(result instanceof Object[], tableName + " lookup should return Object[] for unique keys");
-    assertEquals(result, row1, tableName + " lookup should return the exact row");
+    assertThat(result)
+        .as(tableName + " lookup should not return null")
+        .isNotNull()
+        .as(tableName + " lookup should return Object[] for unique keys")
+        .isInstanceOf(Object[].class)
+        .as(tableName + " lookup should return the exact row")
+        .isEqualTo(row1);
 
     // Should not contain other keys
-    assertFalse(table.containsKey(getTestKey(table, 2)), tableName + " should not contain non-added keys");
+    assertThat(table.containsKey(getTestKey(table, 2))).as(tableName + " should not contain non-added keys").isFalse();
 
     // EntrySet should have one entry
     Set<Map.Entry<Object, Object>> entries = table.entrySet();
-    assertEquals(entries.size(), 1, tableName + " entrySet should have exactly one entry");
+    assertThat(entries).as(tableName + " entrySet should have exactly one entry").hasSize(1);
   }
 
   @Test(dataProvider = "lookupTableProvider")
@@ -104,20 +111,20 @@ public class LookupTableTest {
     table.finish();
 
     // Should remain unique
-    assertTrue(table.isKeysUnique(), tableName + " should remain unique with multiple unique keys");
+    assertThat(table.isKeysUnique()).as(tableName + " should remain unique with multiple unique keys").isTrue();
 
     // Should contain all keys
-    assertTrue(table.containsKey(key1), tableName + " should contain key1");
-    assertTrue(table.containsKey(key2), tableName + " should contain key2");
-    assertTrue(table.containsKey(key3), tableName + " should contain key3");
+    assertThat(table.containsKey(key1)).as(tableName + " should contain key1").isTrue();
+    assertThat(table.containsKey(key2)).as(tableName + " should contain key2").isTrue();
+    assertThat(table.containsKey(key3)).as(tableName + " should contain key3").isTrue();
 
     // Lookups should return correct rows
-    assertEquals(table.lookup(key1), row1, tableName + " should return correct row for key1");
-    assertEquals(table.lookup(key2), row2, tableName + " should return correct row for key2");
-    assertEquals(table.lookup(key3), row3, tableName + " should return correct row for key3");
+    assertThat(table.lookup(key1)).as(tableName + " should return correct row for key1").isEqualTo(row1);
+    assertThat(table.lookup(key2)).as(tableName + " should return correct row for key2").isEqualTo(row2);
+    assertThat(table.lookup(key3)).as(tableName + " should return correct row for key3").isEqualTo(row3);
 
     // EntrySet should have three entries
-    assertEquals(table.entrySet().size(), 3, tableName + " entrySet should have three entries");
+    assertThat(table.entrySet()).as(tableName + " entrySet should have three entries").hasSize(3);
   }
 
   @Test(dataProvider = "lookupTableProvider")
@@ -134,28 +141,28 @@ public class LookupTableTest {
     table.finish();
 
     // Should no longer be unique
-    assertFalse(table.isKeysUnique(), tableName + " should not be unique with duplicate keys");
+    assertThat(table.isKeysUnique()).as(tableName + " should not be unique with duplicate keys").isFalse();
 
     // Should contain the key
-    assertTrue(table.containsKey(key1), tableName + " should contain the duplicated key");
+    assertThat(table.containsKey(key1)).as(tableName + " should contain the duplicated key").isTrue();
 
     // Lookup should return a list of rows
     Object result = table.lookup(key1);
-    assertNotNull(result, tableName + " lookup should not return null for duplicate keys");
-    assertTrue(result instanceof List, tableName + " lookup should return List for duplicate keys");
+    assertThat(result)
+        .as(tableName + " lookup should not return null for duplicate keys")
+        .isNotNull()
+        .as(tableName + " lookup should return List for duplicate keys")
+        .isInstanceOf(List.class);
 
     @SuppressWarnings("unchecked")
     List<Object[]> resultList = (List<Object[]>) result;
-    assertEquals(resultList.size(), 3, tableName + " should return all three rows for duplicate key");
-
-    // Should contain all three rows in order
-    assertEquals(resultList.get(0), row1, tableName + " should return first row at index 0");
-    assertEquals(resultList.get(1), row2, tableName + " should return second row at index 1");
-    assertEquals(resultList.get(2), row3, tableName + " should return third row at index 2");
+    assertThat(resultList)
+        .as(tableName + " should return all three rows in order for duplicate key")
+        .containsExactly(row1, row2, row3);
 
     // EntrySet should have one entry (the key) with list value
     Set<Map.Entry<Object, Object>> entries = table.entrySet();
-    assertEquals(entries.size(), 1, tableName + " entrySet should have one entry for duplicate keys");
+    assertThat(entries).as(tableName + " entrySet should have one entry for duplicate keys").hasSize(1);
   }
 
   @Test(dataProvider = "lookupTableProvider")
@@ -175,29 +182,30 @@ public class LookupTableTest {
     table.finish();
 
     // Should not be unique
-    assertFalse(table.isKeysUnique(), tableName + " should not be unique with mixed keys");
+    assertThat(table.isKeysUnique()).as(tableName + " should not be unique with mixed keys").isFalse();
 
     // Should contain both keys
-    assertTrue(table.containsKey(key1), tableName + " should contain duplicated key");
-    assertTrue(table.containsKey(key2), tableName + " should contain unique key");
+    assertThat(table.containsKey(key1)).as(tableName + " should contain duplicated key").isTrue();
+    assertThat(table.containsKey(key2)).as(tableName + " should contain unique key").isTrue();
 
     // Key1 should return a list
     Object result1 = table.lookup(key1);
-    assertTrue(result1 instanceof List, tableName + " should return List for duplicate key");
+    assertThat(result1).as(tableName + " should return List for duplicate key").isInstanceOf(List.class);
     @SuppressWarnings("unchecked")
     List<Object[]> resultList1 = (List<Object[]>) result1;
-    assertEquals(resultList1.size(), 3, tableName + " should return three rows for duplicate key");
+    assertThat(resultList1).as(tableName + " should return three rows for duplicate key").hasSize(3);
 
     // Key2 should return a single-element list (due to finish() converting single rows to lists when not unique)
     Object result2 = table.lookup(key2);
-    assertTrue(result2 instanceof List, tableName + " should return List for unique key when table has duplicates");
+    assertThat(result2)
+        .as(tableName + " should return List for unique key when table has duplicates")
+        .isInstanceOf(List.class);
     @SuppressWarnings("unchecked")
     List<Object[]> resultList2 = (List<Object[]>) result2;
-    assertEquals(resultList2.size(), 1, tableName + " should return one row for unique key");
-    assertEquals(resultList2.get(0), row2, tableName + " should return correct row for unique key");
+    assertThat(resultList2).as(tableName + " should return one row for unique key").containsExactly(row2);
 
     // EntrySet should have two entries
-    assertEquals(table.entrySet().size(), 2, tableName + " entrySet should have two entries");
+    assertThat(table.entrySet()).as(tableName + " entrySet should have two entries").hasSize(2);
   }
 
   @Test(dataProvider = "lookupTableProvider")
@@ -216,22 +224,22 @@ public class LookupTableTest {
     table.finish();
 
     // Should remain unique since null key is ignored
-    assertTrue(table.isKeysUnique(), tableName + " should remain unique when null keys are ignored");
+    assertThat(table.isKeysUnique()).as(tableName + " should remain unique when null keys are ignored").isTrue();
 
     // Should contain the non-null key
-    assertTrue(table.containsKey(key1), tableName + " should contain non-null key");
+    assertThat(table.containsKey(key1)).as(tableName + " should contain non-null key").isTrue();
 
     // Should not contain null key
-    assertFalse(table.containsKey(null), tableName + " should not contain null key");
+    assertThat(table.containsKey(null)).as(tableName + " should not contain null key").isFalse();
 
     // Lookup with null should return null
-    assertNull(table.lookup(null), tableName + " lookup with null key should return null");
+    assertThat(table.lookup(null)).as(tableName + " lookup with null key should return null").isNull();
 
     // Normal lookup should work
-    assertEquals(table.lookup(key1), row1, tableName + " should return correct row for non-null key");
+    assertThat(table.lookup(key1)).as(tableName + " should return correct row for non-null key").isEqualTo(row1);
 
     // EntrySet should have only one entry (null key ignored)
-    assertEquals(table.entrySet().size(), 1, tableName + " entrySet should have one entry (null ignored)");
+    assertThat(table.entrySet()).as(tableName + " entrySet should have one entry (null ignored)").hasSize(1);
   }
 
   @Test(dataProvider = "lookupTableProvider")
@@ -246,21 +254,25 @@ public class LookupTableTest {
     table.addRow(key2, row2);
 
     // Before finish, should be unique
-    assertTrue(table.isKeysUnique(), tableName + " should be unique before finish");
+    assertThat(table.isKeysUnique()).as(tableName + " should be unique before finish").isTrue();
 
     table.finish();
 
     // After finish with unique keys, should still be unique and return Object[] directly
-    assertTrue(table.isKeysUnique(), tableName + " should remain unique after finish");
+    assertThat(table.isKeysUnique()).as(tableName + " should remain unique after finish").isTrue();
 
     Object result1 = table.lookup(key1);
     Object result2 = table.lookup(key2);
 
-    assertTrue(result1 instanceof Object[], tableName + " should return Object[] for unique keys after finish");
-    assertTrue(result2 instanceof Object[], tableName + " should return Object[] for unique keys after finish");
+    assertThat(result1)
+        .as(tableName + " should return Object[] for unique keys after finish")
+        .isInstanceOf(Object[].class);
+    assertThat(result2)
+        .as(tableName + " should return Object[] for unique keys after finish")
+        .isInstanceOf(Object[].class);
 
-    assertEquals(result1, row1, tableName + " should return correct row after finish");
-    assertEquals(result2, row2, tableName + " should return correct row after finish");
+    assertThat(result1).as(tableName + " should return correct row after finish").isEqualTo(row1);
+    assertThat(result2).as(tableName + " should return correct row after finish").isEqualTo(row2);
   }
 
   @Test(dataProvider = "lookupTableProvider")
@@ -277,28 +289,29 @@ public class LookupTableTest {
     table.addRow(key1, row3);  // Create duplicate
 
     // Before finish, should not be unique
-    assertFalse(table.isKeysUnique(), tableName + " should not be unique before finish with duplicates");
+    assertThat(table.isKeysUnique()).as(tableName + " should not be unique before finish with duplicates").isFalse();
 
     table.finish();
 
     // After finish, should still not be unique
-    assertFalse(table.isKeysUnique(), tableName + " should remain non-unique after finish");
+    assertThat(table.isKeysUnique()).as(tableName + " should remain non-unique after finish").isFalse();
 
     // All lookups should return Lists after finish with duplicates
     Object result1 = table.lookup(key1);
     Object result2 = table.lookup(key2);
 
-    assertTrue(result1 instanceof List, tableName + " should return List for duplicate key after finish");
-    assertTrue(result2 instanceof List,
-        tableName + " should return List for unique key after finish when table has duplicates");
+    assertThat(result1).as(tableName + " should return List for duplicate key after finish").isInstanceOf(List.class);
+    assertThat(result2)
+        .as(tableName + " should return List for unique key after finish when table has duplicates")
+        .isInstanceOf(List.class);
 
     @SuppressWarnings("unchecked")
     List<Object[]> resultList1 = (List<Object[]>) result1;
     @SuppressWarnings("unchecked")
     List<Object[]> resultList2 = (List<Object[]>) result2;
 
-    assertEquals(resultList1.size(), 2, tableName + " should return two rows for duplicate key");
-    assertEquals(resultList2.size(), 1, tableName + " should return one row for unique key");
+    assertThat(resultList1).as(tableName + " should return two rows for duplicate key").hasSize(2);
+    assertThat(resultList2).as(tableName + " should return one row for unique key").hasSize(1);
   }
 
   @Test
@@ -321,26 +334,30 @@ public class LookupTableTest {
     table.finish();
 
     // Should not be unique due to duplicate composite keys
-    assertFalse(table.isKeysUnique(), "ObjectLookupTable should not be unique with duplicate composite keys");
+    assertThat(table.isKeysUnique())
+        .as("ObjectLookupTable should not be unique with duplicate composite keys")
+        .isFalse();
 
     // Should contain the composite keys
-    assertTrue(table.containsKey(compositeKey1), "Should contain first composite key");
-    assertTrue(table.containsKey(compositeKey2), "Should contain second composite key");
-    assertTrue(table.containsKey(compositeKey3), "Should contain third composite key (same as first)");
+    assertThat(table.containsKey(compositeKey1)).as("Should contain first composite key").isTrue();
+    assertThat(table.containsKey(compositeKey2)).as("Should contain second composite key").isTrue();
+    assertThat(table.containsKey(compositeKey3)).as("Should contain third composite key (same as first)").isTrue();
 
     // Lookup for duplicate key should return list
     Object result1 = table.lookup(compositeKey1);
-    assertTrue(result1 instanceof List, "Should return List for duplicate composite key");
+    assertThat(result1).as("Should return List for duplicate composite key").isInstanceOf(List.class);
     @SuppressWarnings("unchecked")
     List<Object[]> resultList1 = (List<Object[]>) result1;
-    assertEquals(resultList1.size(), 2, "Should return two rows for duplicate composite key");
+    assertThat(resultList1).as("Should return two rows for duplicate composite key").hasSize(2);
 
     // Lookup for unique key should return single-element list
     Object result2 = table.lookup(compositeKey2);
-    assertTrue(result2 instanceof List, "Should return List for unique composite key when table has duplicates");
+    assertThat(result2)
+        .as("Should return List for unique composite key when table has duplicates")
+        .isInstanceOf(List.class);
     @SuppressWarnings("unchecked")
     List<Object[]> resultList2 = (List<Object[]>) result2;
-    assertEquals(resultList2.size(), 1, "Should return one row for unique composite key");
+    assertThat(resultList2).as("Should return one row for unique composite key").hasSize(1);
   }
 
   @Test
@@ -357,16 +374,16 @@ public class LookupTableTest {
 
     table.finish();
 
-    assertFalse(table.isKeysUnique(), "ObjectLookupTable should not be unique with duplicate string keys");
+    assertThat(table.isKeysUnique()).as("ObjectLookupTable should not be unique with duplicate string keys").isFalse();
 
-    assertTrue(table.containsKey("key1"), "Should contain key1");
-    assertTrue(table.containsKey("key2"), "Should contain key2");
+    assertThat(table.containsKey("key1")).as("Should contain key1").isTrue();
+    assertThat(table.containsKey("key2")).as("Should contain key2").isTrue();
 
     Object result1 = table.lookup("key1");
-    assertTrue(result1 instanceof List, "Should return List for duplicate string key");
+    assertThat(result1).as("Should return List for duplicate string key").isInstanceOf(List.class);
     @SuppressWarnings("unchecked")
     List<Object[]> resultList1 = (List<Object[]>) result1;
-    assertEquals(resultList1.size(), 2, "Should return two rows for duplicate string key");
+    assertThat(resultList1).as("Should return two rows for duplicate string key").hasSize(2);
   }
 
   @Test
@@ -380,16 +397,16 @@ public class LookupTableTest {
     table.addRow(84, row2);
     table.finish();
 
-    assertTrue(table.isKeysUnique(), "IntLookupTable should be unique");
-    assertEquals(table.size(), 2, "IntLookupTable size should be 2");
+    assertThat(table.isKeysUnique()).as("IntLookupTable should be unique").isTrue();
+    assertThat(table.size()).as("IntLookupTable size should be 2").isEqualTo(2);
 
-    assertTrue(table.containsKey(42), "Should contain int key 42");
-    assertTrue(table.containsKey(84), "Should contain int key 84");
-    assertFalse(table.containsKey(99), "Should not contain int key 99");
+    assertThat(table.containsKey(42)).as("Should contain int key 42").isTrue();
+    assertThat(table.containsKey(84)).as("Should contain int key 84").isTrue();
+    assertThat(table.containsKey(99)).as("Should not contain int key 99").isFalse();
 
-    assertEquals(table.lookup(42), row1, "Should return correct row for int key 42");
-    assertEquals(table.lookup(84), row2, "Should return correct row for int key 84");
-    assertNull(table.lookup(99), "Should return null for non-existent int key");
+    assertThat(table.lookup(42)).as("Should return correct row for int key 42").isEqualTo(row1);
+    assertThat(table.lookup(84)).as("Should return correct row for int key 84").isEqualTo(row2);
+    assertThat(table.lookup(99)).as("Should return null for non-existent int key").isNull();
   }
 
   @Test
@@ -403,12 +420,12 @@ public class LookupTableTest {
     table.addRow(84L, row2);
     table.finish();
 
-    assertTrue(table.isKeysUnique(), "LongLookupTable should be unique");
-    assertEquals(table.size(), 2, "LongLookupTable size should be 2");
+    assertThat(table.isKeysUnique()).as("LongLookupTable should be unique").isTrue();
+    assertThat(table.size()).as("LongLookupTable size should be 2").isEqualTo(2);
 
-    assertTrue(table.containsKey(42L), "Should contain long key 42L");
-    assertTrue(table.containsKey(84L), "Should contain long key 84L");
-    assertFalse(table.containsKey(99L), "Should not contain long key 99L");
+    assertThat(table.containsKey(42L)).as("Should contain long key 42L").isTrue();
+    assertThat(table.containsKey(84L)).as("Should contain long key 84L").isTrue();
+    assertThat(table.containsKey(99L)).as("Should not contain long key 99L").isFalse();
   }
 
   @Test
@@ -422,12 +439,12 @@ public class LookupTableTest {
     table.addRow(84.7f, row2);
     table.finish();
 
-    assertTrue(table.isKeysUnique(), "FloatLookupTable should be unique");
-    assertEquals(table.size(), 2, "FloatLookupTable size should be 2");
+    assertThat(table.isKeysUnique()).as("FloatLookupTable should be unique").isTrue();
+    assertThat(table.size()).as("FloatLookupTable size should be 2").isEqualTo(2);
 
-    assertTrue(table.containsKey(42.5f), "Should contain float key 42.5f");
-    assertTrue(table.containsKey(84.7f), "Should contain float key 84.7f");
-    assertFalse(table.containsKey(99.9f), "Should not contain float key 99.9f");
+    assertThat(table.containsKey(42.5f)).as("Should contain float key 42.5f").isTrue();
+    assertThat(table.containsKey(84.7f)).as("Should contain float key 84.7f").isTrue();
+    assertThat(table.containsKey(99.9f)).as("Should not contain float key 99.9f").isFalse();
   }
 
   @Test
@@ -441,12 +458,12 @@ public class LookupTableTest {
     table.addRow(84.7, row2);
     table.finish();
 
-    assertTrue(table.isKeysUnique(), "DoubleLookupTable should be unique");
-    assertEquals(table.size(), 2, "DoubleLookupTable size should be 2");
+    assertThat(table.isKeysUnique()).as("DoubleLookupTable should be unique").isTrue();
+    assertThat(table.size()).as("DoubleLookupTable size should be 2").isEqualTo(2);
 
-    assertTrue(table.containsKey(42.5), "Should contain double key 42.5");
-    assertTrue(table.containsKey(84.7), "Should contain double key 84.7");
-    assertFalse(table.containsKey(99.9), "Should not contain double key 99.9");
+    assertThat(table.containsKey(42.5)).as("Should contain double key 42.5").isTrue();
+    assertThat(table.containsKey(84.7)).as("Should contain double key 84.7").isTrue();
+    assertThat(table.containsKey(99.9)).as("Should not contain double key 99.9").isFalse();
   }
 
   @Test
@@ -460,7 +477,7 @@ public class LookupTableTest {
     table.addRow("key2", row2);
     table.finish();
 
-    assertEquals(table.size(), 2, "ObjectLookupTable size should be 2");
+    assertThat(table.size()).as("ObjectLookupTable size should be 2").isEqualTo(2);
   }
 
   /// Helper method to get appropriate test keys for different lookup table types

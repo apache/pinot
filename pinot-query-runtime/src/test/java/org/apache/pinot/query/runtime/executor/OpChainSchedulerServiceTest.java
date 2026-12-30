@@ -54,14 +54,10 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
 
 
 public class OpChainSchedulerServiceTest {
@@ -118,7 +114,7 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(latch.await(10, TimeUnit.SECONDS), "expected await to be called in less than 10 seconds");
+    assertThat(latch.await(10, TimeUnit.SECONDS)).as("expected await to be called in less than 10 seconds").isTrue();
   }
 
   @Test
@@ -135,7 +131,7 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(latch.await(10, TimeUnit.SECONDS), "expected await to be called in less than 10 seconds");
+    assertThat(latch.await(10, TimeUnit.SECONDS)).as("expected await to be called in less than 10 seconds").isTrue();
   }
 
   @Test
@@ -153,7 +149,7 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(latch.await(10, TimeUnit.SECONDS), "expected await to be called in less than 10 seconds");
+    assertThat(latch.await(10, TimeUnit.SECONDS)).as("expected await to be called in less than 10 seconds").isTrue();
   }
 
   /// A done task keeps its result, and the execution context of the query can stay reachable after the query ends. So
@@ -188,7 +184,7 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(latch.await(10, TimeUnit.SECONDS), "expected await to be called in less than 10 seconds");
+    assertThat(latch.await(10, TimeUnit.SECONDS)).as("expected await to be called in less than 10 seconds").isTrue();
   }
 
   @Test
@@ -214,16 +210,17 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(opChainStarted.await(10, TimeUnit.SECONDS), "op chain doesn't seem to be started");
+    assertThat(opChainStarted.await(10, TimeUnit.SECONDS)).as("op chain doesn't seem to be started").isTrue();
 
     // now cancel the request.
     schedulerService.cancel(123L);
     // The eviction inside cancel() happens under the write lock (before context.terminate()), so the context
     // map must be empty as soon as cancel() returns — no need to wait for the opchain to finish.
-    assertEquals(schedulerService.activeRequestCount(), 0,
-        "context map should be empty immediately after cancel() returns");
+    assertThat(schedulerService.activeRequestCount())
+        .as("context map should be empty immediately after cancel() returns")
+        .isEqualTo(0);
 
-    assertTrue(cancelLatch.await(10, TimeUnit.SECONDS), "expected OpChain to be cancelled");
+    assertThat(cancelLatch.await(10, TimeUnit.SECONDS)).as("expected OpChain to be cancelled").isTrue();
     Mockito.verify(_operatorA, Mockito.times(1)).cancel(Mockito.any());
   }
 
@@ -261,10 +258,10 @@ public class OpChainSchedulerServiceTest {
       }
       releaseThread.countDown();
 
-      assertTrue(cancelLatch.await(10, TimeUnit.SECONDS), "expected the op chain to be cancelled");
-      assertEquals(QueryErrorCode.fromThrowable(cancelCause.get(), QueryErrorCode.UNKNOWN),
-          QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
-      assertEquals(cancelCause.get().getMessage(), "OOM killed on SERVER");
+      assertThat(cancelLatch.await(10, TimeUnit.SECONDS)).as("expected the op chain to be cancelled").isTrue();
+      assertThat(QueryErrorCode.fromThrowable(cancelCause.get(), QueryErrorCode.UNKNOWN))
+          .isEqualTo(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+      assertThat(cancelCause.get().getMessage()).isEqualTo("OOM killed on SERVER");
       Mockito.verify(_operatorA, Mockito.timeout(10_000)).close();
       Mockito.verify(_operatorA, Mockito.never()).nextBlock();
     } finally {
@@ -288,13 +285,13 @@ public class OpChainSchedulerServiceTest {
 
     ArgumentCaptor<Throwable> cancelCause = ArgumentCaptor.forClass(Throwable.class);
     Mockito.verify(_operatorA).cancel(cancelCause.capture());
-    assertEquals(QueryErrorCode.fromThrowable(cancelCause.getValue(), QueryErrorCode.UNKNOWN),
-        QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
-    assertEquals(cancelCause.getValue().getMessage(), "OOM killed on SERVER");
+    assertThat(QueryErrorCode.fromThrowable(cancelCause.getValue(), QueryErrorCode.UNKNOWN))
+        .isEqualTo(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    assertThat(cancelCause.getValue().getMessage()).isEqualTo("OOM killed on SERVER");
     Mockito.verify(_operatorA).close();
     Mockito.verify(_operatorA, Mockito.never()).nextBlock();
-    assertSame(listenerError.get(), cancelCause.getValue());
-    assertEquals(schedulerService.activeRequestCount(), 0);
+    assertThat(listenerError.get()).isSameAs(cancelCause.getValue());
+    assertThat(schedulerService.activeRequestCount()).isEqualTo(0);
   }
 
   /// Terminating the query interrupts the thread that runs the op chain. The interrupt must not outlive the op chain,
@@ -340,9 +337,9 @@ public class OpChainSchedulerServiceTest {
       }
       registered.countDown();
 
-      assertTrue(taskDone.await(10, TimeUnit.SECONDS), "expected the op chain to complete");
+      assertThat(taskDone.await(10, TimeUnit.SECONDS)).as("expected the op chain to complete").isTrue();
       Mockito.verify(_operatorA).close();
-      assertFalse(interruptedAfterTask.get(), "The interrupt of the op chain leaked into its thread");
+      assertThat(interruptedAfterTask).as("The interrupt of the op chain leaked into its thread").isFalse();
     } finally {
       threadPool.shutdownNow();
     }
@@ -368,9 +365,9 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(completed.await(10, TimeUnit.SECONDS), "expected completion listener to fire");
-    assertTrue(errorWasNull.get(), "expected error to be null on successful opchain");
-    assertTrue(seenStats.get() != null, "expected stats to be passed to listener");
+    assertThat(completed.await(10, TimeUnit.SECONDS)).as("expected completion listener to fire").isTrue();
+    assertThat(errorWasNull).as("expected error to be null on successful opchain").isTrue();
+    assertThat(seenStats.get()).as("expected stats to be passed to listener").isNotNull();
   }
 
   @Test
@@ -390,8 +387,8 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(completed.await(10, TimeUnit.SECONDS), "expected completion listener to fire on error");
-    assertTrue(seenError.get() != null, "expected error to be propagated to listener");
+    assertThat(completed.await(10, TimeUnit.SECONDS)).as("expected completion listener to fire on error").isTrue();
+    assertThat(seenError.get()).as("expected error to be propagated to listener").isNotNull();
   }
 
   /// An op chain that ends with an error block fails with the error code of that block and hands its stats to the
@@ -417,12 +414,13 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(completed.await(10, TimeUnit.SECONDS), "expected completion listener to fire on error");
-    assertEquals(QueryErrorCode.fromThrowable(seenError.get(), QueryErrorCode.UNKNOWN),
-        QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
-    assertEquals(seenError.get().getMessage(),
-        "Error block from stage 3 worker 1 on Server_1. Msg: {SERVER_RESOURCE_LIMIT_EXCEEDED=too many groups}");
-    assertNotNull(seenStats.get());
+    assertThat(completed.await(10, TimeUnit.SECONDS)).as("expected completion listener to fire on error").isTrue();
+    assertThat(QueryErrorCode.fromThrowable(seenError.get(), QueryErrorCode.UNKNOWN))
+        .isEqualTo(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    assertThat(seenError.get().getMessage())
+        .isEqualTo(
+            "Error block from stage 3 worker 1 on Server_1. Msg: {SERVER_RESOURCE_LIMIT_EXCEEDED=too many groups}");
+    assertThat(seenStats.get()).isNotNull();
   }
 
   @Test
@@ -446,9 +444,9 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(opChainCloseLatch.await(10, TimeUnit.SECONDS), "expected opchain to finish");
+    assertThat(opChainCloseLatch.await(10, TimeUnit.SECONDS)).as("expected opchain to finish").isTrue();
     // Listener was unregistered before the opchain ran, so it must not fire.
-    assertEquals(fired.get(), 0, "listener should not fire after unregister");
+    assertThat(fired).as("listener should not fire after unregister").hasValue(0);
   }
 
   @Test
@@ -466,7 +464,7 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(_operatorA));
     }
 
-    assertTrue(cancelLatch.await(10, TimeUnit.SECONDS), "expected OpChain to be cancelled");
+    assertThat(cancelLatch.await(10, TimeUnit.SECONDS)).as("expected OpChain to be cancelled").isTrue();
     Mockito.verify(_operatorA, Mockito.times(1)).cancel(Mockito.any());
   }
 
@@ -483,8 +481,8 @@ public class OpChainSchedulerServiceTest {
 
     ArgumentCaptor<Throwable> cancelCause = ArgumentCaptor.forClass(Throwable.class);
     Mockito.verify(_operatorA).cancel(cancelCause.capture());
-    assertEquals(QueryErrorCode.fromThrowable(cancelCause.getValue(), QueryErrorCode.UNKNOWN),
-        QueryErrorCode.QUERY_CANCELLATION);
+    assertThat(QueryErrorCode.fromThrowable(cancelCause.getValue(), QueryErrorCode.UNKNOWN))
+        .isEqualTo(QueryErrorCode.QUERY_CANCELLATION);
     Mockito.verify(_operatorA).close();
     Mockito.verify(_operatorA, Mockito.never()).nextBlock();
   }
@@ -519,9 +517,10 @@ public class OpChainSchedulerServiceTest {
       schedulerService.register(getChain(operatorB, 1));
     }
 
-    assertTrue(allClosed.await(10, TimeUnit.SECONDS), "expected both opchains to complete within 10 s");
-    assertEquals(schedulerService.activeRequestCount(), 0,
-        "context map should be empty after all opchains for a request complete");
+    assertThat(allClosed.await(10, TimeUnit.SECONDS)).as("expected both opchains to complete within 10 s").isTrue();
+    assertThat(schedulerService.activeRequestCount())
+        .as("context map should be empty after all opchains for a request complete")
+        .isEqualTo(0);
   }
 
   @Test
@@ -551,7 +550,7 @@ public class OpChainSchedulerServiceTest {
       });
 
       // Wait for registration to start
-      assertTrue(registrationStarted.await(10, TimeUnit.SECONDS), "Registration should have started");
+      assertThat(registrationStarted.await(10, TimeUnit.SECONDS)).as("Registration should have started").isTrue();
 
       // Now cancel the query while it's running
       schedulerService.cancel(123L);
@@ -560,10 +559,10 @@ public class OpChainSchedulerServiceTest {
       cancellationCanProceed.countDown();
 
       // Wait for registration thread to complete
-      assertTrue(registrationCompleted.await(10, TimeUnit.SECONDS), "Registration thread should complete");
+      assertThat(registrationCompleted.await(10, TimeUnit.SECONDS)).as("Registration thread should complete").isTrue();
 
       // The registration should have succeeded since it started before cancellation
-      assertTrue(registrationSucceeded[0], "Registration should have succeeded");
+      assertThat(registrationSucceeded[0]).as("Registration should have succeeded").isTrue();
 
       // An op chain registered for the same query after the cancellation does not run, but is cancelled
       MultiStageOperator operatorB = Mockito.mock(MultiStageOperator.class);

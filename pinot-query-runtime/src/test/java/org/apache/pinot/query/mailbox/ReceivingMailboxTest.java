@@ -38,8 +38,8 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
-import static org.testng.Assert.*;
 
 
 public class ReceivingMailboxTest {
@@ -69,19 +69,23 @@ public class ReceivingMailboxTest {
     // Offer up to capacity
     for (int i = 0; i < size; i++) {
       ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(DATA_BLOCK, List.of(), 10);
-      assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.SUCCESS, "Should be able to offer up to capacity");
+      assertThat(status)
+          .as("Should be able to offer up to capacity")
+          .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.SUCCESS);
     }
     // Offer one more should cause timeout
     ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(DATA_BLOCK, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK,
-        "Should timeout when offering over capacity");
+    assertThat(status)
+        .as("Should timeout when offering over capacity")
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK);
     ReceivingMailbox.MseBlockWithStats read = receivingMailbox.poll();
-    assertNotNull(read, "Should be able to read the timeout error block");
+    assertThat(read).as("Should be able to read the timeout error block").isNotNull();
     MseBlock block = read.getBlock();
-    assertTrue(block.isError(), "The block should be an error block");
+    assertThat(block.isError()).as("The block should be an error block").isTrue();
     ErrorMseBlock errorBlock = (ErrorMseBlock) block;
-    assertTrue(errorBlock.getErrorMessages().containsKey(QueryErrorCode.EXECUTION_TIMEOUT),
-        "The error block should contain timeout error");
+    assertThat(errorBlock.getErrorMessages())
+        .as("The error block should contain timeout error")
+        .containsKey(QueryErrorCode.EXECUTION_TIMEOUT);
   }
 
   @Test
@@ -89,25 +93,30 @@ public class ReceivingMailboxTest {
     ReceivingMailbox receivingMailbox = new ReceivingMailbox("id", 10);
 
     ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(DATA_BLOCK, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.SUCCESS, "Should be able to offer before EOS");
+    assertThat(status)
+        .as("Should be able to offer before EOS")
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.SUCCESS);
 
     status = receivingMailbox.offer(SuccessMseBlock.INSTANCE, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK, "Should be able to offer EOS");
+    assertThat(status).as("Should be able to offer EOS").isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK);
 
     // Data offer after EOS should be rejected
     status = receivingMailbox.offer(DATA_BLOCK, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED,
-        "Should not be able to offer after EOS");
+    assertThat(status)
+        .as("Should not be able to offer after EOS")
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED);
 
     // Success offer after EOS should be rejected
     status = receivingMailbox.offer(SuccessMseBlock.INSTANCE, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED,
-        "Should not be able to offer after EOS");
+    assertThat(status)
+        .as("Should not be able to offer after EOS")
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED);
 
     // Error offer after EOS should be rejected
     status = receivingMailbox.offer(ErrorMseBlock.fromError(QueryErrorCode.INTERNAL, "test"), List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED,
-        "Should not be able to offer after EOS");
+    assertThat(status)
+        .as("Should not be able to offer after EOS")
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED);
   }
 
   /// The receive operator releases a mailbox that it stops reading only once the sender is done with it. Otherwise the
@@ -116,25 +125,26 @@ public class ReceivingMailboxTest {
   public void senderFinished() {
     // The sender sends its EOS
     ReceivingMailbox receivingMailbox = new ReceivingMailbox("id", 10);
-    assertFalse(receivingMailbox.isSenderFinished());
-    assertEquals(receivingMailbox.offer(DATA_BLOCK, List.of(), 10), ReceivingMailbox.ReceivingMailboxStatus.SUCCESS);
-    assertFalse(receivingMailbox.isSenderFinished());
-    assertEquals(receivingMailbox.offer(SuccessMseBlock.INSTANCE, List.of(), 10),
-        ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK);
-    assertTrue(receivingMailbox.isSenderFinished());
+    assertThat(receivingMailbox.isSenderFinished()).isFalse();
+    assertThat(receivingMailbox.offer(DATA_BLOCK, List.of(), 10))
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.SUCCESS);
+    assertThat(receivingMailbox.isSenderFinished()).isFalse();
+    assertThat(receivingMailbox.offer(SuccessMseBlock.INSTANCE, List.of(), 10))
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK);
+    assertThat(receivingMailbox.isSenderFinished()).isTrue();
 
     // The sender fails
     receivingMailbox = new ReceivingMailbox("id", 10);
     receivingMailbox.setErrorBlock(ErrorMseBlock.fromError(QueryErrorCode.INTERNAL, "test"), List.of());
-    assertTrue(receivingMailbox.isSenderFinished());
+    assertThat(receivingMailbox.isSenderFinished()).isTrue();
 
     // The receiver cancels the mailbox. The sender is finished only once it is told to stop.
     receivingMailbox = new ReceivingMailbox("id", 10);
     receivingMailbox.cancel();
-    assertFalse(receivingMailbox.isSenderFinished());
-    assertEquals(receivingMailbox.offer(DATA_BLOCK, List.of(), 10),
-        ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED);
-    assertTrue(receivingMailbox.isSenderFinished());
+    assertThat(receivingMailbox.isSenderFinished()).isFalse();
+    assertThat(receivingMailbox.offer(DATA_BLOCK, List.of(), 10))
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED);
+    assertThat(receivingMailbox.isSenderFinished()).isTrue();
   }
 
   @Test
@@ -149,16 +159,18 @@ public class ReceivingMailboxTest {
     };
     for (MseBlock block : offeredBlocks) {
       ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(block, List.of(), 10);
-      assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.SUCCESS, "Should be able to offer before EOS");
+      assertThat(status)
+          .as("Should be able to offer before EOS")
+          .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.SUCCESS);
     }
 
     for (MseBlock offered : offeredBlocks) {
       ReceivingMailbox.MseBlockWithStats read = receivingMailbox.poll();
-      assertNotNull(read, "Should be able to read offered blocks");
-      assertEquals(read.getBlock(), offered, "Should read blocks in the order they were offered");
+      assertThat(read).as("Should be able to read offered blocks").isNotNull();
+      assertThat(read.getBlock()).as("Should read blocks in the order they were offered").isEqualTo(offered);
     }
 
-    assertNull(receivingMailbox.poll(), "No more blocks to read, should return null");
+    assertThat(receivingMailbox.poll()).as("No more blocks to read, should return null").isNull();
   }
 
   @Test
@@ -173,32 +185,35 @@ public class ReceivingMailboxTest {
     };
     for (MseBlock block : offeredBlocks) {
       ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(block, List.of(), 10);
-      assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.SUCCESS, "Should be able to offer before EOS");
+      assertThat(status)
+          .as("Should be able to offer before EOS")
+          .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.SUCCESS);
     }
 
     for (MseBlock offered : offeredBlocks) {
       ReceivingMailbox.MseBlockWithStats read = receivingMailbox.poll();
-      assertNotNull(read, "Should be able to read offered blocks");
-      assertEquals(read.getBlock(), offered, "Should read blocks in the order they were offered");
+      assertThat(read).as("Should be able to read offered blocks").isNotNull();
+      assertThat(read.getBlock()).as("Should read blocks in the order they were offered").isEqualTo(offered);
     }
 
     // Offer EOS after all data blocks are read
     ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(SuccessMseBlock.INSTANCE, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK, "Should be able to offer EOS");
+    assertThat(status).as("Should be able to offer EOS").isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK);
 
     ReceivingMailbox.MseBlockWithStats read = receivingMailbox.poll();
-    assertNotNull(read, "Should be able to read EOS");
-    assertEquals(read.getBlock(), SuccessMseBlock.INSTANCE, "Should read EOS block");
+    assertThat(read).as("Should be able to read EOS").isNotNull();
+    assertThat(read.getBlock()).as("Should read EOS block").isEqualTo(SuccessMseBlock.INSTANCE);
 
     // Offer after EOS should be rejected
     status = receivingMailbox.offer(DATA_BLOCK, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED,
-        "Should not be able to offer after EOS");
+    assertThat(status)
+        .as("Should not be able to offer after EOS")
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED);
 
     // Poll again should return the EOS
     ReceivingMailbox.MseBlockWithStats latePoll = receivingMailbox.poll();
-    assertNotNull(latePoll, "Should be able to read EOS");
-    assertEquals(latePoll.getBlock(), SuccessMseBlock.INSTANCE, "Should read EOS block");
+    assertThat(latePoll).as("Should be able to read EOS").isNotNull();
+    assertThat(latePoll.getBlock()).as("Should read EOS block").isEqualTo(SuccessMseBlock.INSTANCE);
   }
 
   @Test
@@ -213,20 +228,22 @@ public class ReceivingMailboxTest {
     };
     for (MseBlock block : offeredBlocks) {
       ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(block, List.of(), 10);
-      assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.SUCCESS, "Should be able to offer before EOS");
+      assertThat(status)
+          .as("Should be able to offer before EOS")
+          .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.SUCCESS);
     }
     // Offer EOS
     ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(SuccessMseBlock.INSTANCE, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK, "Should be able to offer EOS");
+    assertThat(status).as("Should be able to offer EOS").isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK);
 
     for (MseBlock offered : offeredBlocks) {
       ReceivingMailbox.MseBlockWithStats read = receivingMailbox.poll();
-      assertNotNull(read, "Should be able to read offered blocks");
-      assertEquals(read.getBlock(), offered, "Should read blocks in the order they were offered");
+      assertThat(read).as("Should be able to read offered blocks").isNotNull();
+      assertThat(read.getBlock()).as("Should read blocks in the order they were offered").isEqualTo(offered);
     }
     ReceivingMailbox.MseBlockWithStats read = receivingMailbox.poll();
-    assertNotNull(read, "Should be able to read EOS");
-    assertEquals(read.getBlock(), SuccessMseBlock.INSTANCE, "Should read EOS block");
+    assertThat(read).as("Should be able to read EOS").isNotNull();
+    assertThat(read.getBlock()).as("Should read EOS block").isEqualTo(SuccessMseBlock.INSTANCE);
   }
 
   @Test
@@ -242,15 +259,17 @@ public class ReceivingMailboxTest {
     };
     for (MseBlock block : offeredBlocks) {
       ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(block, List.of(), 10);
-      assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.SUCCESS, "Should be able to offer before EOS");
+      assertThat(status)
+          .as("Should be able to offer before EOS")
+          .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.SUCCESS);
     }
     // Offer EOS
     ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(errorBlock, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK, "Should be able to offer EOS");
+    assertThat(status).as("Should be able to offer EOS").isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK);
 
     ReceivingMailbox.MseBlockWithStats read = receivingMailbox.poll();
-    assertNotNull(read, "Should be able to read EOS");
-    assertEquals(read.getBlock(), errorBlock, "Should read EOS block");
+    assertThat(read).as("Should be able to read EOS").isNotNull();
+    assertThat(read.getBlock()).as("Should read EOS block").isEqualTo(errorBlock);
   }
 
   @Test
@@ -260,21 +279,22 @@ public class ReceivingMailboxTest {
 
     // Offer EOS
     ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(SuccessMseBlock.INSTANCE, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK, "Should be able to offer EOS");
+    assertThat(status).as("Should be able to offer EOS").isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK);
 
     ReceivingMailbox.MseBlockWithStats read = receivingMailbox.poll();
-    assertNotNull(read, "Should be able to read EOS");
-    assertEquals(read.getBlock(), SuccessMseBlock.INSTANCE, "Should read EOS block");
+    assertThat(read).as("Should be able to read EOS").isNotNull();
+    assertThat(read.getBlock()).as("Should read EOS block").isEqualTo(SuccessMseBlock.INSTANCE);
 
     // Offer after EOS should be rejected
     status = receivingMailbox.offer(DATA_BLOCK, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED,
-        "Should not be able to offer after EOS");
+    assertThat(status)
+        .as("Should not be able to offer after EOS")
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED);
 
     // Poll again should return the EOS
     ReceivingMailbox.MseBlockWithStats latePoll = receivingMailbox.poll();
-    assertNotNull(latePoll, "Should be able to read EOS");
-    assertEquals(latePoll.getBlock(), SuccessMseBlock.INSTANCE, "Should read EOS block");
+    assertThat(latePoll).as("Should be able to read EOS").isNotNull();
+    assertThat(latePoll.getBlock()).as("Should read EOS block").isEqualTo(SuccessMseBlock.INSTANCE);
   }
 
   @Test
@@ -285,21 +305,22 @@ public class ReceivingMailboxTest {
     // Offer EOS
     ErrorMseBlock errorBlock = ErrorMseBlock.fromException(new RuntimeException("Test error"));
     ReceivingMailbox.ReceivingMailboxStatus status = receivingMailbox.offer(errorBlock, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK, "Should be able to offer EOS");
+    assertThat(status).as("Should be able to offer EOS").isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.LAST_BLOCK);
 
     ReceivingMailbox.MseBlockWithStats read = receivingMailbox.poll();
-    assertNotNull(read, "Should be able to read EOS");
-    assertEquals(read.getBlock(), errorBlock, "Should read EOS block");
+    assertThat(read).as("Should be able to read EOS").isNotNull();
+    assertThat(read.getBlock()).as("Should read EOS block").isEqualTo(errorBlock);
 
     // Offer after EOS should be rejected
     status = receivingMailbox.offer(DATA_BLOCK, List.of(), 10);
-    assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED,
-        "Should not be able to offer after EOS");
+    assertThat(status)
+        .as("Should not be able to offer after EOS")
+        .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED);
 
     // Poll again should return the EOS
     ReceivingMailbox.MseBlockWithStats latePoll = receivingMailbox.poll();
-    assertNotNull(latePoll, "Should be able to read EOS");
-    assertEquals(latePoll.getBlock(), errorBlock, "Should read EOS block");
+    assertThat(latePoll).as("Should be able to read EOS").isNotNull();
+    assertThat(latePoll.getBlock()).as("Should read EOS block").isEqualTo(errorBlock);
   }
 
   @Test(timeOut = 10_000)
@@ -318,7 +339,7 @@ public class ReceivingMailboxTest {
       Thread.sleep(100); // a little wait to facilitate the offer to be blocked
       mailbox.earlyTerminate();
       ReceivingMailbox.ReceivingMailboxStatus status = blocked.get(10_000, TimeUnit.MILLISECONDS);
-      assertEquals(status, ReceivingMailbox.ReceivingMailboxStatus.WAITING_EOS);
+      assertThat(status).isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.WAITING_EOS);
     } finally {
       offerEx.shutdownNow();
     }
@@ -346,12 +367,13 @@ public class ReceivingMailboxTest {
           Thread.sleep(10);
         } else {
           numRead++;
-          assertEquals(poll.getBlock(), DATA_BLOCK, "The read block should match the sent block");
+          assertThat(poll.getBlock()).as("The read block should match the sent block").isEqualTo(DATA_BLOCK);
         }
       } while (numRead < maxPendingBlocks + 1);
-      assertEquals(mailbox.getNumPendingBlocks(), 0, "All blocks should have been read");
-      assertEquals(blocked.get(), ReceivingMailbox.ReceivingMailboxStatus.SUCCESS,
-          "The unblocked offer should succeed");
+      assertThat(mailbox.getNumPendingBlocks()).as("All blocks should have been read").isEqualTo(0);
+      assertThat(blocked.get())
+          .as("The unblocked offer should succeed")
+          .isEqualTo(ReceivingMailbox.ReceivingMailboxStatus.SUCCESS);
     } finally {
       offerEx.shutdownNow();
     }
@@ -371,13 +393,13 @@ public class ReceivingMailboxTest {
     TestReceivingMailbox receivingMailbox = new TestReceivingMailbox("id", threadContext);
     receivingMailbox.registerReceiveOperatorThreadContext(threadContext);
     receivingMailbox.offerRaw(DataBlockUtils.serialize(DATA_BLOCK.asSerialized().getDataBlock()), 10_000);
-    assertTrue(receivingMailbox._resourceUsageUpdated);
+    assertThat(receivingMailbox._resourceUsageUpdated).isTrue();
 
     // Receive before setting thread context
     receivingMailbox = new TestReceivingMailbox("id", threadContext);
     receivingMailbox.offerRaw(DataBlockUtils.serialize(DATA_BLOCK.asSerialized().getDataBlock()), 10_000);
     receivingMailbox.registerReceiveOperatorThreadContext(threadContext);
-    assertTrue(receivingMailbox._resourceUsageUpdated);
+    assertThat(receivingMailbox._resourceUsageUpdated).isTrue();
   }
 
   private static class TestReceivingMailbox extends ReceivingMailbox {
@@ -391,9 +413,9 @@ public class ReceivingMailboxTest {
 
     @Override
     void updateResourceUsage(QueryThreadContext threadContext, long cpuTimeNs, long allocatedBytes) {
-      assertSame(threadContext, _expectedThreadContext);
-      assertTrue(cpuTimeNs > 0);
-      assertTrue(allocatedBytes > 0);
+      assertThat(threadContext).isSameAs(_expectedThreadContext);
+      assertThat(cpuTimeNs).isPositive();
+      assertThat(allocatedBytes).isPositive();
       _resourceUsageUpdated = true;
     }
   }

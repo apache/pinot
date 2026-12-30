@@ -37,8 +37,10 @@ import org.apache.pinot.query.runtime.operator.SortOperator;
 import org.apache.pinot.query.runtime.operator.TransformOperator;
 import org.apache.pinot.query.runtime.plan.pipeline.PipelineBreakerOperator;
 import org.mockito.Mockito;
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// Unit tests for [MultiStageStatsTreeEncoder].
@@ -84,25 +86,25 @@ public class MultiStageStatsTreeEncoderTest {
 
     Worker.MultiStageStatsTree tree = MultiStageStatsTreeEncoder.encode(send, stats, asResolver(idMap));
 
-    Assert.assertEquals(tree.getCurrentStageId(), 2);
+    assertThat(tree.getCurrentStageId()).isEqualTo(2);
     Worker.StageStatsNode rootNode = tree.getCurrentStage();
-    Assert.assertEquals(rootNode.getOperatorTypeId(), MultiStageOperator.Type.MAILBOX_SEND.getId());
-    Assert.assertEquals(rootNode.getPlanNodeIdsList(), List.of(0));
-    Assert.assertEquals(rootNode.getChildrenCount(), 1);
+    assertThat(rootNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.MAILBOX_SEND.getId());
+    assertThat(rootNode.getPlanNodeIdsList()).containsExactly(0);
+    assertThat(rootNode.getChildrenCount()).isEqualTo(1);
 
     Worker.StageStatsNode sortNode = rootNode.getChildren(0);
-    Assert.assertEquals(sortNode.getOperatorTypeId(), MultiStageOperator.Type.SORT_OR_LIMIT.getId());
-    Assert.assertEquals(sortNode.getPlanNodeIdsList(), List.of(1));
-    Assert.assertEquals(sortNode.getChildrenCount(), 1);
+    assertThat(sortNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.SORT_OR_LIMIT.getId());
+    assertThat(sortNode.getPlanNodeIdsList()).containsExactly(1);
+    assertThat(sortNode.getChildrenCount()).isEqualTo(1);
 
     Worker.StageStatsNode receiveNode = sortNode.getChildren(0);
-    Assert.assertEquals(receiveNode.getOperatorTypeId(), MultiStageOperator.Type.MAILBOX_RECEIVE.getId());
-    Assert.assertEquals(receiveNode.getPlanNodeIdsList(), List.of(2));
-    Assert.assertEquals(receiveNode.getChildrenCount(), 0);
+    assertThat(receiveNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.MAILBOX_RECEIVE.getId());
+    assertThat(receiveNode.getPlanNodeIdsList()).containsExactly(2);
+    assertThat(receiveNode.getChildrenCount()).isEqualTo(0);
 
     StatMap<BaseMailboxReceiveOperator.StatKey> deserializedReceiveStat = deserialize(
         receiveNode.getStatMap(), BaseMailboxReceiveOperator.StatKey.class);
-    Assert.assertEquals(deserializedReceiveStat, receiveStat);
+    assertThat(deserializedReceiveStat).isEqualTo(receiveStat);
   }
 
   /// N-ary set op (3 inputs). Verifies the encoder records all children regardless of arity, in left-to-right order,
@@ -145,15 +147,15 @@ public class MultiStageStatsTreeEncoderTest {
     Worker.MultiStageStatsTree tree = MultiStageStatsTreeEncoder.encode(union, stats, asResolver(idMap));
 
     Worker.StageStatsNode rootNode = tree.getCurrentStage();
-    Assert.assertEquals(rootNode.getOperatorTypeId(), MultiStageOperator.Type.AGGREGATE.getId());
-    Assert.assertEquals(rootNode.getChildrenCount(), 3);
-    Assert.assertEquals(rootNode.getChildren(0).getPlanNodeIdsList(), List.of(1));
-    Assert.assertEquals(rootNode.getChildren(1).getPlanNodeIdsList(), List.of(2));
-    Assert.assertEquals(rootNode.getChildren(2).getPlanNodeIdsList(), List.of(3));
+    assertThat(rootNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.AGGREGATE.getId());
+    assertThat(rootNode.getChildrenCount()).isEqualTo(3);
+    assertThat(rootNode.getChildren(0).getPlanNodeIdsList()).containsExactly(1);
+    assertThat(rootNode.getChildren(1).getPlanNodeIdsList()).containsExactly(2);
+    assertThat(rootNode.getChildren(2).getPlanNodeIdsList()).containsExactly(3);
 
     StatMap<BaseMailboxReceiveOperator.StatKey> roundTripped = deserialize(
         rootNode.getChildren(1).getStatMap(), BaseMailboxReceiveOperator.StatKey.class);
-    Assert.assertEquals(roundTripped, receiveStatMid);
+    assertThat(roundTripped).isEqualTo(receiveStatMid);
   }
 
   /// One-to-many planNodeIds for a leaf operator: a single operator records multiple plan-node ids.
@@ -173,7 +175,7 @@ public class MultiStageStatsTreeEncoderTest {
 
     Worker.MultiStageStatsTree tree = MultiStageStatsTreeEncoder.encode(leaf, stats, asResolver(idMap));
 
-    Assert.assertEquals(tree.getCurrentStage().getPlanNodeIdsList(), List.of(10, 11, 12, 13));
+    assertThat(tree.getCurrentStage().getPlanNodeIdsList()).containsExactly(10, 11, 12, 13);
   }
 
   /// Tree-vs-flat-list size mismatch: encoder must throw rather than emit a malformed tree.
@@ -229,23 +231,23 @@ public class MultiStageStatsTreeEncoderTest {
     Worker.MultiStageStatsTree tree = MultiStageStatsTreeEncoder.encode(send, stats, op -> List.of(), pbRoot);
 
     Worker.StageStatsNode sendNode = tree.getCurrentStage();
-    Assert.assertEquals(sendNode.getOperatorTypeId(), MultiStageOperator.Type.MAILBOX_SEND.getId());
-    Assert.assertEquals(sendNode.getChildrenCount(), 1);
+    assertThat(sendNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.MAILBOX_SEND.getId());
+    assertThat(sendNode.getChildrenCount()).isEqualTo(1);
 
     Worker.StageStatsNode leafNode = sendNode.getChildren(0);
-    Assert.assertEquals(leafNode.getOperatorTypeId(), MultiStageOperator.Type.LEAF.getId());
-    Assert.assertEquals(leafNode.getChildrenCount(), 1, "pipeline breaker must be grafted as the leaf's child");
+    assertThat(leafNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.LEAF.getId());
+    assertThat(leafNode.getChildrenCount()).as("pipeline breaker must be grafted as the leaf's child").isEqualTo(1);
 
     Worker.StageStatsNode pbNode = leafNode.getChildren(0);
-    Assert.assertEquals(pbNode.getOperatorTypeId(), MultiStageOperator.Type.PIPELINE_BREAKER.getId());
-    Assert.assertEquals(pbNode.getChildrenCount(), 1);
+    assertThat(pbNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.PIPELINE_BREAKER.getId());
+    assertThat(pbNode.getChildrenCount()).isEqualTo(1);
 
     Worker.StageStatsNode receiveNode = pbNode.getChildren(0);
-    Assert.assertEquals(receiveNode.getOperatorTypeId(), MultiStageOperator.Type.MAILBOX_RECEIVE.getId());
-    Assert.assertEquals(receiveNode.getChildrenCount(), 0);
+    assertThat(receiveNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.MAILBOX_RECEIVE.getId());
+    assertThat(receiveNode.getChildrenCount()).isEqualTo(0);
 
     // The grafted subtree's stat bytes round-trip from the folded flat list.
-    Assert.assertEquals(deserialize(receiveNode.getStatMap(), BaseMailboxReceiveOperator.StatKey.class), receiveStat);
+    assertThat(deserialize(receiveNode.getStatMap(), BaseMailboxReceiveOperator.StatKey.class)).isEqualTo(receiveStat);
   }
 
   /// Multiple build sides: the live pipeline breaker has TWO `MAILBOX_RECEIVE` children, but the fold collapses
@@ -277,9 +279,9 @@ public class MultiStageStatsTreeEncoderTest {
 
     Worker.StageStatsNode leafNode = tree.getCurrentStage().getChildren(0);
     Worker.StageStatsNode pbNode = leafNode.getChildren(0);
-    Assert.assertEquals(pbNode.getOperatorTypeId(), MultiStageOperator.Type.PIPELINE_BREAKER.getId());
-    Assert.assertEquals(pbNode.getChildrenCount(), 1, "graft must trim to the single receive the fold kept");
-    Assert.assertEquals(pbNode.getChildren(0).getOperatorTypeId(), MultiStageOperator.Type.MAILBOX_RECEIVE.getId());
+    assertThat(pbNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.PIPELINE_BREAKER.getId());
+    assertThat(pbNode.getChildrenCount()).as("graft must trim to the single receive the fold kept").isEqualTo(1);
+    assertThat(pbNode.getChildren(0).getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.MAILBOX_RECEIVE.getId());
   }
 
   /// A pipeline-breaker child does not have to be a single `MAILBOX_RECEIVE` operator. A plugin opchain converter
@@ -313,14 +315,13 @@ public class MultiStageStatsTreeEncoderTest {
     Worker.MultiStageStatsTree tree = MultiStageStatsTreeEncoder.encode(send, stats, op -> List.of(), pbRoot);
 
     Worker.StageStatsNode pbNode = tree.getCurrentStage().getChildren(0).getChildren(0);
-    Assert.assertEquals(pbNode.getOperatorTypeId(), MultiStageOperator.Type.PIPELINE_BREAKER.getId());
-    Assert.assertEquals(pbNode.getChildrenCount(), 1, "graft must keep only the child the fold kept");
+    assertThat(pbNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.PIPELINE_BREAKER.getId());
+    assertThat(pbNode.getChildrenCount()).as("graft must keep only the child the fold kept").isEqualTo(1);
     Worker.StageStatsNode childNode = pbNode.getChildren(0);
-    Assert.assertEquals(childNode.getOperatorTypeId(), MultiStageOperator.Type.TRANSFORM.getId());
-    Assert.assertEquals(deserialize(childNode.getStatMap(), TransformOperator.StatKey.class), childRootStat);
-    Assert.assertEquals(childNode.getChildrenCount(), 1);
-    Assert.assertEquals(childNode.getChildren(0).getOperatorTypeId(),
-        MultiStageOperator.Type.MAILBOX_RECEIVE.getId());
+    assertThat(childNode.getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.TRANSFORM.getId());
+    assertThat(deserialize(childNode.getStatMap(), TransformOperator.StatKey.class)).isEqualTo(childRootStat);
+    assertThat(childNode.getChildrenCount()).isEqualTo(1);
+    assertThat(childNode.getChildren(0).getOperatorTypeId()).isEqualTo(MultiStageOperator.Type.MAILBOX_RECEIVE.getId());
   }
 
   /// When the stage did not fold the pipeline breaker (e.g. `skip.pipeline.breaker.stats=true`), the leaf's flat
@@ -341,8 +342,8 @@ public class MultiStageStatsTreeEncoderTest {
             .addLastOperator(MultiStageOperator.Type.MAILBOX_SEND, new StatMap<>(MailboxSendOperator.StatKey.class)))
         .build();
 
-    Assert.assertThrows(IllegalStateException.class,
-        () -> MultiStageStatsTreeEncoder.encode(send, stats, op -> List.of(), pbRoot));
+    assertThatThrownBy(() -> MultiStageStatsTreeEncoder.encode(send, stats, op -> List.of(), pbRoot))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   // ---- helpers ----

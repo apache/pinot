@@ -26,10 +26,7 @@ import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotSame;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class ChannelManagerTest {
@@ -68,12 +65,12 @@ public class ChannelManagerTest {
     ChannelManager channelManager = new ChannelManager(null, 4_000_000, Duration.ofDays(365),
         CommonConstants.MultiStageQueryRunner.DEFAULT_GRPC_WRITE_BUFFER_HIGH_WATER_MARK_BYTES,
         CommonConstants.MultiStageQueryRunner.DEFAULT_GRPC_WRITE_BUFFER_LOW_WATER_MARK_BYTES, keepAlive);
-    assertSame(channelManager.getKeepAliveConfig(), keepAlive);
+    assertThat(channelManager.getKeepAliveConfig()).isSameAs(keepAlive);
     // Building a channel with keep-alive enabled must not throw: gRPC rejects a non-positive keepAliveTime, and the
     // enabled check that prevents that lives in GrpcKeepAliveConfig rather than at this call site.
     ManagedChannel channel = channelManager.getChannel("localhost", 12346);
     try {
-      assertSame(channelManager.getChannel("localhost", 12346), channel);
+      assertThat(channelManager.getChannel("localhost", 12346)).isSameAs(channel);
     } finally {
       channel.shutdownNow();
     }
@@ -83,18 +80,18 @@ public class ChannelManagerTest {
   @Test
   public void testRefreshChannel() {
     ChannelManager channelManager = newChannelManager();
-    assertFalse(channelManager.refreshChannel("localhost", 12348));
+    assertThat(channelManager.refreshChannel("localhost", 12348)).isFalse();
     ManagedChannel channel = channelManager.getChannel("localhost", 12348);
     try {
       // Nothing listens there: the connect attempt fails, but takes the channel out of IDLE
       channel.getState(true);
-      assertTrue(channelManager.refreshChannel("localhost", 12348));
+      assertThat(channelManager.refreshChannel("localhost", 12348)).isTrue();
       // A stale connection fails many streams at once: only the first one drops the connection
-      assertFalse(channelManager.refreshChannel("localhost", 12348));
+      assertThat(channelManager.refreshChannel("localhost", 12348)).isFalse();
       TestUtils.waitForCondition(aVoid -> channel.getState(false) == ConnectivityState.IDLE, 10_000L,
           "The channel did not go back to IDLE");
-      assertFalse(channel.isShutdown());
-      assertSame(channelManager.getChannel("localhost", 12348), channel);
+      assertThat(channel.isShutdown()).isFalse();
+      assertThat(channelManager.getChannel("localhost", 12348)).isSameAs(channel);
 
       // Once a second has passed, the channel can be refreshed again
       channel.getState(true);
@@ -110,17 +107,17 @@ public class ChannelManagerTest {
   @Test
   public void testRetireChannelAndShutdown() {
     ChannelManager channelManager = newChannelManager();
-    assertFalse(channelManager.retireChannel("localhost", 12349));
+    assertThat(channelManager.retireChannel("localhost", 12349)).isFalse();
     ManagedChannel retired = channelManager.getChannel("localhost", 12349);
-    assertTrue(channelManager.retireChannel("localhost", 12349));
-    assertTrue(retired.isShutdown());
+    assertThat(channelManager.retireChannel("localhost", 12349)).isTrue();
+    assertThat(retired.isShutdown()).isTrue();
     ManagedChannel replacement = channelManager.getChannel("localhost", 12349);
-    assertNotSame(replacement, retired);
+    assertThat(replacement).isNotSameAs(retired);
 
     ManagedChannel other = channelManager.getChannel("localhost", 12350);
     channelManager.shutdown();
-    assertTrue(replacement.isShutdown());
-    assertTrue(other.isShutdown());
+    assertThat(replacement.isShutdown()).isTrue();
+    assertThat(other.isShutdown()).isTrue();
   }
 
   private static ChannelManager newChannelManager() {

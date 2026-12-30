@@ -28,11 +28,11 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.core.common.datablock.DataBlockBuilder;
 import org.apache.pinot.core.common.datablock.DataBlockTestUtils;
 import org.mockito.Mockito;
-import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class BlockSplitterTest {
@@ -104,16 +104,16 @@ public class BlockSplitterTest {
   private void validateNonSplittableBlock(BaseDataBlock nonSplittableBlock) {
     SerializedDataBlock block = new SerializedDataBlock(nonSplittableBlock);
     Iterator<? extends MseBlock.Data> mseBlocks = BlockSplitter.DEFAULT.split(block, 4 * 1024 * 1024);
-    Assert.assertTrue(mseBlocks.hasNext());
-    Assert.assertSame(mseBlocks.next(), block);
-    Assert.assertFalse(mseBlocks.hasNext());
+    assertThat(mseBlocks).hasNext();
+    assertThat(mseBlocks.next()).isSameAs(block);
+    assertThat(mseBlocks).isExhausted();
   }
 
   private void validateBlocks(Iterator<? extends MseBlock> blocks, List<Object[]> rows, DataSchema dataSchema) {
     int rowId = 0;
     while (blocks.hasNext()) {
       MseBlock block = blocks.next();
-      Assert.assertTrue(block.isData());
+      assertThat(block.isData()).isTrue();
       for (Object[] row : ((MseBlock.Data) block).asRowHeap().getRows()) {
         for (int colId = 0; colId < dataSchema.getColumnNames().length; colId++) {
           if (row[colId] == null && rows.get(rowId)[colId] == null) {
@@ -122,9 +122,9 @@ public class BlockSplitterTest {
           ColumnDataType columnDataType = dataSchema.getColumnDataType(colId);
           Object actualVal = row[colId];
           Object expectedVal = rows.get(rowId)[colId];
-          Assert.assertEquals(actualVal, expectedVal,
-              "Error comparing split Block at (" + rowId + "," + colId + ")" + " of Type: " + columnDataType
-                  + "! expected: [" + expectedVal + "], actual: [" + actualVal + "]");
+          assertThat(actualVal)
+              .as("Split Block at (" + rowId + "," + colId + ") of Type: " + columnDataType)
+              .isEqualTo(expectedVal);
         }
         rowId++;
       }
@@ -139,8 +139,8 @@ public class BlockSplitterTest {
     RowHeapDataBlock view = Mockito.spy(new RowHeapDataBlock(List.<Object[]>of(new Object[]{1, 2}), schema)
         .project(new int[]{1}, new DataSchema(new String[]{"b"}, new ColumnDataType[]{ColumnDataType.INT})));
     Iterator<? extends MseBlock.Data> splits = BlockSplitter.DEFAULT.split(view, 4 * 1024 * 1024);
-    Assert.assertSame(splits.next(), view);
-    Assert.assertFalse(splits.hasNext());
+    assertThat(splits.next()).isSameAs(view);
+    assertThat(splits).isExhausted();
     Mockito.verify(view, Mockito.never()).getRows();
   }
 }

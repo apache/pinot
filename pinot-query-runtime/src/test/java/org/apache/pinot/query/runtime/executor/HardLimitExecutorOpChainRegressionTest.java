@@ -40,11 +40,10 @@ import org.apache.pinot.spi.query.QueryThreadExceedStrategy;
 import org.mockito.Mockito;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
 
 
 /// Regression test for the opchain leak that [HardLimitExecutor] used to cause when it re-checked the limit at run
@@ -132,13 +131,13 @@ public class HardLimitExecutorOpChainRegressionTest {
       scheduler.register(getChain(operatorA));
       scheduler.register(getChain(operatorB));
     }
-    assertEquals(deferred._queued.size(), 2, "both opchains must have been accepted by the executor");
-    assertEquals(scheduler.activeRequestCount(), 1);
+    assertThat(deferred._queued).as("both opchains must have been accepted by the executor").hasSize(2);
+    assertThat(scheduler.activeRequestCount()).isEqualTo(1);
 
     // Start A: the HardLimitExecutor wrapper increments _running to 1 and A blocks inside nextBlock().
     Thread threadA = new Thread(deferred._queued.get(0), "opchain-a");
     threadA.start();
-    assertTrue(aStarted.await(10, TimeUnit.SECONDS), "A did not start");
+    assertThat(aStarted.await(10, TimeUnit.SECONDS)).as("A did not start").isTrue();
 
     // Start B: it passed the submit-time check, so it must run even though A pushed the counter to the limit. It runs
     // on this thread, so an exception from the executor would fail the test here.
@@ -151,6 +150,8 @@ public class HardLimitExecutorOpChainRegressionTest {
     threadA.join(TimeUnit.SECONDS.toMillis(10));
     verify(operatorA).close();
 
-    assertEquals(scheduler.activeRequestCount(), 0, "every opchain completed, so no request may stay active");
+    assertThat(scheduler.activeRequestCount())
+        .as("every opchain completed, so no request may stay active")
+        .isEqualTo(0);
   }
 }

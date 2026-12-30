@@ -61,18 +61,14 @@ import org.apache.pinot.spi.trace.RequestContext;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.util.TestUtils;
 import org.mockito.Mockito;
-import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
 
 
 public class QueryDispatcherTest extends QueryTestSet {
@@ -109,10 +105,10 @@ public class QueryDispatcherTest extends QueryTestSet {
 
   @Test
   public void testMandatoryStatsUseRemainingQueryBudget() {
-    assertEquals(QueryDispatcher.statsWaitMs(1000, 0, true), 1000L);
-    assertEquals(QueryDispatcher.statsWaitMs(1000, 0, false), 0L);
-    assertEquals(QueryDispatcher.statsWaitMs(10, 50, false), 10L);
-    assertEquals(QueryDispatcher.statsWaitMs(-1, 50, true), 0L);
+    assertThat(QueryDispatcher.statsWaitMs(1000, 0, true)).isEqualTo(1000L);
+    assertThat(QueryDispatcher.statsWaitMs(1000, 0, false)).isEqualTo(0L);
+    assertThat(QueryDispatcher.statsWaitMs(10, 50, false)).isEqualTo(10L);
+    assertThat(QueryDispatcher.statsWaitMs(-1, 50, true)).isEqualTo(0L);
   }
 
 
@@ -125,22 +121,22 @@ public class QueryDispatcherTest extends QueryTestSet {
         new QueryDispatcher(Mockito.mock(MailboxService.class), Mockito.mock(FailureDetector.class), null, false,
             Duration.ofSeconds(1));
     try {
-      Assert.assertFalse(dispatcher.isEnableProtoSegmentList(), "The encoding must ship disabled");
+      assertThat(dispatcher.isEnableProtoSegmentList()).as("The encoding must ship disabled").isFalse();
 
       dispatcher.onChange(Set.of(key), Map.of(key, "true"));
-      Assert.assertTrue(dispatcher.isEnableProtoSegmentList(), "Cluster config must turn the encoding on");
+      assertThat(dispatcher.isEnableProtoSegmentList()).as("Cluster config must turn the encoding on").isTrue();
 
       dispatcher.onChange(Set.of(key), Map.of(key, "false"));
-      Assert.assertFalse(dispatcher.isEnableProtoSegmentList(), "Cluster config must turn the encoding off again");
+      assertThat(dispatcher.isEnableProtoSegmentList()).as("Cluster config must turn the encoding off again").isFalse();
 
       // A change that does not touch the key leaves it alone.
       dispatcher.onChange(Set.of(key), Map.of(key, "TRUE"));
       dispatcher.onChange(Set.of("some.other.key"), Map.of("some.other.key", "x"));
-      Assert.assertTrue(dispatcher.isEnableProtoSegmentList());
+      assertThat(dispatcher.isEnableProtoSegmentList()).isTrue();
 
       // Anything that is not a boolean reads as disabled, the safe direction.
       dispatcher.onChange(Set.of(key), Map.of(key, "SAFE"));
-      Assert.assertFalse(dispatcher.isEnableProtoSegmentList());
+      assertThat(dispatcher.isEnableProtoSegmentList()).isFalse();
     } finally {
       dispatcher.shutdown();
     }
@@ -155,11 +151,12 @@ public class QueryDispatcherTest extends QueryTestSet {
         new QueryDispatcher(Mockito.mock(MailboxService.class), Mockito.mock(FailureDetector.class), null, false,
             Duration.ofSeconds(1), 0, 0, false, false, CommonConstants.Broker.DEFAULT_STREAM_STATS_DRAIN_MS, true);
     try {
-      Assert.assertTrue(dispatcher.isEnableProtoSegmentList(), "The static broker config seeds the value");
+      assertThat(dispatcher.isEnableProtoSegmentList()).as("The static broker config seeds the value").isTrue();
 
       dispatcher.onChange(Set.of(key), Map.of());
-      Assert.assertFalse(dispatcher.isEnableProtoSegmentList(),
-          "Clearing the key must fall back to the legacy encoding");
+      assertThat(dispatcher.isEnableProtoSegmentList())
+          .as("Clearing the key must fall back to the legacy encoding")
+          .isFalse();
     } finally {
       dispatcher.shutdown();
     }
@@ -181,15 +178,15 @@ public class QueryDispatcherTest extends QueryTestSet {
       // Connecting fails, but takes the channel out of IDLE
       channel.getState(true);
       dispatcher.onServerEnabled(serverInstance("Server_localhost_8098", port));
-      Assert.assertSame(dispatcher.getOrCreateDispatchClient(server), client);
+      assertThat(dispatcher.getOrCreateDispatchClient(server)).isSameAs(client);
       TestUtils.waitForCondition(aVoid -> channel.getState(false) == ConnectivityState.IDLE, 10_000L,
           "The channel did not go back to IDLE");
-      Assert.assertFalse(channel.isShutdown());
+      assertThat(channel.isShutdown()).isFalse();
 
       // The server restarted on another port
       dispatcher.onServerEnabled(serverInstance("Server_localhost_8098", port + 1));
-      Assert.assertTrue(channel.isShutdown());
-      Assert.assertNotSame(dispatcher.getOrCreateDispatchClient(server), client);
+      assertThat(channel.isShutdown()).isTrue();
+      assertThat(dispatcher.getOrCreateDispatchClient(server)).isNotSameAs(client);
     } finally {
       dispatcher.shutdown();
     }
@@ -212,9 +209,10 @@ public class QueryDispatcherTest extends QueryTestSet {
       dispatcher.onServerEnabled(serverInstance("Server_localhost_8099", port));
       dispatcher.onServerEnabled(serverInstance("Server_localhost_8098", port + 1));
 
-      Assert.assertFalse(client.getChannel().isShutdown());
-      Assert.assertSame(dispatcher.getOrCreateDispatchClient(
-          new QueryServerInstance("Server_localhost_8099", "localhost", port, 8101)), client);
+      assertThat(client.getChannel().isShutdown()).isFalse();
+      assertThat(dispatcher.getOrCreateDispatchClient(
+              new QueryServerInstance("Server_localhost_8099", "localhost", port, 8101)))
+          .isSameAs(client);
     } finally {
       dispatcher.shutdown();
     }
@@ -225,8 +223,8 @@ public class QueryDispatcherTest extends QueryTestSet {
   public void testDispatchChannelRefreshIsDebounced() {
     DispatchClient client = new DispatchClient("localhost", QueryTestUtils.getAvailablePort(), null);
     try {
-      Assert.assertTrue(client.refreshChannel());
-      Assert.assertFalse(client.refreshChannel());
+      assertThat(client.refreshChannel()).isTrue();
+      assertThat(client.refreshChannel()).isFalse();
       TestUtils.waitForCondition(aVoid -> client.refreshChannel(), 10_000L, "The channel was not refreshed again");
     } finally {
       client.getChannel().shutdownNow();
@@ -246,15 +244,15 @@ public class QueryDispatcherTest extends QueryTestSet {
     QueryServerInstance instance = new QueryServerInstance(instanceId, "localhost", port, 8101);
     QueryServer queryServer = new QueryServer(port, Mockito.mock(QueryRunner.class));
     try {
-      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.UNKNOWN);
+      assertThat(dispatcher.checkConnectivityToInstance(instanceId)).isEqualTo(FailureDetector.ServerState.UNKNOWN);
 
       // What a dispatch does
       dispatcher.recordDispatchAddress(instance);
       ManagedChannel channel = dispatcher.getOrCreateDispatchClient(instance).getChannel();
-      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.UNHEALTHY);
+      assertThat(dispatcher.checkConnectivityToInstance(instanceId)).isEqualTo(FailureDetector.ServerState.UNHEALTHY);
       TestUtils.waitForCondition(aVoid -> channel.getState(false) == ConnectivityState.TRANSIENT_FAILURE, 10_000L,
           "Connecting did not fail");
-      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.UNHEALTHY);
+      assertThat(dispatcher.checkConnectivityToInstance(instanceId)).isEqualTo(FailureDetector.ServerState.UNHEALTHY);
 
       queryServer.start();
       TestUtils.waitForCondition(
@@ -265,11 +263,11 @@ public class QueryDispatcherTest extends QueryTestSet {
       QueryServerInstance movedInstance =
           new QueryServerInstance(instanceId, "localhost", QueryTestUtils.getAvailablePort(), 8101);
       dispatcher.getOrCreateDispatchClient(movedInstance);
-      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.HEALTHY);
+      assertThat(dispatcher.checkConnectivityToInstance(instanceId)).isEqualTo(FailureDetector.ServerState.HEALTHY);
 
       // A dispatch does: the instance moved to another port, where nothing listens
       dispatcher.recordDispatchAddress(movedInstance);
-      Assert.assertEquals(dispatcher.checkConnectivityToInstance(instanceId), FailureDetector.ServerState.UNHEALTHY);
+      assertThat(dispatcher.checkConnectivityToInstance(instanceId)).isEqualTo(FailureDetector.ServerState.UNHEALTHY);
     } finally {
       dispatcher.shutdown();
       queryServer.shutdown();
@@ -285,10 +283,10 @@ public class QueryDispatcherTest extends QueryTestSet {
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
       _queryDispatcher.submit(REQUEST_ID_GEN.getAndIncrement(), dispatchableSubPlan, 10_000L, servers, Map.of());
     }
-    Assert.assertFalse(servers.isEmpty());
+    assertThat(servers).isNotEmpty();
     for (QueryServerInstance server : servers) {
-      Assert.assertEquals(_queryDispatcher.checkConnectivityToInstance(server.getInstanceId()),
-          FailureDetector.ServerState.HEALTHY);
+      assertThat(_queryDispatcher.checkConnectivityToInstance(server.getInstanceId()))
+          .isEqualTo(FailureDetector.ServerState.HEALTHY);
     }
   }
 
@@ -328,11 +326,10 @@ public class QueryDispatcherTest extends QueryTestSet {
     Mockito.doThrow(new RuntimeException("foo")).when(failingQueryServer).submit(Mockito.any(), Mockito.any());
     DispatchableSubPlan dispatchableSubPlan = _queryEnvironment.planQuery(sql);
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
-      _queryDispatcher.submit(REQUEST_ID_GEN.getAndIncrement(), dispatchableSubPlan, 10_000L, new HashSet<>(),
-          Map.of());
-      Assert.fail("Method call above should have failed");
-    } catch (Exception e) {
-      Assert.assertTrue(e.getMessage().contains("Error dispatching query"));
+      assertThatThrownBy(() -> _queryDispatcher.submit(REQUEST_ID_GEN.getAndIncrement(), dispatchableSubPlan, 10_000L,
+          new HashSet<>(), Map.of()))
+          .isInstanceOf(Exception.class)
+          .hasMessageContaining("Error dispatching query");
     }
     Mockito.reset(failingQueryServer);
   }
@@ -356,10 +353,10 @@ public class QueryDispatcherTest extends QueryTestSet {
     RequestContext context = new DefaultRequestContext();
     context.setRequestId(REQUEST_ID_GEN.getAndIncrement());
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
-      RuntimeException e = expectThrows(RuntimeException.class,
-          () -> _queryDispatcher.explain(context, fragment, 10_000L, Map.of()));
-      assertTrue(e.getMessage().contains("foo"), e.getMessage());
-      assertEquals(QueryErrorCode.fromThrowable(e, null), expected);
+      assertThatThrownBy(() -> _queryDispatcher.explain(context, fragment, 10_000L, Map.of()))
+          .isInstanceOf(RuntimeException.class)
+          .hasMessageContaining("foo")
+          .satisfies(e -> assertThat(QueryErrorCode.fromThrowable(e, null)).isEqualTo(expected));
     } finally {
       _queryRunners.forEach(Mockito::reset);
     }
@@ -380,10 +377,9 @@ public class QueryDispatcherTest extends QueryTestSet {
     context.setRequestId(requestId);
     DispatchableSubPlan dispatchableSubPlan = _queryEnvironment.planQuery(sql);
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
-      _queryDispatcher.submitAndReduce(context, dispatchableSubPlan, 10_000L, Map.of());
-      Assert.fail("Method call above should have failed");
-    } catch (Exception e) {
-      Assert.assertTrue(e.getMessage().contains("Error dispatching query"));
+      assertThatThrownBy(() -> _queryDispatcher.submitAndReduce(context, dispatchableSubPlan, 10_000L, Map.of()))
+          .isInstanceOf(Exception.class)
+          .hasMessageContaining("Error dispatching query");
     }
     // wait just a little, until the cancel is being called.
     Thread.sleep(50);
@@ -406,9 +402,7 @@ public class QueryDispatcherTest extends QueryTestSet {
       // will throw b/c mailboxService is mocked
       QueryDispatcher.QueryResult queryResult =
           _queryDispatcher.submitAndReduce(context, dispatchableSubPlan, 10_000L, Map.of());
-      if (queryResult.getProcessingException() == null) {
-        Assert.fail("Method call above should have failed");
-      }
+      assertThat(queryResult.getProcessingException()).as("Method call above should have failed").isNotNull();
     } catch (NullPointerException e) {
       // Expected
     }
@@ -431,11 +425,10 @@ public class QueryDispatcherTest extends QueryTestSet {
     }).when(failingQueryServer).submit(Mockito.any(), Mockito.any());
     DispatchableSubPlan dispatchableSubPlan = _queryEnvironment.planQuery(sql);
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
-      _queryDispatcher.submit(REQUEST_ID_GEN.getAndIncrement(), dispatchableSubPlan, 10_000L, new HashSet<>(),
-          Map.of());
-      Assert.fail("Method call above should have failed");
-    } catch (Exception e) {
-      Assert.assertTrue(e.getMessage().contains("Error dispatching query"));
+      assertThatThrownBy(() -> _queryDispatcher.submit(REQUEST_ID_GEN.getAndIncrement(), dispatchableSubPlan, 10_000L,
+          new HashSet<>(), Map.of()))
+          .isInstanceOf(Exception.class)
+          .hasMessageContaining("Error dispatching query");
     }
     Mockito.reset(failingQueryServer);
   }
@@ -453,12 +446,10 @@ public class QueryDispatcherTest extends QueryTestSet {
     }).when(failingQueryServer).submit(Mockito.any(), Mockito.any());
     DispatchableSubPlan dispatchableSubPlan = _queryEnvironment.planQuery(sql);
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
-      _queryDispatcher.submit(REQUEST_ID_GEN.getAndIncrement(), dispatchableSubPlan, 200L, new HashSet<>(), Map.of());
-      Assert.fail("Method call above should have failed");
-    } catch (Exception e) {
-      String message = e.getMessage();
-      Assert.assertTrue(
-          message.contains("Timed out waiting for response") || message.contains("Error dispatching query"));
+      assertThatThrownBy(() -> _queryDispatcher.submit(REQUEST_ID_GEN.getAndIncrement(), dispatchableSubPlan, 200L,
+          new HashSet<>(), Map.of()))
+          .isInstanceOf(Exception.class)
+          .hasMessageFindingMatch("Timed out waiting for response|Error dispatching query");
     }
     neverClosingLatch.countDown();
     Mockito.reset(failingQueryServer);
@@ -489,10 +480,9 @@ public class QueryDispatcherTest extends QueryTestSet {
 
     DispatchableSubPlan plan = _queryEnvironment.planQuery(sql);
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
-      _queryDispatcher.submitAndReduce(context, plan, 10_000L, Map.of(), statsManager);
-      Assert.fail("Should have thrown");
-    } catch (Exception e) {
-      Assert.assertTrue(e.getMessage().contains("Error dispatching query"));
+      assertThatThrownBy(() -> _queryDispatcher.submitAndReduce(context, plan, 10_000L, Map.of(), statsManager))
+          .isInstanceOf(Exception.class)
+          .hasMessageContaining("Error dispatching query");
     }
 
     Mockito.verifyNoInteractions(statsManager);
@@ -537,7 +527,7 @@ public class QueryDispatcherTest extends QueryTestSet {
         expectedInstanceIds.add(server.getInstanceId());
       }
     }
-    Assert.assertFalse(expectedInstanceIds.isEmpty());
+    assertThat(expectedInstanceIds).isNotEmpty();
 
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
       _queryDispatcher.submitAndReduce(context, plan, 10_000L, Map.of(), statsManager);
@@ -555,9 +545,11 @@ public class QueryDispatcherTest extends QueryTestSet {
     try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
       for (String instanceId : expectedInstanceIds) {
         Integer numInFlight = statsManager.fetchNumInFlightRequestsForServer(instanceId);
-        Assert.assertNotNull(numInFlight, "Expected stats entry for " + instanceId);
-        Assert.assertEquals(numInFlight.intValue(), 0,
-            "Expected 0 in-flight requests for " + instanceId + " after submitAndReduce returns");
+        assertThat(numInFlight)
+            .as("Expected stats entry for " + instanceId)
+            .isNotNull()
+            .as("Expected 0 in-flight requests for " + instanceId + " after submitAndReduce returns")
+            .isEqualTo(0);
       }
     }
 
@@ -594,18 +586,19 @@ public class QueryDispatcherTest extends QueryTestSet {
       QueryProcessingException expected) {
     QueryProcessingException resolved = QueryDispatcher.resolveStreamModeError(error, fanOutCause);
     if (expected == error) {
-      assertSame(resolved, error);
+      assertThat(resolved).isSameAs(error);
     } else {
-      assertNotNull(resolved);
-      assertEquals(resolved.getErrorCode(), expected.getErrorCode());
-      assertEquals(resolved.getMessage(), expected.getMessage());
+      assertThat(resolved).isNotNull();
+      assertThat(resolved.getErrorCode()).isEqualTo(expected.getErrorCode());
+      assertThat(resolved.getMessage()).isEqualTo(expected.getMessage());
     }
   }
 
   @Test
   public void testResolveStreamModeErrorWithoutError() {
-    assertNull(QueryDispatcher.resolveStreamModeError(null,
-        new OpChainFailure(QueryErrorCode.QUERY_EXECUTION.getId(), "boom")));
+    assertThat(QueryDispatcher.resolveStreamModeError(null,
+            new OpChainFailure(QueryErrorCode.QUERY_EXECUTION.getId(), "boom")))
+        .isNull();
   }
 
   /// A user cancel of a stream-mode query goes over the unary cancel RPC, outside the session. The dispatcher still
@@ -620,7 +613,7 @@ public class QueryDispatcherTest extends QueryTestSet {
       _queryDispatcher.submitWithStream(requestId, plan, 10_000L, new HashSet<>(), Map.of(), session);
     }
 
-    assertTrue(_queryDispatcher.cancel(requestId));
+    assertThat(_queryDispatcher.cancel(requestId)).isTrue();
     // This failure also fans out a cancel, which closes the streams that the submit opened
     session.recordOpChainComplete(Worker.OpChainComplete.newBuilder()
         .setStageId(1)
@@ -628,6 +621,6 @@ public class QueryDispatcherTest extends QueryTestSet {
         .setErrorCode(QueryErrorCode.QUERY_EXECUTION.getId())
         .setErrorMsg("Mailbox closed")
         .build());
-    assertNull(session.getFanOutCause());
+    assertThat(session.getFanOutCause()).isNull();
   }
 }

@@ -38,13 +38,10 @@ import org.testng.annotations.Test;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.INT;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.LONG;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.STRING;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
 
 
 public class SortOperatorTest {
@@ -78,7 +75,7 @@ public class SortOperatorTest {
     MseBlock block = operator.nextBlock();
 
     // Then:
-    assertTrue(block.isError(), "expected error block to propagate");
+    assertThat(block.isError()).as("expected error block to propagate").isTrue();
   }
 
   @Test
@@ -93,7 +90,7 @@ public class SortOperatorTest {
     MseBlock block = operator.nextBlock();
 
     // Then:
-    assertTrue(block.isSuccess(), "expected EOS block to propagate");
+    assertThat(block.isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -109,10 +106,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1});
-    assertEquals(resultRows.get(1), new Object[]{2});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{1}, new Object[]{2});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
 
@@ -129,10 +124,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{2, 1});
-    assertEquals(resultRows.get(1), new Object[]{1, 2});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{2, 1}, new Object[]{1, 2});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -148,10 +141,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{"a"});
-    assertEquals(resultRows.get(1), new Object[]{"b"});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{"a"}, new Object[]{"b"});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -167,10 +158,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{2});
-    assertEquals(resultRows.get(1), new Object[]{1});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{2}, new Object[]{1});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -186,10 +175,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{2});
-    assertEquals(resultRows.get(1), new Object[]{3});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{2}, new Object[]{3});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -205,10 +192,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{2});
-    assertEquals(resultRows.get(1), new Object[]{3});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{2}, new Object[]{3});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -224,9 +209,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{2});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -242,9 +226,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{2});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -261,9 +244,10 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1, "expected 1 element even though fetch is 2 because of max limit");
-    assertEquals(resultRows.get(0), new Object[]{1});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows)
+        .as("expected 1 element even though fetch is 2 because of max limit")
+        .containsExactly(new Object[]{1});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -279,11 +263,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{1});
-    assertEquals(resultRows.get(1), new Object[]{2});
-    assertEquals(resultRows.get(2), new Object[]{3});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{1}, new Object[]{2}, new Object[]{3});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -299,10 +280,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1});
-    assertEquals(resultRows.get(1), new Object[]{2});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{1}, new Object[]{2});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
 
@@ -320,11 +299,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{1, 1});
-    assertEquals(resultRows.get(1), new Object[]{1, 2});
-    assertEquals(resultRows.get(2), new Object[]{1, 3});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{1, 1}, new Object[]{1, 2}, new Object[]{1, 3});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -341,11 +317,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{1, 3});
-    assertEquals(resultRows.get(1), new Object[]{1, 2});
-    assertEquals(resultRows.get(2), new Object[]{1, 1});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{1, 3}, new Object[]{1, 2}, new Object[]{1, 1});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -361,11 +334,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{1});
-    assertEquals(resultRows.get(1), new Object[]{2});
-    assertEquals(resultRows.get(2), new Object[]{null});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{1}, new Object[]{2}, new Object[]{null});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -381,11 +351,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{null});
-    assertEquals(resultRows.get(1), new Object[]{1});
-    assertEquals(resultRows.get(2), new Object[]{2});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{null}, new Object[]{1}, new Object[]{2});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -402,11 +369,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{1});
-    assertEquals(resultRows.get(1), new Object[]{2});
-    assertEquals(resultRows.get(2), new Object[]{null});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{1}, new Object[]{2}, new Object[]{null});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -423,11 +387,8 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{null, 1});
-    assertEquals(resultRows.get(1), new Object[]{1, 1});
-    assertEquals(resultRows.get(2), new Object[]{1, null});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(new Object[]{null, 1}, new Object[]{1, 1}, new Object[]{1, null});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   @Test
@@ -449,11 +410,11 @@ public class SortOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{largeValue});
-    assertEquals(resultRows.get(1), new Object[]{largeValue + 1});
-    assertEquals(resultRows.get(2), new Object[]{largeValue + 2});
-    assertTrue(operator.nextBlock().isSuccess(), "expected EOS block to propagate");
+    assertThat(resultRows).containsExactly(
+        new Object[]{largeValue},
+        new Object[]{largeValue + 1},
+        new Object[]{largeValue + 2});
+    assertThat(operator.nextBlock().isSuccess()).as("expected EOS block to propagate").isTrue();
   }
 
   // --------------------------------------------------------------------------------------------------------------
@@ -468,8 +429,10 @@ public class SortOperatorTest {
 
     SortOperator operator = getOperator(schema, collations, 10, 0);
 
-    assertTrue(operator instanceof TopNSortOperator, "a fetch bounds the result, so a bounded heap is enough");
-    assertEquals(operator.toExplainString(), "SORT_TOP_N");
+    assertThat(operator)
+        .as("a fetch bounds the result, so a bounded heap is enough")
+        .isInstanceOf(TopNSortOperator.class);
+    assertThat(operator.toExplainString()).isEqualTo("SORT_TOP_N");
   }
 
   @Test
@@ -480,8 +443,10 @@ public class SortOperatorTest {
     // No fetch, and the production broker response limit is Integer.MAX_VALUE, so no bound exists.
     SortOperator operator = getOperator(schema, collations, -1, 0);
 
-    assertTrue(operator instanceof FullSortOperator, "without a bound every row has to be buffered and sorted");
-    assertEquals(operator.toExplainString(), "SORT_FULL");
+    assertThat(operator)
+        .as("without a bound every row has to be buffered and sorted")
+        .isInstanceOf(FullSortOperator.class);
+    assertThat(operator.toExplainString()).isEqualTo("SORT_FULL");
   }
 
   /// A SortedMailboxReceiveOperator input gets no special treatment: it is sorted again. Skipping the sort would save
@@ -499,7 +464,9 @@ public class SortOperatorTest {
 
     SortOperator operator = getOperator(schema, collations, 10, 0);
 
-    assertTrue(operator instanceof TopNSortOperator, "a collation is honored regardless of the input operator type");
+    assertThat(operator)
+        .as("a collation is honored regardless of the input operator type")
+        .isInstanceOf(TopNSortOperator.class);
     assertBlockRows(operator.nextBlock(), new Object[]{1}, new Object[]{2});
   }
 
@@ -509,7 +476,7 @@ public class SortOperatorTest {
 
     SortOperator operator = getOperator(schema, List.of(), 10, 0);
 
-    assertTrue(operator instanceof LimitSortOperator, "a plain LIMIT needs no ordering at all");
+    assertThat(operator).as("a plain LIMIT needs no ordering at all").isInstanceOf(LimitSortOperator.class);
   }
 
   // --------------------------------------------------------------------------------------------------------------
@@ -526,9 +493,9 @@ public class SortOperatorTest {
         .thenReturn(block(schema, new Object[]{3})).thenReturn(SuccessMseBlock.INSTANCE);
     SortOperator operator = getOperator(schema, List.of(), 10, 0);
 
-    assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().size(), 2);
-    assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().size(), 1);
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows()).hasSize(2);
+    assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows()).hasSize(1);
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   /// The offset can be consumed part way through a block and can span several blocks, and the fetch can be reached
@@ -544,9 +511,10 @@ public class SortOperatorTest {
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
-    assertEquals(rows.size(), 1);
-    assertEquals(rows.get(0), new Object[]{4});
-    assertTrue(operator.nextBlock().isSuccess(), "input must be early terminated once the fetch is satisfied");
+    assertThat(rows).containsExactly(new Object[]{4});
+    assertThat(operator.nextBlock().isSuccess())
+        .as("input must be early terminated once the fetch is satisfied")
+        .isTrue();
   }
 
   /// A buffering implementation still hands its result back in slices. Without this a `LIMIT 1000000` produces one
@@ -567,7 +535,7 @@ public class SortOperatorTest {
     assertBlockRows(operator.nextBlock(), new Object[]{1}, new Object[]{2});
     assertBlockRows(operator.nextBlock(), new Object[]{3}, new Object[]{4});
     assertBlockRows(operator.nextBlock(), new Object[]{5});
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -579,10 +547,10 @@ public class SortOperatorTest {
     SortOperator operator = SortOperator.create(OperatorTestUtil.getTracingContext(), _input,
         new SortNode(-1, schema, PlanNode.NodeHint.EMPTY, List.of(), collations, -1, 0), 10, Integer.MAX_VALUE, 2);
 
-    assertTrue(operator instanceof FullSortOperator);
+    assertThat(operator).isInstanceOf(FullSortOperator.class);
     assertBlockRows(operator.nextBlock(), new Object[]{1}, new Object[]{2});
     assertBlockRows(operator.nextBlock(), new Object[]{3});
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   /// After a terminal block every further call must return that same block, whichever implementation ran.
@@ -593,10 +561,10 @@ public class SortOperatorTest {
     List<RelFieldCollation> collations = List.of(new RelFieldCollation(0, Direction.ASCENDING, NullDirection.LAST));
     SortOperator operator = getOperator(schema, collations);
 
-    assertTrue(operator.nextBlock().isData());
+    assertThat(operator.nextBlock().isData()).isTrue();
     MseBlock eos = operator.nextBlock();
-    assertTrue(eos.isSuccess());
-    assertSame(operator.nextBlock(), eos);
+    assertThat(eos.isSuccess()).isTrue();
+    assertThat(operator.nextBlock()).isSameAs(eos);
   }
 
   /// `requireSort` distinguishes the implementations that pay for a sort from the one that does not, so it must be
@@ -606,12 +574,12 @@ public class SortOperatorTest {
     DataSchema schema = new DataSchema(new String[]{"sort"}, new DataSchema.ColumnDataType[]{INT});
     List<RelFieldCollation> collations = List.of(new RelFieldCollation(0, Direction.ASCENDING, NullDirection.LAST));
 
-    assertTrue(getOperator(schema, collations, 10, 0).copyStatMaps()
-        .getBoolean(SortOperator.StatKey.REQUIRE_SORT));
-    assertTrue(getOperator(schema, collations, -1, 0).copyStatMaps()
-        .getBoolean(SortOperator.StatKey.REQUIRE_SORT));
-    assertFalse(getOperator(schema, List.of(), 10, 0).copyStatMaps()
-        .getBoolean(SortOperator.StatKey.REQUIRE_SORT));
+    assertThat(getOperator(schema, collations, 10, 0).copyStatMaps().getBoolean(SortOperator.StatKey.REQUIRE_SORT))
+        .isTrue();
+    assertThat(getOperator(schema, collations, -1, 0).copyStatMaps().getBoolean(SortOperator.StatKey.REQUIRE_SORT))
+        .isTrue();
+    assertThat(getOperator(schema, List.of(), 10, 0).copyStatMaps().getBoolean(SortOperator.StatKey.REQUIRE_SORT))
+        .isFalse();
   }
 
   private SortOperator getOperator(DataSchema schema, List<RelFieldCollation> collations, int fetch, int offset) {
@@ -624,11 +592,7 @@ public class SortOperatorTest {
   }
 
   private static void assertBlockRows(MseBlock block, Object[]... expected) {
-    List<Object[]> rows = ((MseBlock.Data) block).asRowHeap().getRows();
-    assertEquals(rows.size(), expected.length);
-    for (int i = 0; i < expected.length; i++) {
-      assertEquals(rows.get(i), expected[i]);
-    }
+    assertThat(((MseBlock.Data) block).asRowHeap().getRows()).containsExactly(expected);
   }
 
   private static RowHeapDataBlock block(DataSchema schema, Object[]... rows) {

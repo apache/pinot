@@ -34,10 +34,9 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
 
 
 public class FilterOperatorTest {
@@ -64,8 +63,8 @@ public class FilterOperatorTest {
     });
     FilterOperator operator = getOperator(inputSchema, RexExpression.Literal.TRUE);
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isError());
-    assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN).contains("filterError"));
+    assertThat(block.isError()).isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN)).contains("filterError");
   }
 
   @Test
@@ -76,7 +75,7 @@ public class FilterOperatorTest {
     when(_input.nextBlock()).thenReturn(SuccessMseBlock.INSTANCE);
     FilterOperator operator = getOperator(inputSchema, RexExpression.Literal.TRUE);
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isEos());
+    assertThat(block.isEos()).isTrue();
   }
 
   @Test
@@ -88,9 +87,7 @@ public class FilterOperatorTest {
         .thenReturn(SuccessMseBlock.INSTANCE);
     FilterOperator operator = getOperator(inputSchema, RexExpression.Literal.TRUE);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{0});
-    assertEquals(resultRows.get(1), new Object[]{1});
+    assertThat(resultRows).containsExactly(new Object[]{0}, new Object[]{1});
   }
 
   @Test
@@ -101,7 +98,7 @@ public class FilterOperatorTest {
     when(_input.nextBlock()).thenReturn(OperatorTestUtil.block(inputSchema, new Object[]{1}, new Object[]{2}))
         .thenReturn(SuccessMseBlock.INSTANCE);
     FilterOperator operator = getOperator(inputSchema, RexExpression.Literal.FALSE);
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test(expectedExceptions = IllegalStateException.class, expectedExceptionsMessageRegExp = "Filter operand must "
@@ -135,8 +132,7 @@ public class FilterOperatorTest {
     when(_input.nextBlock()).thenReturn(OperatorTestUtil.block(inputSchema, new Object[]{1, 1}, new Object[]{2, 0}));
     FilterOperator operator = getOperator(inputSchema, ref1);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{1, 1});
+    assertThat(resultRows).containsExactly(new Object[]{1, 1});
   }
 
   @Test
@@ -150,8 +146,7 @@ public class FilterOperatorTest {
         List.of(new RexExpression.InputRef(0), new RexExpression.InputRef(1)));
     FilterOperator operator = getOperator(inputSchema, andCall);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{1, 1});
+    assertThat(resultRows).containsExactly(new Object[]{1, 1});
   }
 
   @Test
@@ -165,9 +160,7 @@ public class FilterOperatorTest {
         List.of(new RexExpression.InputRef(0), new RexExpression.InputRef(1)));
     FilterOperator operator = getOperator(inputSchema, orCall);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1, 1});
-    assertEquals(resultRows.get(1), new Object[]{1, 0});
+    assertThat(resultRows).containsExactly(new Object[]{1, 1}, new Object[]{1, 0});
   }
 
   @Test
@@ -181,9 +174,8 @@ public class FilterOperatorTest {
         List.of(new RexExpression.InputRef(0)));
     FilterOperator operator = getOperator(inputSchema, notCall);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0)[0], 0);
-    assertEquals(resultRows.get(0)[1], 0);
+    assertThat(resultRows).hasSize(1);
+    assertThat(resultRows.get(0)).startsWith(0, 0);
   }
 
   @Test
@@ -198,8 +190,7 @@ public class FilterOperatorTest {
             List.of(new RexExpression.InputRef(0), new RexExpression.InputRef(1)));
     FilterOperator operator = getOperator(inputSchema, greaterThan);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{3, 2});
+    assertThat(resultRows).containsExactly(new Object[]{3, 2});
   }
 
   @Test
@@ -214,8 +205,7 @@ public class FilterOperatorTest {
             List.of(new RexExpression.InputRef(0), new RexExpression.Literal(ColumnDataType.STRING, "star")));
     FilterOperator operator = getOperator(inputSchema, startsWith);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{"starTree"});
+    assertThat(resultRows).containsExactly(new Object[]{"starTree"});
   }
 
   //@formatter:off

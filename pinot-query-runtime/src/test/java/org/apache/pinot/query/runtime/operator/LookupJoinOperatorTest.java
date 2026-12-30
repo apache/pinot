@@ -36,11 +36,9 @@ import org.apache.pinot.query.planner.plannode.TableScanNode;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
 
 
 /// Tests [LookupJoinOperator#compileKeyPlan], which decides where each value of the dimension table lookup key comes
@@ -80,9 +78,9 @@ public class LookupJoinOperatorTest {
     LookupJoinOperator.KeyPlan keyPlan = compileKeyPlan(
         List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE), joinKey(FACT_CURRENCY, DIM_CURRENCY)), List.of());
 
-    assertEquals(keyPlan._sources[KEY_CURRENCY], FACT_CURRENCY);
-    assertEquals(keyPlan._sources[KEY_RATE_START_DATE], FACT_RATE_START_DATE);
-    assertFalse(keyPlan._neverMatches);
+    assertThat(keyPlan._sources[KEY_CURRENCY]).isEqualTo(FACT_CURRENCY);
+    assertThat(keyPlan._sources[KEY_RATE_START_DATE]).isEqualTo(FACT_RATE_START_DATE);
+    assertThat(keyPlan._neverMatches).isFalse();
   }
 
   @Test
@@ -92,9 +90,9 @@ public class LookupJoinOperatorTest {
         compileKeyPlan(List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)),
             List.of(dimEqualsConstant(DIM_CURRENCY, ColumnDataType.STRING, "gbp")));
 
-    assertEquals(keyPlan._sources[KEY_RATE_START_DATE], FACT_RATE_START_DATE);
-    assertEquals(keyPlan._constants[KEY_CURRENCY], "gbp");
-    assertFalse(keyPlan._neverMatches);
+    assertThat(keyPlan._sources[KEY_RATE_START_DATE]).isEqualTo(FACT_RATE_START_DATE);
+    assertThat(keyPlan._constants[KEY_CURRENCY]).isEqualTo("gbp");
+    assertThat(keyPlan._neverMatches).isFalse();
   }
 
   @Test
@@ -106,9 +104,9 @@ public class LookupJoinOperatorTest {
         List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY), joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)),
         List.of(dimEqualsConstant(DIM_CURRENCY, ColumnDataType.STRING, "gbp")));
 
-    assertEquals(keyPlan._sources[KEY_CURRENCY], FACT_CURRENCY);
-    assertEquals(keyPlan._sources[KEY_RATE_START_DATE], FACT_RATE_START_DATE);
-    assertNull(keyPlan._constants[KEY_CURRENCY]);
+    assertThat(keyPlan._sources[KEY_CURRENCY]).isEqualTo(FACT_CURRENCY);
+    assertThat(keyPlan._sources[KEY_RATE_START_DATE]).isEqualTo(FACT_RATE_START_DATE);
+    assertThat(keyPlan._constants[KEY_CURRENCY]).isNull();
   }
 
   @Test
@@ -118,17 +116,17 @@ public class LookupJoinOperatorTest {
     LookupJoinOperator.KeyPlan keyPlan = compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY)),
         List.of(dimEqualsConstant(DIM_RATE_START_DATE, ColumnDataType.LONG, 1L)));
 
-    assertEquals(keyPlan._constants[KEY_RATE_START_DATE], 1L);
+    assertThat(keyPlan._constants[KEY_RATE_START_DATE]).isEqualTo(1L);
   }
 
   @Test
   public void testConstantOfAnotherTypeIsRejected() {
     // PrimaryKey compares values with equals, where an Integer never equals a Long, so a constant of the wrong type
     // misses every row. The planner is expected to have coerced it already.
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY)),
-            List.of(dimEqualsConstant(DIM_RATE_START_DATE, ColumnDataType.INT, 1))));
-    assertTrue(exception.getMessage().contains("got a constant of stored type: INT"), exception.getMessage());
+    assertThatThrownBy(() -> compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY)),
+        List.of(dimEqualsConstant(DIM_RATE_START_DATE, ColumnDataType.INT, 1))))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("got a constant of stored type: INT");
   }
 
   @Test
@@ -138,16 +136,16 @@ public class LookupJoinOperatorTest {
     LookupJoinOperator.KeyPlan keyPlan = compileKeyPlan(DECIMAL_DIM_SCHEMA, List.of("amount"), List.of(),
         List.of(dimEqualsConstant(0, ColumnDataType.BIG_DECIMAL, new BigDecimal("1.5"))));
 
-    assertEquals(keyPlan._constants[0], new BigDecimal("1.5"));
+    assertThat(keyPlan._constants[0]).isEqualTo(new BigDecimal("1.5"));
   }
 
   @Test
   public void testBytesConstantIsRejected() {
     // A dimension table keys on a raw byte[], whose equals and hashCode are identity, so no constant can match it.
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> compileKeyPlan(BYTES_DIM_SCHEMA, List.of("id"), List.of(),
-            List.of(dimEqualsConstant(0, ColumnDataType.BYTES, new ByteArray(new byte[]{1, 2})))));
-    assertTrue(exception.getMessage().contains("of type BYTES"), exception.getMessage());
+    assertThatThrownBy(() -> compileKeyPlan(BYTES_DIM_SCHEMA, List.of("id"), List.of(),
+        List.of(dimEqualsConstant(0, ColumnDataType.BYTES, new ByteArray(new byte[]{1, 2})))))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("of type BYTES");
   }
 
   @Test
@@ -157,7 +155,7 @@ public class LookupJoinOperatorTest {
         compileKeyPlan(List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)),
             List.of(dimEqualsConstant(DIM_CURRENCY, ColumnDataType.STRING, null)));
 
-    assertTrue(keyPlan._neverMatches);
+    assertThat(keyPlan._neverMatches).isTrue();
   }
 
   @Test
@@ -168,54 +166,52 @@ public class LookupJoinOperatorTest {
         List.of(dimEqualsConstant(DIM_CURRENCY, ColumnDataType.STRING, "gbp"),
             dimEqualsConstant(DIM_CURRENCY, ColumnDataType.STRING, "usd")));
 
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> compileKeyPlan(List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of(inList)));
-    assertTrue(exception.getMessage().contains("cannot determine primary key columns: [currency]"),
-        exception.getMessage());
+    assertThatThrownBy(
+        () -> compileKeyPlan(List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of(inList)))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("cannot determine primary key columns: [currency]");
   }
 
   @Test
   public void testOpenPrimaryKeyColumnIsRejected() {
     // ON dim.rate_start_date = fact.rate_start_date only. Nothing gives a value for currency.
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> compileKeyPlan(List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of()));
-    assertTrue(exception.getMessage().contains("cannot determine primary key columns: [currency]"),
-        exception.getMessage());
+    assertThatThrownBy(() -> compileKeyPlan(List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("cannot determine primary key columns: [currency]");
   }
 
   @Test
   public void testJoinKeyOnNonPrimaryKeyColumnIsRejected() {
     // The condition on "rate" is a join key, so it is not in the non-equi conditions and no filter applies it.
     // Dropping it would return rows that do not match the join condition.
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY),
-            joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE), joinKey(FACT_RATE_START_DATE, DIM_RATE)), List.of()));
-    assertTrue(exception.getMessage().contains("join key on column: rate, which is not a primary key column"),
-        exception.getMessage());
+    assertThatThrownBy(() -> compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY),
+        joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE), joinKey(FACT_RATE_START_DATE, DIM_RATE)), List.of()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("join key on column: rate, which is not a primary key column");
   }
 
   @Test
   public void testDuplicateJoinKeysOnSamePrimaryKeyColumnAreRejected() {
     // Only one of the two conditions on currency can build the key, and the other one has nowhere to run.
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> compileKeyPlan(List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY), joinKey(FACT_RATE_START_DATE, DIM_CURRENCY),
-            joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of()));
-    assertTrue(exception.getMessage().contains("multiple join keys on primary key column: currency"),
-        exception.getMessage());
+    assertThatThrownBy(() -> compileKeyPlan(
+        List.of(joinKey(FACT_CURRENCY, DIM_CURRENCY), joinKey(FACT_RATE_START_DATE, DIM_CURRENCY),
+        joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("multiple join keys on primary key column: currency");
   }
 
   @Test
   public void testMissingPrimaryKeyColumnsAreRejected() {
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> compileKeyPlan(DIM_SCHEMA, List.of(), List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)),
-            List.of()));
-    assertTrue(exception.getMessage().contains("Failed to find primary key columns"), exception.getMessage());
+    assertThatThrownBy(() -> compileKeyPlan(DIM_SCHEMA, List.of(),
+        List.of(joinKey(FACT_RATE_START_DATE, DIM_RATE_START_DATE)), List.of()))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Failed to find primary key columns");
   }
 
   @Test
   public void testDimensionColumnsOfTableScan() {
-    assertEquals(LookupJoinOperator.resolveDimensionColumns(tableScan(), TABLE_NAME),
-        new String[]{"currency", "rate", "rate_start_date"});
+    assertThat(LookupJoinOperator.resolveDimensionColumns(tableScan(), TABLE_NAME))
+        .containsExactly("currency", "rate", "rate_start_date");
   }
 
   @Test
@@ -228,8 +224,8 @@ public class LookupJoinOperatorTest {
     ProjectNode project = new ProjectNode(0, projectSchema, PlanNode.NodeHint.EMPTY, List.of(tableScan()),
         List.of(new RexExpression.InputRef(DIM_RATE_START_DATE), new RexExpression.InputRef(DIM_CURRENCY),
             new RexExpression.InputRef(DIM_RATE_START_DATE)));
-    assertEquals(LookupJoinOperator.resolveDimensionColumns(project, TABLE_NAME),
-        new String[]{"rate_start_date", "currency", "rate_start_date"});
+    assertThat(LookupJoinOperator.resolveDimensionColumns(project, TABLE_NAME))
+        .containsExactly("rate_start_date", "currency", "rate_start_date");
   }
 
   @Test
@@ -237,9 +233,9 @@ public class LookupJoinOperatorTest {
     DataSchema projectSchema = new DataSchema(new String[]{"literal"}, new ColumnDataType[]{ColumnDataType.INT});
     ProjectNode project = new ProjectNode(0, projectSchema, PlanNode.NodeHint.EMPTY, List.of(tableScan()),
         List.of(new RexExpression.Literal(ColumnDataType.INT, 1)));
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> LookupJoinOperator.resolveDimensionColumns(project, TABLE_NAME));
-    assertTrue(exception.getMessage().contains("must project columns only"), exception.getMessage());
+    assertThatThrownBy(() -> LookupJoinOperator.resolveDimensionColumns(project, TABLE_NAME))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("must project columns only");
   }
 
   @Test
@@ -249,9 +245,9 @@ public class LookupJoinOperatorTest {
     ProjectNode project = new ProjectNode(0, DIM_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(filter),
         List.of(new RexExpression.InputRef(DIM_CURRENCY), new RexExpression.InputRef(DIM_RATE),
             new RexExpression.InputRef(DIM_RATE_START_DATE)));
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> LookupJoinOperator.resolveDimensionColumns(project, TABLE_NAME));
-    assertTrue(exception.getMessage().contains("must be a Project over a TableScan"), exception.getMessage());
+    assertThatThrownBy(() -> LookupJoinOperator.resolveDimensionColumns(project, TABLE_NAME))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("must be a Project over a TableScan");
   }
 
   @Test
@@ -265,8 +261,8 @@ public class LookupJoinOperatorTest {
         List.of(FACT_CURRENCY, FACT_RATE_START_DATE), List.of(0, 2), List.of(), JoinNode.JoinStrategy.LOOKUP);
     LookupJoinOperator.KeyPlan keyPlan = LookupJoinOperator.compileKeyPlan(node, TABLE_NAME, PRIMARY_KEY_COLUMNS,
         aliasedSchema, DIM_SCHEMA.getColumnNames(), LEFT_COLUMN_SIZE);
-    assertEquals(keyPlan._sources[KEY_CURRENCY], FACT_CURRENCY);
-    assertEquals(keyPlan._sources[KEY_RATE_START_DATE], FACT_RATE_START_DATE);
+    assertThat(keyPlan._sources[KEY_CURRENCY]).isEqualTo(FACT_CURRENCY);
+    assertThat(keyPlan._sources[KEY_RATE_START_DATE]).isEqualTo(FACT_RATE_START_DATE);
   }
 
   @Test
@@ -281,20 +277,19 @@ public class LookupJoinOperatorTest {
         JoinNode.JoinStrategy.LOOKUP);
     LookupJoinOperator.KeyPlan keyPlan = LookupJoinOperator.compileKeyPlan(node, TABLE_NAME, PRIMARY_KEY_COLUMNS,
         aliasedSchema, DIM_SCHEMA.getColumnNames(), LEFT_COLUMN_SIZE);
-    assertEquals(keyPlan._constants[KEY_CURRENCY], "gbp");
-    assertEquals(keyPlan._sources[KEY_RATE_START_DATE], FACT_RATE_START_DATE);
-    assertFalse(keyPlan._neverMatches);
+    assertThat(keyPlan._constants[KEY_CURRENCY]).isEqualTo("gbp");
+    assertThat(keyPlan._sources[KEY_RATE_START_DATE]).isEqualTo(FACT_RATE_START_DATE);
+    assertThat(keyPlan._neverMatches).isFalse();
   }
 
   @Test
   public void testDimensionColumnsMustMatchRightSchema() {
     JoinNode node = new JoinNode(0, DIM_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(), JoinRelType.INNER,
         List.of(FACT_CURRENCY), List.of(DIM_CURRENCY), List.of(), JoinNode.JoinStrategy.LOOKUP);
-    IllegalStateException exception = expectThrows(IllegalStateException.class,
-        () -> LookupJoinOperator.compileKeyPlan(node, TABLE_NAME, PRIMARY_KEY_COLUMNS, DIM_SCHEMA,
-            new String[]{"currency"}, LEFT_COLUMN_SIZE));
-    assertTrue(exception.getMessage().contains("resolved 1 dimension columns for a right input of 3 columns"),
-        exception.getMessage());
+    assertThatThrownBy(() -> LookupJoinOperator.compileKeyPlan(node, TABLE_NAME, PRIMARY_KEY_COLUMNS, DIM_SCHEMA,
+        new String[]{"currency"}, LEFT_COLUMN_SIZE))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("resolved 1 dimension columns for a right input of 3 columns");
   }
 
   private static TableScanNode tableScan() {

@@ -36,16 +36,13 @@ import org.apache.pinot.spi.exception.QueryException;
 import org.apache.pinot.spi.exception.TerminationException;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.mockito.Mockito;
-import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
 
 
 public class InMemorySendingMailboxTest {
@@ -62,7 +59,7 @@ public class InMemorySendingMailboxTest {
     mailbox.cancel(exception);
 
     ErrorMseBlock errorBlock = (ErrorMseBlock) receivingMailbox.poll().getBlock();
-    assertEquals(errorBlock.getErrorMessages(), Map.of(expectedCode, expectedMessage));
+    assertThat(errorBlock.getErrorMessages()).isEqualTo(Map.of(expectedCode, expectedMessage));
   }
 
   @DataProvider(name = "cancellationErrors")
@@ -92,7 +89,8 @@ public class InMemorySendingMailboxTest {
       ctx.getExecutionContext().terminate(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, "test");
 
       // Termination check at the top of send(MseBlock.Data) fires before the mailbox service is touched.
-      Assert.assertThrows(TerminationException.class, () -> mailbox.send(block));
+      assertThatThrownBy(() -> mailbox.send(block))
+          .isInstanceOf(TerminationException.class);
       Mockito.verifyNoInteractions(mailboxService);
     }
   }
@@ -110,8 +108,8 @@ public class InMemorySendingMailboxTest {
     }
     table.finish(true);
     RowHeapDataBlock block = new RowHeapDataBlock(table, schema, query.getAggregationFunctions());
-    assertTrue(block.isTableBacked());
-    assertEquals(block.getNumRows(), 1);
+    assertThat(block.isTableBacked()).isTrue();
+    assertThat(block.getNumRows()).isEqualTo(1);
 
     ReceivingMailbox receiver = new ReceivingMailbox("test-mailbox", 1);
     receiver.registeredReader(mock(ReceivingMailbox.Reader.class));
@@ -121,9 +119,9 @@ public class InMemorySendingMailboxTest {
         new StatMap<>(MailboxSendOperator.StatKey.class));
     sender.send(block);
 
-    assertFalse(block.isTableBacked());
-    assertSame(receiver.poll().getBlock(), block);
-    assertEquals(block.getRowIterator().next(), new Object[]{1023, 1L});
+    assertThat(block.isTableBacked()).isFalse();
+    assertThat(receiver.poll().getBlock()).isSameAs(block);
+    assertThat(block.getRowIterator().next()).containsExactly(1023, 1L);
   }
 
   @Test
@@ -134,7 +132,7 @@ public class InMemorySendingMailboxTest {
 
     // Blocks are offered to the receiving mailbox as they are, so senders that share one block between mailboxes
     // must give this one a copy. See BroadcastExchange.
-    Assert.assertTrue(mailbox.deliversByReference());
-    Assert.assertTrue(mailbox.isLocal());
+    assertThat(mailbox.deliversByReference()).isTrue();
+    assertThat(mailbox.isLocal()).isTrue();
   }
 }

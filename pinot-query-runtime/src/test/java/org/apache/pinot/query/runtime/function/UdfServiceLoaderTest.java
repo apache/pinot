@@ -25,11 +25,9 @@ import org.apache.pinot.common.function.scalar.LogicalFunctions;
 import org.apache.pinot.core.udf.Udf;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertThrows;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
 
 
 /// Guards the [Udf] service registrations against a scalar function signature changing underneath them.
@@ -46,11 +44,11 @@ public class UdfServiceLoaderTest {
   public void testEveryRegisteredUdfCanBeInstantiated() {
     List<String> udfNames = new ArrayList<>();
     for (Udf udf : ServiceLoader.load(Udf.class)) {
-      assertNotNull(udf.getMainName(), udf.getClass().getName() + " has no main name");
+      assertThat(udf.getMainName()).as(udf.getClass().getName() + " has no main name").isNotNull();
       udfNames.add(udf.getClass().getName());
     }
-    assertFalse(udfNames.isEmpty(), "No Udf implementation was registered");
-    assertTrue(udfNames.contains(NotUdf.class.getName()), "NotUdf is not registered: " + udfNames);
+    assertThat(udfNames).as("No Udf implementation was registered").isNotEmpty();
+    assertThat(udfNames).contains(NotUdf.class.getName());
   }
 
   /// `LogicalFunctions.not` takes a nullable `Boolean`, and no primitive `boolean` overload exists, so `NotUdf`
@@ -59,12 +57,13 @@ public class UdfServiceLoaderTest {
   @Test
   public void testNotUdfBindsToTheNullableBooleanOverload()
       throws NoSuchMethodException {
-    assertNotNull(LogicalFunctions.class.getMethod("not", Boolean.class));
+    assertThat(LogicalFunctions.class.getMethod("not", Boolean.class)).isNotNull();
     // Pin the reason the boxed lookup is required: the primitive overload the stale lookup asked for is gone.
-    assertThrows(NoSuchMethodException.class, () -> LogicalFunctions.class.getMethod("not", boolean.class));
+    assertThatThrownBy(() -> LogicalFunctions.class.getMethod("not", boolean.class))
+        .isInstanceOf(NoSuchMethodException.class);
 
     NotUdf notUdf = new NotUdf();
-    assertEquals(notUdf.getMainName(), "not");
-    assertTrue(notUdf.getAllNames().contains("not"), "NotUdf must expose the 'not' name: " + notUdf.getAllNames());
+    assertThat(notUdf.getMainName()).isEqualTo("not");
+    assertThat(notUdf.getAllNames()).contains("not");
   }
 }

@@ -37,8 +37,8 @@ import org.apache.pinot.query.routing.VirtualServerAddress;
 import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.spi.exception.QueryErrorCode;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.mockito.Mock;
-import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -47,14 +47,13 @@ import org.testng.annotations.Test;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.*;
 import static org.apache.pinot.query.planner.plannode.WindowNode.WindowFrameType.RANGE;
 import static org.apache.pinot.query.planner.plannode.WindowNode.WindowFrameType.ROWS;
+import static org.assertj.core.api.Assertions.as;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+
 
 
 public class WindowAggregateOperatorTest {
@@ -93,7 +92,7 @@ public class WindowAggregateOperatorTest {
     MseBlock block = operator.nextBlock();
 
     // Then:
-    assertTrue(block.isError(), "Input errors should propagate immediately");
+    assertThat(block.isError()).as("Input errors should propagate immediately").isTrue();
   }
 
   @Test
@@ -114,7 +113,7 @@ public class WindowAggregateOperatorTest {
     MseBlock block = operator.nextBlock();
 
     // Then:
-    assertTrue(block.isSuccess(), "EOS blocks should propagate");
+    assertThat(block.isSuccess()).as("EOS blocks should propagate").isTrue();
   }
 
   @Test
@@ -137,13 +136,13 @@ public class WindowAggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, 1, 1.0});
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(resultRows).containsExactly(new Object[]{2, 1, 1.0});
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
     StatMap<WindowAggregateOperator.StatKey> windowStats =
         OperatorTestUtil.getStatMap(WindowAggregateOperator.StatKey.class, operator.calculateStats());
-    assertEquals(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW), 1,
-        "Max rows in window should equal number of input rows");
+    assertThat(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW))
+        .as("Max rows in window should equal number of input rows")
+        .isEqualTo(1);
   }
 
   @Test
@@ -168,9 +167,8 @@ public class WindowAggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, 1, 1.0});
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(resultRows).containsExactly(new Object[]{2, 1, 1.0});
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -192,9 +190,8 @@ public class WindowAggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, 1, 1.0});
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(resultRows).containsExactly(new Object[]{2, 1, 1.0});
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -217,9 +214,8 @@ public class WindowAggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, 3, 42.0});
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(resultRows).containsExactly(new Object[]{2, 3, 42.0});
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -241,7 +237,7 @@ public class WindowAggregateOperatorTest {
     // Then:
     verifyResultRows(resultRows, keys, Map.of("Aa", List.<Object[]>of(new Object[]{1, "Aa", 1.0}), "BB",
         List.<Object[]>of(new Object[]{2, "BB", 5.0}, new Object[]{3, "BB", 5.0})));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(expectedExceptions = RuntimeException.class, expectedExceptionsMessageRegExp = ".*Failed to instantiate "
@@ -271,12 +267,13 @@ public class WindowAggregateOperatorTest {
         List.of(new RexExpression.FunctionCall(ColumnDataType.INT, SqlKind.NTILE.name(), List.of()));
 
     // When:
-    RuntimeException exception = expectThrows(RuntimeException.class,
+    assertThatThrownBy(
         () -> getOperator(inputSchema, resultSchema, keys, List.of(), aggCalls, WindowNode.WindowFrameType.RANGE,
-            Integer.MIN_VALUE, Integer.MAX_VALUE, input));
-    Throwable rootCause = Throwables.getRootCause(exception);
-    assertEquals(rootCause.getClass(), IllegalArgumentException.class);
-    assertEquals(rootCause.getMessage(), "NTILE function must have exactly 1 operand");
+            Integer.MIN_VALUE, Integer.MAX_VALUE, input))
+        .isInstanceOf(RuntimeException.class)
+        .extracting(Throwables::getRootCause, as(InstanceOfAssertFactories.THROWABLE))
+        .isExactlyInstanceOf(IllegalArgumentException.class)
+        .hasMessage("NTILE function must have exactly 1 operand");
   }
 
   @Test
@@ -319,7 +316,7 @@ public class WindowAggregateOperatorTest {
                 2, "foo", 2L, 2L
             }, new Object[]{2, "the", 4L, 3L}), 3,
             List.<Object[]>of(new Object[]{3, "and", 1L, 1L}, new Object[]{3, "true", 2L, 2L})));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -356,7 +353,7 @@ public class WindowAggregateOperatorTest {
         List.<Object[]>of(new Object[]{2, "bar", 1L}, new Object[]{2, "foo", 2L}, new Object[]{2, "foo", 3L},
             new Object[]{2, "the", 4L}), 3,
         List.<Object[]>of(new Object[]{3, "and", 1L}, new Object[]{3, "true", 2L})));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -391,7 +388,7 @@ public class WindowAggregateOperatorTest {
     verifyResultRows(resultRows, keys, Map.of(1, List.<Object[]>of(new Object[]{1, "foo", 1.0}), 2,
         List.<Object[]>of(new Object[]{2, "bar", 2.0}, new Object[]{2, "foo", 6.0}, new Object[]{2, "foo", 6.0}), 3,
         List.<Object[]>of(new Object[]{3, "and", 3.0}, new Object[]{3, "true", 6.0})));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -415,9 +412,8 @@ public class WindowAggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, "foo", 2.0});
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(resultRows).containsExactly(new Object[]{2, "foo", 2.0});
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -450,7 +446,7 @@ public class WindowAggregateOperatorTest {
     // Then:
     verifyResultRows(resultRows, keys, Map.of("bar", List.<Object[]>of(new Object[]{2, "bar", 2.0}), "foo",
         List.<Object[]>of(new Object[]{2, "foo", 5.0}, new Object[]{3, "foo", 5.0})));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -475,11 +471,10 @@ public class WindowAggregateOperatorTest {
     MseBlock block = operator.nextBlock();
 
     // Then:
-    assertTrue(block.isError(), "expected ERROR block from invalid computation");
-    assertTrue(((ErrorMseBlock) block).getErrorMessages()
-            .get(QueryErrorCode.UNKNOWN)
-            .contains("String cannot be cast to class"),
-        "expected it to fail with class cast exception");
+    assertThat(block.isError()).as("expected ERROR block from invalid computation").isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN))
+        .as("expected it to fail with class cast exception")
+        .contains("String cannot be cast to class");
   }
 
   @Test
@@ -505,13 +500,14 @@ public class WindowAggregateOperatorTest {
     MseBlock block = operator.nextBlock();
 
     // Then:
-    assertTrue(block.isError(), "expected ERROR block from window overflow");
-    assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED)
-        .contains("reach number of rows limit"));
+    assertThat(block.isError()).as("expected ERROR block from window overflow").isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED))
+        .contains("reach number of rows limit");
     StatMap<WindowAggregateOperator.StatKey> windowStats =
         OperatorTestUtil.getStatMap(WindowAggregateOperator.StatKey.class, operator.calculateStats());
-    assertEquals(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW), 2,
-        "Max rows in window should be recorded even on THROW");
+    assertThat(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW))
+        .as("Max rows in window should be recorded even on THROW")
+        .isEqualTo(2);
   }
 
   @Test
@@ -539,16 +535,17 @@ public class WindowAggregateOperatorTest {
 
     // Then:
     verify(input).earlyTerminate();
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, 1, 1.0});
+    assertThat(resultRows).containsExactly(new Object[]{2, 1, 1.0});
     MseBlock block2 = operator.nextBlock();
-    assertTrue(block2.isSuccess());
+    assertThat(block2.isSuccess()).isTrue();
     StatMap<WindowAggregateOperator.StatKey> windowStats =
         OperatorTestUtil.getStatMap(WindowAggregateOperator.StatKey.class, operator.calculateStats());
-    assertTrue(windowStats.getBoolean(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW_REACHED),
-        "Max rows in window should be reached");
-    assertEquals(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW), 1,
-        "Max rows in window value should match the number of cached rows");
+    assertThat(windowStats.getBoolean(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW_REACHED))
+        .as("Max rows in window should be reached")
+        .isTrue();
+    assertThat(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW))
+        .as("Max rows in window value should match the number of cached rows")
+        .isEqualTo(1);
   }
 
   @Test
@@ -598,7 +595,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{3, "and", 3, null},
             new Object[]{3, "true", null, 3})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -650,7 +647,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{3, "and", 100, 200},
             new Object[]{3, "true", 100, 3})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -707,7 +704,7 @@ public class WindowAggregateOperatorTest {
         3, List.<Object[]>of(
             new Object[]{3, "single", null, null, 9999, 8888})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -757,7 +754,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{3, null, null},
             new Object[]{3, null, null})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -797,7 +794,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{1, 30, null},
             new Object[]{1, null, null})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -838,7 +835,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{1, 30, 99},
             new Object[]{1, null, 99})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -888,7 +885,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{3, null, null},
             new Object[]{3, null, null})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -928,7 +925,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{1, 30, 10},
             new Object[]{1, null, 20})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -969,7 +966,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{1, 30, 10},
             new Object[]{1, null, 20})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1003,7 +1000,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{1, null, null},
             new Object[]{1, null, null})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1046,7 +1043,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{1, "c", "99"},
             new Object[]{1, null, "99"})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1084,7 +1081,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{1, 20.5, 10.5},
             new Object[]{1, null, 20.5})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1120,7 +1117,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{1, null, null},
             new Object[]{1, 20, 20})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1155,7 +1152,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{1, null, null},
             new Object[]{1, 20, 20})
     ));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -1188,7 +1185,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 30.0},
             new Object[]{"B", 20, 2005, 30.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -1221,7 +1218,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10.0},
             new Object[]{"B", 20, 2005, 30.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1254,7 +1251,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 30.0},
             new Object[]{"B", 20, 2005, 30.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1287,7 +1284,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", 20, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -1320,7 +1317,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 30.0},
             new Object[]{"B", 20, 2005, 20.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -1353,7 +1350,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10.0},
             new Object[]{"B", 20, 2005, 20.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1386,7 +1383,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 30.0},
             new Object[]{"B", 20, 2005, 20.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1419,7 +1416,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 30.0},
             new Object[]{"B", 20, 2005, 30.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1452,7 +1449,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 20.0},
             new Object[]{"B", 20, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1485,7 +1482,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10.0},
             new Object[]{"B", 20, 2005, 30.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1518,7 +1515,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 30.0},
             new Object[]{"B", 20, 2005, 30.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1552,7 +1549,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 30.0},
             new Object[]{"B", 20, 2005, 30.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1586,7 +1583,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", 20, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1619,7 +1616,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", 20, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1652,7 +1649,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 20.0},
             new Object[]{"B", 20, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1685,7 +1682,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 30.0},
             new Object[]{"B", 20, 2005, 30.0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1718,7 +1715,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1753,7 +1750,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1786,7 +1783,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 20},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1821,7 +1818,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 20, 2000, 20},
             new Object[]{"B", null, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1856,7 +1853,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 1, 2000, null},
             new Object[]{"B", 0, 2005, 1}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1891,7 +1888,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 1, 2000, 1},
             new Object[]{"B", 0, 2005, 0}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1926,7 +1923,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 1, 2000, 0},
             new Object[]{"B", 0, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -1961,7 +1958,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 1, 2000, 1},
             new Object[]{"B", 0, 2005, 1}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -1994,7 +1991,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2028,7 +2025,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2061,7 +2058,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", 20, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2094,7 +2091,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2127,7 +2124,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2160,7 +2157,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2193,7 +2190,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2226,7 +2223,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2259,7 +2256,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", 20, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2292,7 +2289,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", 20, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2325,7 +2322,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2359,7 +2356,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 20},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2392,7 +2389,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", 20, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2425,7 +2422,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 20},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2458,7 +2455,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 20},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2491,7 +2488,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2524,7 +2521,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 20},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2557,7 +2554,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 20},
             new Object[]{"B", 20, 2005, 20}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2590,7 +2587,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", 20, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2623,7 +2620,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 20},
             new Object[]{"B", 20, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2659,7 +2656,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2695,7 +2692,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", 20, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2730,7 +2727,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", null, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2765,7 +2762,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2801,7 +2798,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -2837,7 +2834,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2872,7 +2869,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2907,7 +2904,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2942,7 +2939,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", null, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -2977,7 +2974,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", null, 2005, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -3011,7 +3008,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -3045,7 +3042,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -3078,7 +3075,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", null, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -3111,7 +3108,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -3147,7 +3144,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", null, 2000, 10},
             new Object[]{"B", 10, 2005, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test(dataProvider = "windowFrameTypes")
@@ -3183,7 +3180,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", null, 2000, frameType == ROWS ? null : 10},
             new Object[]{"B", null, 2008, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -3216,7 +3213,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2008, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -3249,7 +3246,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, 10},
             new Object[]{"B", null, 2008, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -3282,7 +3279,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", null, 2008, 10}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -3315,7 +3312,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"B", 10, 2000, null},
             new Object[]{"B", null, 2008, null}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -3377,7 +3374,7 @@ public class WindowAggregateOperatorTest {
             new Object[]{"C", 1, 1},
             new Object[]{"C", 2, 2}
         )));
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   private WindowAggregateOperator prepareDataForWindowFunction(String[] inputSchemaCols,
@@ -3417,13 +3414,13 @@ public class WindowAggregateOperatorTest {
     List<RexExpression.FunctionCall> aggCalls = List.of(getSum(new RexExpression.InputRef(1)));
 
     // Then:
-    IllegalStateException e = Assert.expectThrows(IllegalStateException.class,
-        () -> getOperator(inputSchema, resultSchema, keys, List.of(), aggCalls, ROWS, 5, 2, input));
-    assertEquals(e.getMessage(), "Window frame lower bound can't be greater than upper bound");
+    assertThatThrownBy(() -> getOperator(inputSchema, resultSchema, keys, List.of(), aggCalls, ROWS, 5, 2, input))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Window frame lower bound can't be greater than upper bound");
 
-    e = Assert.expectThrows(IllegalStateException.class,
-        () -> getOperator(inputSchema, resultSchema, keys, List.of(), aggCalls, ROWS, -2, -3, input));
-    assertEquals(e.getMessage(), "Window frame lower bound can't be greater than upper bound");
+    assertThatThrownBy(() -> getOperator(inputSchema, resultSchema, keys, List.of(), aggCalls, ROWS, -2, -3, input))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("Window frame lower bound can't be greater than upper bound");
   }
 
   @Test
@@ -3440,15 +3437,17 @@ public class WindowAggregateOperatorTest {
     List<RexExpression.FunctionCall> aggCalls = List.of(getSum(new RexExpression.InputRef(1)));
 
     // Then:
-    IllegalStateException e = Assert.expectThrows(IllegalStateException.class,
+    assertThatThrownBy(
         () -> getOperator(inputSchema, resultSchema, keys, List.of(), aggCalls, WindowNode.WindowFrameType.RANGE, 5,
-            Integer.MAX_VALUE, input));
-    assertEquals(e.getMessage(), "RANGE window frame with offset PRECEDING / FOLLOWING is not supported");
+            Integer.MAX_VALUE, input))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("RANGE window frame with offset PRECEDING / FOLLOWING is not supported");
 
-    e = Assert.expectThrows(IllegalStateException.class,
+    assertThatThrownBy(
         () -> getOperator(inputSchema, resultSchema, keys, List.of(), aggCalls, WindowNode.WindowFrameType.RANGE,
-            Integer.MAX_VALUE, 5, input));
-    assertEquals(e.getMessage(), "RANGE window frame with offset PRECEDING / FOLLOWING is not supported");
+            Integer.MAX_VALUE, 5, input))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("RANGE window frame with offset PRECEDING / FOLLOWING is not supported");
   }
 
   @Test
@@ -3473,14 +3472,16 @@ public class WindowAggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(resultRows).hasSize(1);
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
     StatMap<WindowAggregateOperator.StatKey> windowStats =
         OperatorTestUtil.getStatMap(WindowAggregateOperator.StatKey.class, operator.calculateStats());
-    assertFalse(windowStats.getBoolean(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW_REACHED),
-        "Max rows in window should not be reached when input fits exactly at limit");
-    assertEquals(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW), 1,
-        "Max rows in window should equal number of input rows");
+    assertThat(windowStats.getBoolean(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW_REACHED))
+        .as("Max rows in window should not be reached when input fits exactly at limit")
+        .isFalse();
+    assertThat(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW))
+        .as("Max rows in window should equal number of input rows")
+        .isEqualTo(1);
   }
 
   @Test
@@ -3501,11 +3502,12 @@ public class WindowAggregateOperatorTest {
     MseBlock block = operator.nextBlock();
 
     // Then:
-    assertTrue(block.isEos());
+    assertThat(block.isEos()).isTrue();
     StatMap<WindowAggregateOperator.StatKey> windowStats =
         OperatorTestUtil.getStatMap(WindowAggregateOperator.StatKey.class, operator.calculateStats());
-    assertEquals(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW), 0,
-        "Max rows in window should be 0 when input is empty");
+    assertThat(windowStats.getLong(WindowAggregateOperator.StatKey.MAX_ROWS_IN_WINDOW))
+        .as("Max rows in window should be 0 when input is empty")
+        .isEqualTo(0);
   }
 
   private WindowAggregateOperator getOperator(DataSchema inputSchema, DataSchema resultSchema, List<Integer> keys,
@@ -3579,20 +3581,16 @@ public class WindowAggregateOperatorTest {
       }
       keyedResultRows.computeIfAbsent(key, k -> new ArrayList<>()).add(row);
     }
-    assertEquals(keyedResultRows.size(), expectedKeyedRows.size());
+    assertThat(keyedResultRows).hasSize(expectedKeyedRows.size());
     for (Map.Entry<Object, List<Object[]>> entry : keyedResultRows.entrySet()) {
       List<Object[]> expectedRows = expectedKeyedRows.get(entry.getKey());
-      assertNotNull(expectedRows);
+      assertThat(expectedRows).isNotNull();
       verifyResultRows(entry.getValue(), expectedRows);
     }
   }
 
   private static void verifyResultRows(List<Object[]> resultRows, List<Object[]> expectedRows) {
-    int numRows = resultRows.size();
-    assertEquals(numRows, expectedRows.size());
-    for (int i = 0; i < numRows; i++) {
-      assertEquals(resultRows.get(i), expectedRows.get(i));
-    }
+    assertThat(resultRows).containsExactlyElementsOf(expectedRows);
   }
 
   @DataProvider(name = "windowFrameTypes")

@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.query.runtime.operator;
 
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.apache.calcite.sql.SqlKind;
@@ -38,12 +37,11 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertThrows;
-import static org.testng.Assert.assertTrue;
+
 
 
 public class TransformOperatorTest {
@@ -74,9 +72,7 @@ public class TransformOperatorTest {
     List<RexExpression> projects = List.of(new RexExpression.InputRef(0), new RexExpression.InputRef(1));
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1, "a"});
-    assertEquals(resultRows.get(1), new Object[]{2, "b"});
+    assertThat(resultRows).containsExactly(new Object[]{1, "a"}, new Object[]{2, "b"});
   }
 
   /// When every projection is a column reference, the operator returns a view. It must hold the same rows as a copy,
@@ -94,11 +90,10 @@ public class TransformOperatorTest {
         List.of(new RexExpression.InputRef(1), new RexExpression.InputRef(0), new RexExpression.InputRef(1));
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     MseBlock.Data result = (MseBlock.Data) operator.nextBlock();
-    assertEquals(result.getDataSchema(), resultSchema);
-    Object[] expected = {new Object[]{"a", 1, "a"}, new Object[]{"b", 2, "b"}};
-    assertTrue(Arrays.deepEquals(DataBlockExtractUtils.extractRows(result.asSerialized().getDataBlock()).toArray(),
-        expected));
-    assertTrue(Arrays.deepEquals(result.asRowHeap().getRows().toArray(), expected));
+    assertThat(result.getDataSchema()).isEqualTo(resultSchema);
+    Object[][] expected = {new Object[]{"a", 1, "a"}, new Object[]{"b", 2, "b"}};
+    assertThat(DataBlockExtractUtils.extractRows(result.asSerialized().getDataBlock())).containsExactly(expected);
+    assertThat(result.asRowHeap().getRows()).containsExactly(expected);
   }
 
   /// A column reference out of the input schema fails when the operator is created, also when the operator projects
@@ -109,7 +104,8 @@ public class TransformOperatorTest {
     DataSchema resultSchema = new DataSchema(new String[]{"intCol", "other"},
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.INT});
     List<RexExpression> projects = List.of(new RexExpression.InputRef(0), new RexExpression.InputRef(1));
-    assertThrows(IllegalArgumentException.class, () -> getOperator(inputSchema, resultSchema, projects));
+    assertThatThrownBy(() -> getOperator(inputSchema, resultSchema, projects))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
@@ -125,9 +121,7 @@ public class TransformOperatorTest {
         List.of(RexExpression.Literal.TRUE, new RexExpression.Literal(ColumnDataType.STRING, "str"));
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1, "str"});
-    assertEquals(resultRows.get(1), new Object[]{1, "str"});
+    assertThat(resultRows).containsExactly(new Object[]{1, "str"}, new Object[]{1, "str"});
   }
 
   @Test
@@ -145,9 +139,7 @@ public class TransformOperatorTest {
             new RexExpression.FunctionCall(ColumnDataType.DOUBLE, SqlKind.MINUS.name(), operands));
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{2.0, 0.0});
-    assertEquals(resultRows.get(1), new Object[]{5.0, -1.0});
+    assertThat(resultRows).containsExactly(new Object[]{2.0, 0.0}, new Object[]{5.0, -1.0});
   }
 
   @Test
@@ -166,9 +158,9 @@ public class TransformOperatorTest {
 
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 3);
+    assertThat(resultRows).hasSize(3);
     for (Object[] resultRow : resultRows) {
-      assertEquals((ByteArray[]) resultRow[0], new ByteArray[]{first, second});
+      assertThat((ByteArray[]) resultRow[0]).isEqualTo(new ByteArray[]{first, second});
     }
   }
 
@@ -194,11 +186,11 @@ public class TransformOperatorTest {
 
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 3);
+    assertThat(resultRows).hasSize(3);
     ByteArray[][] expected = {{literal, left0, right0}, {literal, left1, right1}, {literal, left2, right2}};
     for (int i = 0; i < expected.length; i++) {
       ByteArray[] actual = (ByteArray[]) resultRows.get(i)[0];
-      assertEquals(actual, expected[i]);
+      assertThat(actual).isEqualTo(expected[i]);
     }
   }
 
@@ -223,8 +215,7 @@ public class TransformOperatorTest {
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{uuid, uuid, uuid});
+    assertThat(resultRows).containsExactly(new Object[]{uuid, uuid, uuid});
   }
 
   @Test
@@ -242,11 +233,10 @@ public class TransformOperatorTest {
             new RexExpression.FunctionCall(ColumnDataType.DOUBLE, SqlKind.MINUS.name(), operands));
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isError());
+    assertThat(block.isError()).isTrue();
     Map<QueryErrorCode, String> exceptions = ((ErrorMseBlock) block).getErrorMessages();
     String errorMsg = exceptions.get(QueryErrorCode.QUERY_EXECUTION);
-    assertNotNull(errorMsg, "Expected QUERY_EXECUTION error but found " + exceptions);
-    assertTrue(errorMsg.contains("Invalid conversion"), "Expected 'Invalid conversion' but found " + errorMsg);
+    assertThat(errorMsg).as("Expected QUERY_EXECUTION error but found " + exceptions).contains("Invalid conversion");
   }
 
   @Test
@@ -262,8 +252,8 @@ public class TransformOperatorTest {
         List.of(RexExpression.Literal.TRUE, new RexExpression.Literal(ColumnDataType.STRING, "str"));
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isError());
-    assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN).contains("transformError"));
+    assertThat(block.isError()).isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN)).contains("transformError");
   }
 
   @Test
@@ -283,15 +273,10 @@ public class TransformOperatorTest {
     TransformOperator operator = getOperator(inputSchema, resultSchema, projects);
     // First block has 1 row.
     List<Object[]> resultRows1 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows1.size(), 2);
-    assertEquals(resultRows1.get(0), new Object[]{1, "str"});
-    assertEquals(resultRows1.get(1), new Object[]{1, "str"});
+    assertThat(resultRows1).containsExactly(new Object[]{1, "str"}, new Object[]{1, "str"});
     // Second block has 2 rows.
     List<Object[]> resultRows2 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows2.size(), 3);
-    assertEquals(resultRows2.get(0), new Object[]{1, "str"});
-    assertEquals(resultRows2.get(1), new Object[]{1, "str"});
-    assertEquals(resultRows2.get(2), new Object[]{1, "str"});
+    assertThat(resultRows2).containsExactly(new Object[]{1, "str"}, new Object[]{1, "str"}, new Object[]{1, "str"});
   }
 
   private TransformOperator getOperator(DataSchema inputSchema, DataSchema resultSchema, List<RexExpression> projects) {
