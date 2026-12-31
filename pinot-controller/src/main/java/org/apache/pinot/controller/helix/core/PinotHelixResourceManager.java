@@ -1727,16 +1727,25 @@ public class PinotHelixResourceManager {
    * Schema APIs
    */
 
-  /// Schema and generation used by a single validation and write. A null schema requires a create-only write.
+  /// Schema and generation used by a single validation and write. Only version -1 means absent.
   public record SchemaSnapshot(@Nullable Schema schema, int version, int generation) {
   }
 
   public SchemaSnapshot getSchemaForUpdate(String schemaName) {
-    promoteFallbackRecord(ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName));
+    String path = ZKMetadataProvider.constructPropertyStorePathForSchema(schemaName);
+    promoteFallbackRecord(path);
     int generation = getConfigMigrationGeneration(schemaName);
-    Pair<Schema, Integer> stored = getSchemaWithVersion(schemaName);
-    return stored == null ? new SchemaSnapshot(null, -1, generation)
-        : new SchemaSnapshot(stored.getLeft(), stored.getRight(), generation);
+    Stat stat = new Stat();
+    ZNRecord record = _propertyStore.get(path, stat, AccessOption.PERSISTENT);
+    if (record == null) {
+      return new SchemaSnapshot(null, -1, generation);
+    }
+    try {
+      return new SchemaSnapshot(SchemaSerDeUtils.fromZNRecord(record), stat.getVersion(), generation);
+    } catch (IOException | RuntimeException e) {
+      // Preserve the version for an explicit repair without logging the stored payload.
+      return new SchemaSnapshot(null, stat.getVersion(), generation);
+    }
   }
 
   public void addSchema(Schema schema, boolean override, boolean force)
@@ -1747,7 +1756,7 @@ public class PinotHelixResourceManager {
   public void addSchema(Schema schema, boolean override, boolean force, SchemaSnapshot snapshot)
       throws SchemaAlreadyExistsException, SchemaBackwardIncompatibleException {
     String schemaName = schema.getSchemaName();
-    if (snapshot.schema() != null && !override) {
+    if (snapshot.version() >= 0 && !override) {
       throw new SchemaAlreadyExistsException("Schema: " + schemaName + " already exists");
     }
     try {
@@ -1759,7 +1768,7 @@ public class PinotHelixResourceManager {
       }
       throw e;
     }
-    if (snapshot.schema() != null) {
+    if (snapshot.version() >= 0) {
       refreshTablesUsingSchema(schemaName);
     }
   }
@@ -1958,12 +1967,15 @@ public class PinotHelixResourceManager {
     String name = schema.getSchemaName();
     String path = ZKMetadataProvider.constructPropertyStorePathForSchema(name);
     ZkMultiWriteBuilder transaction = versionedConfigWrite(name, snapshot.generation(), false);
-    if (snapshot.schema() == null) {
+    if (snapshot.version() == -1) {
       String parent = path.substring(0, path.lastIndexOf('/'));
       _propertyStore.create(parent, new ZNRecord(parent.substring(parent.lastIndexOf('/') + 1)),
           AccessOption.PERSISTENT);
       transaction.create(path, SchemaSerDeUtils.toZNRecord(schema));
-    } else if (prepareSchemaUpdate(schema, snapshot.schema(), force)) {
+    } else if (snapshot.schema() == null && !force) {
+      throw new SchemaBackwardIncompatibleException("Cannot validate against unreadable schema: " + name
+          + ". Use an explicit forced override to repair it");
+    } else if (snapshot.schema() == null || prepareSchemaUpdate(schema, snapshot.schema(), force)) {
       transaction.set(path, SchemaSerDeUtils.toZNRecord(schema), snapshot.version());
     } else {
       transaction.check(path, snapshot.version());

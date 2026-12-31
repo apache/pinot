@@ -32,6 +32,7 @@ import org.apache.pinot.common.utils.helix.ZkMultiWriteBuilder;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.segment.local.recordtransformer.ExpressionTransformer;
 import org.apache.pinot.segment.local.utils.migration.DefaultConfigMigrationRegistry;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -41,6 +42,7 @@ import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.TimeFieldSpec;
 import org.apache.pinot.spi.data.TimeGranularitySpec;
+import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.util.TestUtils;
@@ -88,6 +90,30 @@ public class ConfigMigrationManagerIntegrationTest extends ControllerTest {
     stopFakeInstances();
     stopController();
     stopZk();
+  }
+
+  @Test
+  public void testMaskedLiteralRemainsExecutableAsSchemaTransform()
+      throws Exception {
+    String name = "maskedLiteralMigration";
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(name)
+        .addSingleValueDimension("masked", DataType.STRING).build();
+    String expression = "concat(raw, 'password=*****')";
+    schema.getFieldSpecFor("masked").setTransformFunction(expression);
+    ZKMetadataProvider.setSchema(_propertyStore, schema);
+    TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName(name).build();
+    _helixResourceManager.addTable(table);
+    String tableName = table.getTableName();
+    var before = _helixResourceManager.getSchemaWithVersion(name);
+    enabledMigrationManager(_helixResourceManager).processTable(tableName, new ConfigMigrationManager.Context());
+
+    var stored = _helixResourceManager.getSchemaWithVersion(name);
+    assertEquals(stored.getRight(), before.getRight());
+    assertEquals(stored.getLeft().getFieldSpecFor("masked").getTransformFunction(), expression);
+    GenericRow row = new GenericRow();
+    row.putValue("raw", "prefix:");
+    new ExpressionTransformer(_helixResourceManager.getTableConfig(tableName), stored.getLeft()).transform(row);
+    assertEquals(row.getValue("masked"), "prefix:password=*****");
   }
 
   @Test

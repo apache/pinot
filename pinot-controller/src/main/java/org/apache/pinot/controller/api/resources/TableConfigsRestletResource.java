@@ -544,7 +544,7 @@ public class TableConfigsRestletResource {
 
       TableConfig newTable = typeToCreate == null ? null : submittedTableConfigs.remove(typeToCreate);
       if (newTable != null) {
-        _pinotHelixResourceManager.checkTableCreationConflicts(newTable);
+        _pinotHelixResourceManager.validateTableAddition(newTable, List.of());
       }
       _pinotHelixResourceManager.updateTableConfigsAtomically(schema, storedSchemaWithVersion.getRight(),
           submittedTableConfigs, expectedVersions, reload, forceTableSchemaUpdate, generation);

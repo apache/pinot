@@ -62,6 +62,7 @@ import org.apache.helix.zookeeper.impl.client.ZkClient;
 import org.apache.helix.zookeeper.zkclient.exception.ZkBadVersionException;
 import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
 import org.apache.pinot.common.exception.InvalidConfigException;
+import org.apache.pinot.common.exception.SchemaBackwardIncompatibleException;
 import org.apache.pinot.common.exception.TableConfigVersionMismatchException;
 import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.lineage.LineageEntryState;
@@ -1572,6 +1573,20 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
         assertEquals(propertyStore.get(schemaPath, after, AccessOption.PERSISTENT), stored);
         assertEquals(after.getVersion(), before.getVersion());
         assertFalse(propertyStore.exists(tablePath, AccessOption.PERSISTENT));
+
+        var snapshot = _helixResourceManager.getSchemaForUpdate(schemaName);
+        assertNull(snapshot.schema());
+        assertEquals(snapshot.version(), before.getVersion());
+        Schema replacement = createDummySchema(schemaName);
+        assertThrows(SchemaBackwardIncompatibleException.class,
+            () -> _helixResourceManager.addSchema(replacement, true, false, snapshot));
+        _helixResourceManager.addSchema(replacement, true, true, snapshot);
+        var repaired = _helixResourceManager.getSchemaWithVersion(schemaName);
+        assertEquals(repaired.getLeft(), replacement);
+        assertEquals(repaired.getRight().intValue(), before.getVersion() + 1);
+        assertThrows(ConcurrentModificationException.class,
+            () -> _helixResourceManager.addSchema(replacement, true, true, snapshot));
+        assertEquals(_helixResourceManager.getSchemaWithVersion(schemaName), repaired);
       }
     } finally {
       propertyStore.remove(tablePath, AccessOption.PERSISTENT);

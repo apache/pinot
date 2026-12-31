@@ -42,6 +42,7 @@ import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.StreamIngestionConfig;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.apache.zookeeper.data.Stat;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.testng.Assert;
@@ -50,6 +51,7 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -279,10 +281,7 @@ public class RealtimeOffsetAutoResetManagerTest {
     // We can verify this by checking that the process completes without exception
   }
 
-  @Test
-  public void testBackfillRetriesOnlyRegistrationAndStopsAtReplacement()
-      throws Exception {
-    AtomicInteger starts = new AtomicInteger();
+  private RealtimeOffsetAutoResetKafkaHandler backfillHandler(AtomicInteger starts) {
     RealtimeOffsetAutoResetKafkaHandler handler = new RealtimeOffsetAutoResetKafkaHandler() {
       @Override
       protected Map<String, String> triggerDataReplicationAndGetTopicInfo(String table, StreamConfig config,
@@ -305,31 +304,82 @@ public class RealtimeOffsetAutoResetManagerTest {
       }
     };
     handler.init(_llcRealtimeSegmentManager, _pinotHelixResourceManager);
-    TableConfig original = createTableConfigWithoutHandlerClass();
+    return handler;
+  }
+
+  private static Stat tableStat(long creationId, int version) {
+    Stat stat = new Stat();
+    stat.setCzxid(creationId);
+    stat.setVersion(version);
+    return stat;
+  }
+
+  @Test
+  public void testBackfillRetriesRegistrationAfterSiblingCreation()
+      throws Exception {
+    AtomicInteger starts = new AtomicInteger();
     TableConfig migrated = createTableConfigWithoutHandlerClass();
-    when(_pinotHelixResourceManager.getConfigMigrationGeneration("testTable")).thenReturn(7);
+    String template = "${pinot.test.source.topic:source}";
+    var streams = migrated.getIngestionConfig().getStreamIngestionConfig().getStreamConfigMaps();
+    streams.getFirst().put("stream.kafka.topic.name", template);
+    when(_pinotHelixResourceManager.getTableStat(REALTIME_TABLE_NAME))
+        .thenReturn(tableStat(10, 3), tableStat(10, 3), tableStat(10, 4));
+    when(_pinotHelixResourceManager.getConfigMigrationGeneration("testTable")).thenReturn(7, 8);
     when(_pinotHelixResourceManager.getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false))
-        .thenReturn(Pair.of(original, 3)).thenReturn(Pair.of(migrated, 4));
+        .thenReturn(Pair.of(createTableConfigWithoutHandlerClass(), 3)).thenReturn(Pair.of(migrated, 4));
     doThrow(new ConcurrentModificationException()).when(_pinotHelixResourceManager)
         .updateTableConfigAtVersion(any(), eq(false), eq(3), eq(7));
-    assertTrue(handler.triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 100, 200));
-    verify(_pinotHelixResourceManager).updateTableConfigAtVersion(migrated, false, 4, 7);
+    assertTrue(backfillHandler(starts).triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 100, 200));
+    verify(_pinotHelixResourceManager).updateTableConfigAtVersion(migrated, false, 4, 8);
     assertEquals(starts.get(), 1);
-    var streams = migrated.getIngestionConfig().getStreamIngestionConfig().getStreamConfigMaps();
     assertEquals(streams.size(), 2);
+    assertEquals(streams.getFirst().get("stream.kafka.topic.name"), template);
     assertEquals(streams.get(1).get("stream.kafka.topic.name"), "backfill");
+  }
 
-    when(_pinotHelixResourceManager.getConfigMigrationGeneration("testTable")).thenReturn(7, 7, 8);
+  @Test
+  public void testBackfillStopsAtRealtimeReplacement()
+      throws Exception {
+    AtomicInteger starts = new AtomicInteger();
+    when(_pinotHelixResourceManager.getTableStat(REALTIME_TABLE_NAME)).thenReturn(tableStat(10, 0), tableStat(11, 0));
+    when(_pinotHelixResourceManager.getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false))
+        .thenReturn(Pair.of(createTableConfigWithoutHandlerClass(), 0));
+    assertFalse(backfillHandler(starts).triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 100, 200));
+    verify(_pinotHelixResourceManager, never()).updateTableConfigAtVersion(any(), eq(false), anyInt(), anyInt());
+    assertEquals(starts.get(), 1);
+  }
+
+  @Test
+  public void testBackfillResumesResolvedTopicWithoutWriting()
+      throws Exception {
+    AtomicInteger starts = new AtomicInteger();
+    TableConfig table = createTableConfigWithoutHandlerClass();
+    var streams = table.getIngestionConfig().getStreamIngestionConfig().getStreamConfigMaps();
+    streams.add(Map.of("stream.kafka.topic.name", "${pinot.test.backfill.topic:backfill}"));
+    when(_pinotHelixResourceManager.getTableStat(REALTIME_TABLE_NAME)).thenReturn(tableStat(10, 3));
+    when(_pinotHelixResourceManager.getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false))
+        .thenReturn(Pair.of(table, 3));
+    when(_llcRealtimeSegmentManager.isTopicConsumptionPaused(REALTIME_TABLE_NAME, 1)).thenReturn(true);
+    assertTrue(backfillHandler(starts).triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 100, 200));
+    verify(_llcRealtimeSegmentManager).resumeTopicsConsumption(REALTIME_TABLE_NAME, List.of(1));
+    verify(_pinotHelixResourceManager, never()).updateTableConfigAtVersion(any(), eq(false), anyInt(), anyInt());
+    assertEquals(streams.size(), 2);
+    assertEquals(starts.get(), 1);
+  }
+
+  @Test
+  public void testBackfillRegistrationRetriesAreBounded()
+      throws Exception {
+    AtomicInteger starts = new AtomicInteger();
+    when(_pinotHelixResourceManager.getTableStat(REALTIME_TABLE_NAME)).thenReturn(tableStat(10, 3));
+    when(_pinotHelixResourceManager.getConfigMigrationGeneration("testTable")).thenReturn(7);
     when(_pinotHelixResourceManager.getTableConfigWithVersion(REALTIME_TABLE_NAME, false, false))
         .thenAnswer(call -> Pair.of(createTableConfigWithoutHandlerClass(), 3));
-    assertFalse(handler.triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 200, 300));
-    verify(_pinotHelixResourceManager, times(2)).updateTableConfigAtVersion(any(), eq(false), eq(3), eq(7));
-    assertEquals(starts.get(), 2);
-
-    when(_pinotHelixResourceManager.getConfigMigrationGeneration("testTable")).thenReturn(7);
-    assertFalse(handler.triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 300, 400));
-    verify(_pinotHelixResourceManager, times(5)).updateTableConfigAtVersion(any(), eq(false), eq(3), eq(7));
-    assertEquals(starts.get(), 3);
+    doThrow(new ConcurrentModificationException()).when(_pinotHelixResourceManager)
+        .updateTableConfigAtVersion(any(), eq(false), eq(3), eq(7));
+    assertFalse(backfillHandler(starts).triggerBackfillJob(REALTIME_TABLE_NAME, null, TOPIC_NAME, 0, 300, 400));
+    verify(_pinotHelixResourceManager, times(3)).updateTableConfigAtVersion(any(), eq(false), eq(3), eq(7));
+    assertEquals(starts.get(), 1);
   }
 
   private TableConfig createTableConfigWithoutHandlerClass() {

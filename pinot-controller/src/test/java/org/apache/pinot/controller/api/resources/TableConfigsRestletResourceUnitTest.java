@@ -115,6 +115,37 @@ public class TableConfigsRestletResourceUnitTest {
   }
 
   @Test
+  public void testInvalidOfflineAdditionRejectsGroupedEditsBeforeWrite()
+      throws Exception {
+    TableConfigsRestletResource resource = resource();
+    PinotHelixResourceManager manager = resource._pinotHelixResourceManager;
+    when(manager.hasRealtimeTable("events")).thenReturn(true);
+    when(manager.getSchemaWithVersion("events")).thenReturn(ImmutablePair.of(schema(), 3));
+    TableConfig stored = new TableConfigBuilder(TableType.REALTIME).setTableName("events")
+        .setBrokerTenant("broker").setTimeColumnName("ts")
+        .setRetentionTimeUnit("DAYS").setRetentionTimeValue("7").build();
+    when(manager.getTableConfigForUpdate("events_REALTIME")).thenReturn(ImmutablePair.of(stored, 5));
+    doCallRealMethod().when(manager).validateTableAddition(any(), any());
+    doCallRealMethod().when(manager).validateTableTenantConfig(any());
+    when(manager.getInstancesWithTag("broker_BROKER")).thenReturn(List.of("broker"));
+    TableConfig offline = new TableConfigBuilder(TableType.OFFLINE).setTableName("events")
+        .setTimeColumnName("ts").setBrokerTenant("broker").setServerTenant("missing").build();
+    TableConfig realtime = new TableConfigBuilder(TableType.REALTIME).setTableName("events")
+        .setBrokerTenant("broker").setTimeColumnName("ts")
+        .setRetentionTimeUnit("DAYS").setRetentionTimeValue("30").build();
+    Schema edited = schema();
+    edited.setDescription("should not commit");
+    String body = new TableConfigs("events", edited, offline, realtime).toJsonString();
+    ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+        () -> resource.updateConfig("events", "ALL", false, false, body, mock(HttpHeaders.class)));
+    assertEquals(failure.getResponse().getStatus(), 400);
+    verify(manager).getInstancesWithTag("missing_OFFLINE");
+    verify(manager, never()).updateTableConfigsAtomically(any(), anyInt(), anyMap(), anyMap(),
+        eq(false), eq(false), anyInt());
+    verify(manager, never()).addTable(any(), any(), anyInt(), anyInt());
+  }
+
+  @Test
   public void testSchemaPutAndOverrideRejectStaleSnapshot()
       throws Exception {
     PinotSchemaRestletResource resource = new PinotSchemaRestletResource();

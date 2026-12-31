@@ -44,6 +44,7 @@ import org.apache.pinot.spi.config.migration.ConfigMigrationRegistry;
 import org.apache.pinot.spi.config.migration.ConfigMigrationUtils;
 import org.apache.pinot.spi.config.migration.MigrationResult;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
@@ -322,6 +323,10 @@ public class ConfigMigrationManager extends ControllerPeriodicTask<ConfigMigrati
         // Timestamp indexes install their own table transforms at runtime, overriding schema transforms.
         if (timestampIndexColumns.contains(transform.getKey())) {
           throw new IllegalStateException("Schema transform shares a destination with a timestamp index");
+        }
+        // Table expression evaluators reject redaction markers even when schema evaluation accepts the literal.
+        if (TableConfigRedactionUtils.expressionContainsMarker(transform.getValue())) {
+          throw new IllegalStateException("Schema expression cannot be evaluated as a table transform");
         }
         updated.add(new TransformConfig(transform.getKey(), transform.getValue(), true));
       }
