@@ -30,6 +30,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.ws.rs.GET;
 import javax.ws.rs.Path;
 import javax.ws.rs.container.AsyncResponse;
@@ -377,6 +378,29 @@ public class ControllerStarterStatelessTest extends ControllerTest {
     }
   }
 
+  @Test
+  public void testFailedStartPreservesOtherControllersTaskScheduler()
+      throws Exception {
+    _configOverride.clear();
+    _configOverride.put(ControllerConf.ControllerPeriodicTasksConf.PINOT_TASK_MANAGER_SCHEDULER_ENABLED, true);
+    startZk();
+    try {
+      ControllerStarter running = startController(ControllerConf.ControllerMode.DUAL);
+      try {
+        ControllerStarter failed = initController(new ControllerStarter(),
+            Map.of(GROOVY_INGESTION_STATIC_ANALYZER_CONFIG, "not a config"));
+        Exception failure = expectThrows(Exception.class, failed::start);
+        assertEquals(failure.getMessage(), "Failed to configure Groovy Security");
+        assertTrue(failed.getTaskManager().getScheduler().isShutdown());
+        assertFalse(running.getTaskManager().getScheduler().isShutdown());
+      } finally {
+        running.stop();
+      }
+    } finally {
+      resetIngestionGroovyAndStopZk();
+    }
+  }
+
   @DataProvider
   public Object[][] cleanupFailures() {
     return new Object[][]{{null}, {new IllegalStateException("Failed to stop resource manager")}};
@@ -387,8 +411,20 @@ public class ControllerStarterStatelessTest extends ControllerTest {
       throws Exception {
     _configOverride.clear();
     startZk();
+    AtomicBoolean apiStoppedBeforePeriodicTasks = new AtomicBoolean();
     try {
       ControllerStarter starter = initController(new ControllerStarter() {
+        @Override
+        protected ControllerAdminApiApplication createControllerAdminApp() {
+          return new ControllerAdminApiApplication(_config) {
+            @Override
+            public void stop() {
+              super.stop();
+              apiStoppedBeforePeriodicTasks.set(_retentionManager.isStarted());
+            }
+          };
+        }
+
         @Override
         protected PinotHelixResourceManager createHelixResourceManager() {
           return new PinotHelixResourceManager(_config) {
@@ -407,6 +443,7 @@ public class ControllerStarterStatelessTest extends ControllerTest {
         assertEquals(failure.getMessage(), "Failed to configure Groovy Security");
         assertEquals(List.of(failure.getSuppressed()), cleanupFailure == null ? List.of() : List.of(cleanupFailure));
         assertFalse(starter._adminApp.getHttpServer().isStarted());
+        assertTrue(apiStoppedBeforePeriodicTasks.get(), "Failed controller must stop accepting requests first");
         assertFalse(starter._helixParticipantManager.isConnected());
         assertFalse(starter._helixControllerManager.isConnected());
         assertTrue(starter._executorService.isShutdown());

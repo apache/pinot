@@ -172,15 +172,6 @@ public class PinotTaskManager extends ControllerPeriodicTask<Void> {
     _skipLateCronSchedule = controllerConf.isSkipLateCronSchedule();
     _maxCronScheduleDelayInSeconds = controllerConf.getMaxCronScheduleDelayInSeconds();
     _isPinotTaskManagerSchedulerEnabled = controllerConf.isPinotTaskManagerSchedulerEnabled();
-    if (_isPinotTaskManagerSchedulerEnabled) {
-      try {
-        _scheduler = new StdSchedulerFactory().getScheduler();
-      } catch (SchedulerException e) {
-        throw new RuntimeException("Caught exception while setting up the scheduler", e);
-      }
-    } else {
-      _scheduler = null;
-    }
 
     _taskQueueMaxSize = controllerConf.getPinotTaskQueueMaxSize();
     int rawMaxDeletes = controllerConf.getPinotTaskQueueMaxDeletesPerCycle();
@@ -209,6 +200,27 @@ public class PinotTaskManager extends ControllerPeriodicTask<Void> {
           + "Same-table scheduleTasks and ad-hoc createTask will not be mutually exclusive. "
           + "Enable {} to close this race window.",
           ControllerConf.ControllerPeriodicTasksConf.ENABLE_DISTRIBUTED_LOCKING);
+    }
+
+    // Quartz allocates worker threads when the scheduler is created. Finish validating the configuration first.
+    _scheduler = _isPinotTaskManagerSchedulerEnabled ? createScheduler() : null;
+  }
+
+  private static Scheduler createScheduler() {
+    // Quartz shares schedulers by name within a JVM. Give each task manager its own scheduler after Quartz
+    // loads the configured properties and system overrides.
+    StdSchedulerFactory factory = new StdSchedulerFactory() {
+      @Override
+      public void initialize(Properties properties) {
+        String name = properties.getProperty(PROP_SCHED_INSTANCE_NAME, "PinotTaskManager");
+        properties.setProperty(PROP_SCHED_INSTANCE_NAME, name + "-" + UUID.randomUUID());
+        super.initialize(properties);
+      }
+    };
+    try {
+      return factory.getScheduler();
+    } catch (SchedulerException e) {
+      throw new RuntimeException("Caught exception while setting up the scheduler", e);
     }
   }
 

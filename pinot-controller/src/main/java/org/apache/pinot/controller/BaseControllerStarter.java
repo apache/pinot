@@ -512,11 +512,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   /// A failed starter is never registered with the service manager, so it cannot rely on a later stop().
   /// Release the resources this instance acquired without shutting down shared registries or PinotFS.
   private void cleanupFailedStart(Throwable failure) {
-    cleanup(failure, _continuousJfrStarter, ContinuousJfrStarter::close);
-    cleanup(failure, _periodicTaskScheduler, PeriodicTaskScheduler::stop);
-    cleanup(failure, _taskManager, PinotTaskManager::stopScheduler);
-    cleanup(failure, _leadControllerManager, LeadControllerManager::stop);
-    cleanup(failure, _pinotLLCRealtimeSegmentManager, PinotLLCRealtimeSegmentManager::stop);
+    // Stop accepting requests immediately. Scheduler shutdown can block on running jobs.
     boolean interrupted = false;
     try {
       stopAdminApp();
@@ -525,6 +521,11 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     } catch (Exception e) {
       ExceptionUtils.suppress(e, failure);
     }
+    cleanup(failure, _continuousJfrStarter, ContinuousJfrStarter::close);
+    cleanup(failure, _periodicTaskScheduler, PeriodicTaskScheduler::stop);
+    cleanup(failure, _taskManager, PinotTaskManager::stopScheduler);
+    cleanup(failure, _leadControllerManager, LeadControllerManager::stop);
+    cleanup(failure, _pinotLLCRealtimeSegmentManager, PinotLLCRealtimeSegmentManager::stop);
     cleanup(failure, _materializedViewConsistencyManager, MaterializedViewConsistencyManager::stop);
     cleanup(failure, _helixResourceManager, manager -> {
       if (manager.getSegmentDeletionManager() != null) {

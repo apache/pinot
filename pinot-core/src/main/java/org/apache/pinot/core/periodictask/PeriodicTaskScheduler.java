@@ -25,6 +25,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -239,8 +240,9 @@ public class PeriodicTaskScheduler {
 
   private static Properties getQuartzProperties(int taskCount) {
     Properties quartzProperties = new Properties();
-    //isolating from other scheduler instances by having a different scheduler instance name
-    quartzProperties.put(StdSchedulerFactory.PROP_SCHED_INSTANCE_NAME, "ControllerPeriodicTaskScheduler");
+    // Quartz reuses a scheduler by name across the JVM, including its jobs and shutdown state.
+    quartzProperties.setProperty(StdSchedulerFactory.PROP_SCHED_INSTANCE_NAME,
+        "ControllerPeriodicTaskScheduler-" + UUID.randomUUID());
     //final thread count that will be used.
     int threadCount = Math.min(taskCount, CONFIGURED_THREAD_COUNT);
     quartzProperties.put("org.quartz.threadPool.class", "org.quartz.simpl.SimpleThreadPool");

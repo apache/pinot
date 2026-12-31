@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.quartz.CronScheduleBuilder;
@@ -214,28 +215,32 @@ public class PeriodicTaskSchedulerTest {
   }
 
   @Test
-  public void testCronScheduling() throws Exception {
-    AtomicInteger numTimesRunCalled = new AtomicInteger();
-
-    //let the frequency be 3600 seconds (1 hour) to prove that the cron job triggered the task.
-    List<PeriodicTask> periodicTasks = List.of(new BasePeriodicTask("CronTask", 3600L, 3600L, "0/1 * * * * ?") {
-      @Override
-      protected void runTask(Properties periodicTaskProperties) {
-        numTimesRunCalled.incrementAndGet();
-      }
-    });
-
-    PeriodicTaskScheduler taskScheduler = new PeriodicTaskScheduler();
-    taskScheduler.init(periodicTasks);
-
+  public void testCronScheduling()
+      throws Exception {
+    PeriodicTaskScheduler first = new PeriodicTaskScheduler();
+    PeriodicTaskScheduler second = new PeriodicTaskScheduler();
+    AtomicBoolean firstStopped = new AtomicBoolean();
+    CountDownLatch secondRan = new CountDownLatch(1);
     try {
-      taskScheduler.start();
-      Thread.sleep(1500L);
+      // Controllers in the same JVM schedule identical job keys. Only the cron trigger can fire within the timeout.
+      for (PeriodicTaskScheduler scheduler : List.of(first, second)) {
+        scheduler.init(List.of(new BasePeriodicTask("CronTask", 3600L, 3600L, "0/1 * * * * ?") {
+          @Override
+          protected void runTask(Properties periodicTaskProperties) {
+            if (scheduler == second && firstStopped.get()) {
+              secondRan.countDown();
+            }
+          }
+        }));
+        scheduler.start();
+      }
+      first.stop();
+      firstStopped.set(true);
+      assertTrue(secondRan.await(10, TimeUnit.SECONDS), "The other controller's cron job should still run");
     } finally {
-      taskScheduler.stop();
+      first.stop();
+      second.stop();
     }
-
-    assertTrue(numTimesRunCalled.get() >= 1, "Task should have been triggered by Quartz CRON scheduler");
   }
 
   @Test
@@ -281,10 +286,7 @@ public class PeriodicTaskSchedulerTest {
     assertEquals(numTimesRunCalled.get(), 0, "Task should never run if the CRON expression is invalid");
   }
 
-  /// Test that the scheduler used to schedule Pinot Minion tasks (PinotTaskManager) is not
-  /// using the same quartz scheduler instance. It also tests that if we stop a Controller cron
-  /// task, Minion tasks are not stopped or interfered with.
-  /// @throws Exception
+  /// Periodic tasks must also stay isolated from applications using the default Quartz scheduler.
   @Test
   public void testControllerAndMinionCronSchedulerIsolation() throws Exception {
     //quartz minion task scheduler
