@@ -238,8 +238,7 @@ public class InstanceCapabilityTracker {
   /// for every capability) when the instance config has no capabilities, or when the capabilities were written by
   /// another Pinot version than the one in the simple field `pinotVersion`. See the rollback guard in the class
   /// Javadoc. A malformed value is stored as [#MALFORMED_REVISION], which counts as 0.
-  @VisibleForTesting
-  static Map<String, Integer> readRevisions(@Nullable ZNRecord record) {
+  public static Map<String, Integer> readRevisions(@Nullable ZNRecord record) {
     if (record == null) {
       return Map.of();
     }

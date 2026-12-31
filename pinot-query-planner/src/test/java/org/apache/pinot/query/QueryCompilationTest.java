@@ -27,13 +27,19 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 import org.apache.calcite.rel.RelDistribution;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.routing.RoutingManager;
+import org.apache.pinot.core.routing.RoutingTable;
+import org.apache.pinot.core.routing.SegmentsToQuery;
+import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.query.QueryEnvironment.CompiledQuery;
 import org.apache.pinot.query.planner.PlannerUtils;
 import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
@@ -55,6 +61,7 @@ import org.apache.pinot.query.planner.plannode.WindowNode;
 import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.exception.QueryException;
+import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
@@ -62,6 +69,7 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Ignore;
 import org.testng.annotations.Test;
 
+import static org.mockito.Mockito.mock;
 import static org.testng.Assert.*;
 
 
@@ -1597,6 +1605,63 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
     assertTrue(((SortNode) findWindowNode(plan).getInputs().get(0)).isSingleRunRequired());
   }
 
+  @Test(dataProvider = "lateUnsupportedMergeWorker")
+  public void testMergeFallsBackWhenUnsupportedWorkerBecomesRoutableAfterCompile(boolean oldSender, boolean explain) {
+    AtomicBoolean oldWorkerRoutable = new AtomicBoolean();
+    QueryEnvironment env = getQueryEnvironment(3, 1, 2, TABLE_SCHEMAS, SERVER1_SEGMENTS, SERVER2_SEGMENTS,
+        PARTITIONED_SEGMENTS_MAP, delegate -> mock(RoutingManager.class, invocation -> {
+          Object result = invocation.getMethod().invoke(delegate, invocation.getArguments());
+          if (!oldWorkerRoutable.get()) {
+            return result;
+          }
+          if (oldSender && result instanceof RoutingTable) {
+            RoutingTable routing = (RoutingTable) result;
+            Map<ServerInstance, SegmentsToQuery> servers = new LinkedHashMap<>();
+            routing.getServerInstanceToSegmentsMap().forEach((server, segments) ->
+                servers.put(withoutMergeCapability(server), segments));
+            return new RoutingTable(servers, routing.getUnavailableSegments(), routing.getNumPrunedSegments());
+          }
+          if (!oldSender && invocation.getMethod().getName().equals("getRoutableServerInstanceMap")) {
+            Map<String, ServerInstance> servers = new LinkedHashMap<>();
+            delegate.getRoutableServerInstanceMap().forEach((id, server) ->
+                servers.put(id, withoutMergeCapability(server)));
+            return servers;
+          }
+          return result;
+        }), false, true);
+    try (CompiledQuery compiled = env.compile("SET windowKWayMerge=true; SET useLeafServerForIntermediateStage=false; "
+        + (explain ? "EXPLAIN IMPLEMENTATION PLAN FOR " : "")
+        + "SELECT col1, SUM(col3) OVER (ORDER BY col3) FROM d")) {
+      oldWorkerRoutable.set(true);
+      QueryEnvironment.QueryPlannerResult result = explain ? compiled.explain(0, null) : compiled.planQuery(0);
+      if (explain) {
+        assertFalse(result.getExplainPlan().contains("MAIL_MERGE_RECEIVE"));
+      }
+      DispatchableSubPlan plan = result.getQueryPlan();
+      SortNode sort = (SortNode) findWindowNode(plan).getInputs().get(0);
+      assertTrue(sort.getInputs().get(0) instanceof MailboxReceiveNode);
+      assertEquals(sort.getFetch(), Integer.MAX_VALUE);
+      assertTrue(sort.isSingleRunRequired());
+      assertFalse(findWindowInputSendNode(plan).getInputs().get(0) instanceof SortNode);
+    }
+  }
+
+  @DataProvider
+  public Object[][] lateUnsupportedMergeWorker() {
+    return new Object[][]{{true, false}, {false, false}, {true, true}, {false, true}};
+  }
+
+  private static ServerInstance withoutMergeCapability(ServerInstance server) {
+    InstanceConfig config = new InstanceConfig(server.getInstanceId());
+    config.setHostName(server.getHostname());
+    config.setPort(Integer.toString(server.getPort()));
+    config.getRecord().setIntField(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_SERVICE_PORT_KEY,
+        server.getQueryServicePort());
+    config.getRecord().setIntField(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_MAILBOX_PORT_KEY,
+        server.getQueryMailboxPort());
+    return new ServerInstance(config);
+  }
+
   @Test
   public void testQueryOptionCannotBypassMergeCapability() {
     String query = "SET windowKWayMerge=true; SELECT col1, SUM(col3) OVER (ORDER BY col3) FROM d";
@@ -1613,15 +1678,21 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
   @Test
   @SuppressWarnings("deprecation") // Verify the legacy sender ordering flag for a partitioned exchange.
   public void testPartitionedOrderedWindowUsesReceiverFullSort() {
-    String query = "SELECT col1, SUM(col3) OVER (PARTITION BY col1 ORDER BY col3) FROM d";
+    QueryEnvironment supportedEnv = getQueryEnvironment(3, 1, 2, TABLE_SCHEMAS, SERVER1_SEGMENTS,
+        SERVER2_SEGMENTS, PARTITIONED_SEGMENTS_MAP, manager -> manager, false, true);
+    String query = "SET windowKWayMerge=true; "
+        + "SELECT col1, SUM(col3) OVER (PARTITION BY col1 ORDER BY col3) FROM d";
     DispatchableSubPlan plan;
-    try (CompiledQuery compiled = _queryEnvironment.compile(query)) {
+    try (CompiledQuery compiled = supportedEnv.compile(query)) {
       plan = compiled.planQuery(0).getQueryPlan();
     }
     MailboxSendNode sendNode = findWindowInputSendNode(plan);
     SortNode receiverSort = (SortNode) findWindowNode(plan).getInputs().get(0);
     assertEquals(receiverSort.getFetch(), Integer.MAX_VALUE);
     assertTrue(receiverSort.isSingleRunRequired());
+    assertTrue(receiverSort.getInputs().get(0) instanceof MailboxReceiveNode);
+    assertEquals(sendNode.getDistributionType(), RelDistribution.Type.HASH_DISTRIBUTED);
+    assertFalse(sendNode.getKeys().isEmpty());
 
     assertFalse(sendNode.isSort(), "The partitioned exchange must not advertise a globally sorted sender stream");
     assertFalse(sendNode.getInputs().get(0) instanceof SortNode,

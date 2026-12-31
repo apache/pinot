@@ -21,13 +21,17 @@ package org.apache.pinot.integration.tests.custom;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.File;
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import org.apache.avro.SchemaBuilder;
 import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
 import org.apache.pinot.broker.broker.helix.BaseBrokerStarter;
 import org.apache.pinot.broker.requesthandler.BrokerRequestHandlerDelegate;
+import org.apache.pinot.broker.requesthandler.MultiStageBrokerRequestHandler;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
@@ -124,11 +128,14 @@ public class WindowKWayMergeIntegrationTest extends CustomDataQueryClusterIntegr
       throws Exception {
     setUseMultiStageQueryEngine(true);
     // Snapshot clusters deliberately cannot pass the production version gate. Open only this test's capability hook.
-    for (BaseBrokerStarter broker : getSharedBrokerStarters()) {
-      ((BrokerRequestHandlerDelegate) broker.getBrokerRequestHandler()).getMultiStageBrokerRequestHandler()
-          .setKWayMergeSupported(() -> true);
-    }
+    Map<MultiStageBrokerRequestHandler, BooleanSupplier> originalSuppliers = new LinkedHashMap<>();
     try {
+      for (BaseBrokerStarter broker : getSharedBrokerStarters()) {
+        MultiStageBrokerRequestHandler handler = ((BrokerRequestHandlerDelegate) broker.getBrokerRequestHandler())
+            .getMultiStageBrokerRequestHandler();
+        originalSuppliers.put(handler, handler.getKWayMergeSupported());
+        handler.setKWayMergeSupported(() -> true);
+      }
       for (String frame : List.of(
           "ORDER BY sortKey DESC NULLS FIRST, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING",
           "ORDER BY sortKey DESC NULLS FIRST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW")) {
@@ -148,10 +155,7 @@ public class WindowKWayMergeIntegrationTest extends CustomDataQueryClusterIntegr
         assertFalse(explain(false, query).contains("MAIL_MERGE_RECEIVE"));
       }
     } finally {
-      for (BaseBrokerStarter broker : getSharedBrokerStarters()) {
-        ((BrokerRequestHandlerDelegate) broker.getBrokerRequestHandler()).getMultiStageBrokerRequestHandler()
-            .setKWayMergeSupported(() -> false);
-      }
+      originalSuppliers.forEach(MultiStageBrokerRequestHandler::setKWayMergeSupported);
     }
   }
 

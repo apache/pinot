@@ -292,6 +292,11 @@ public class MultiStageBrokerRequestHandler extends BaseBrokerRequestHandler {
     _kWayMergeSupported = supported;
   }
 
+  @VisibleForTesting
+  public BooleanSupplier getKWayMergeSupported() {
+    return _kWayMergeSupported;
+  }
+
   @Override
   public void start() {
     _queryDispatcher.start();

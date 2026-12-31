@@ -35,6 +35,7 @@ import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.core.routing.timeboundary.TimeBoundaryInfo;
 import org.apache.pinot.core.transport.ServerInstance;
+import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -219,6 +220,10 @@ public class MockRoutingManagerFactory {
         String.valueOf(servicePort));
     simpleFields.put(CommonConstants.Helix.Instance.MULTI_STAGE_QUERY_ENGINE_MAILBOX_PORT_KEY,
         String.valueOf(mailboxPort));
+    instanceConfig.getRecord().setSimpleField(CommonConstants.Helix.Instance.PINOT_VERSION_KEY, "test");
+    Map<String, String> capabilities = InstanceCapability.toMapField(InstanceType.SERVER);
+    capabilities.put(CommonConstants.Helix.Instance.CAPABILITIES_PINOT_VERSION_KEY, "test");
+    instanceConfig.getRecord().setMapField(CommonConstants.Helix.Instance.CAPABILITIES_KEY, capabilities);
     return new ServerInstance(instanceConfig);
   }
 

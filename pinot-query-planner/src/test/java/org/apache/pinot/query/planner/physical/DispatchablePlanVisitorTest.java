@@ -80,6 +80,7 @@ public class DispatchablePlanVisitorTest {
         // A compatibility-encoded complete-input sort must make the same worker decision as an unbounded sort.
         SortNode completeInputSort = new SortNode(SORT_STAGE, DATA_SCHEMA, PlanNode.NodeHint.EMPTY,
             List.of(receive), COLLATIONS, Integer.MAX_VALUE, -1).requiringSingleRun();
+        context = new DispatchablePlanContext(null, 0, plannerContext, PairList.of(0, "col"), Set.of());
         completeInputSort.visit(new DispatchablePlanVisitor(null, null), context);
         assertEquals(context.getDispatchablePlanMetadataMap().get(SORT_STAGE).isRequiresSingletonInstance(),
             expectedSingleton, receive.getClass().getSimpleName());

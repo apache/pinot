@@ -41,9 +41,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 
-/// Tracks a homogeneous version snapshot of the live brokers and servers. Register both Helix listeners so that
-/// decommissioned instance configs cannot hold the gate closed. Config data changes read only the changed instance;
-/// live topology changes retain unchanged configs and read new members. Query threads read one volatile flag.
+/// Tracks a homogeneous version snapshot of brokers and servers. By default only live members affect the gate;
+/// configured membership also covers disconnected participants draining queries. Register both Helix listeners.
+/// Config changes read only the changed instance; topology changes retain unchanged configs and read new members.
+/// Query threads read one volatile flag.
 /// Callbacks serialize snapshot updates and publish only after a complete refresh; transient failures retain the last
 /// complete version snapshot, but disable the gate until a complete refresh succeeds. FINALIZE discards the snapshot
 /// and disables the gate until a new INIT completes.
@@ -57,6 +58,7 @@ public class ClusterVersionTracker
   private final String _version;
   private final boolean _supportedVersion;
   private final boolean _requireBrokerAndServer;
+  private final boolean _liveInstancesOnly;
   private Map<String, String> _versionsByInstance = Map.of();
   private boolean _active;
   private boolean _initialized;
@@ -64,6 +66,13 @@ public class ClusterVersionTracker
 
   public ClusterVersionTracker(HelixManager manager, @Nullable String version, boolean allowSnapshotVersion,
       boolean requireBrokerAndServer) {
+    this(manager, version, allowSnapshotVersion, requireBrokerAndServer, true);
+  }
+
+  /// Configured membership also covers disconnected participants that may still be draining queries.
+  public ClusterVersionTracker(HelixManager manager, @Nullable String version, boolean allowSnapshotVersion,
+      boolean requireBrokerAndServer, boolean liveInstancesOnly) {
+    _liveInstancesOnly = liveInstancesOnly;
     _manager = manager;
     _version = version;
     _supportedVersion = version != null && !PinotVersion.UNKNOWN.equals(version)
@@ -144,8 +153,10 @@ public class ClusterVersionTracker
 
   private void refreshTopology(boolean refreshExisting) {
     HelixDataAccessor accessor = _manager.getHelixDataAccessor();
-    List<String> instances = Objects.requireNonNull(accessor.getChildNames(accessor.keyBuilder().liveInstances()),
-        "Live instance snapshot is unavailable");
+    List<String> instances = Objects.requireNonNull(_liveInstancesOnly
+        ? accessor.getChildNames(accessor.keyBuilder().liveInstances())
+        : _manager.getClusterManagmentTool().getInstancesInCluster(_manager.getClusterName()),
+        "Instance snapshot is unavailable");
     Map<String, String> versions = new HashMap<>();
     for (String instance : instances) {
       if (InstanceTypeUtils.isBroker(instance) || InstanceTypeUtils.isServer(instance)) {

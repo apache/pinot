@@ -39,6 +39,8 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.testng.Assert.*;
 
 
@@ -135,6 +137,28 @@ public class ReceivingMailboxTest {
     assertEquals(receivingMailbox.offer(DATA_BLOCK, List.of(), 10),
         ReceivingMailbox.ReceivingMailboxStatus.ALREADY_TERMINATED);
     assertTrue(receivingMailbox.isSenderFinished());
+  }
+
+  @Test
+  public void shouldWakeReaderBeforeDetachingOnCancellation() {
+    ReceivingMailbox mailbox = new ReceivingMailbox("cancelled");
+    mailbox.registeredReader(_reader);
+    mailbox.cancel();
+    verify(_reader).blockReadyToRead();
+    assertTrue(mailbox.isReaderDetached());
+    mailbox.cancel();
+    assertTrue(mailbox.poll().getBlock().isError());
+    verifyNoMoreInteractions(_reader);
+  }
+
+  @Test
+  public void shouldNotRetainReaderRegisteredAfterCancellation() {
+    ReceivingMailbox mailbox = new ReceivingMailbox("cancelled");
+    mailbox.cancel();
+    mailbox.registeredReader(_reader);
+    assertTrue(mailbox.isReaderDetached());
+    assertTrue(mailbox.poll().getBlock().isError());
+    expectThrows(IllegalArgumentException.class, () -> mailbox.registeredReader(_reader));
   }
 
   @Test

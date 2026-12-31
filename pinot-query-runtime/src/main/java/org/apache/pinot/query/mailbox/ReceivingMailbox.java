@@ -344,6 +344,12 @@ public class ReceivingMailbox {
   public void cancel() {
     LOGGER.debug("Cancelling mailbox: {}", _id);
     _blocks.offerEos(ErrorMseBlock.fromException(null), List.of());
+    _blocks.detachReader();
+  }
+
+  @VisibleForTesting
+  public boolean isReaderDetached() {
+    return _blocks._reader == CancellableBlockingQueue.DETACHED_READER;
   }
 
   /// Returns the number of pending **data** blocks in the mailbox.
@@ -485,9 +491,12 @@ public class ReceivingMailbox {
   /// All methods of this class are thread-safe and may block, although only [#offer] should block for a long time.
   @ThreadSafe
   private static class CancellableBlockingQueue {
+    private static final Reader DETACHED_READER = () -> { };
     private final String _id;
     @Nullable
     private volatile Reader _reader;
+    @GuardedBy("_lock")
+    private boolean _readerDetached;
     /// This is set when the queue is in [State#FULL_CLOSED] or [State#UPSTREAM_FINISHED].
     @Nullable
     @GuardedBy("_lock")
@@ -785,14 +794,29 @@ public class ReceivingMailbox {
       }
     }
 
+    private void detachReader() {
+      _lock.lock();
+      try {
+        _readerDetached = true;
+        if (_reader != null) {
+          _reader = DETACHED_READER;
+        }
+      } finally {
+        _lock.unlock();
+      }
+    }
+
     public void registerReader(Reader reader) {
-      if (_reader != null) {
-        throw new IllegalArgumentException("Only one reader is supported");
+      _lock.lock();
+      try {
+        if (_reader != null) {
+          throw new IllegalArgumentException("Only one reader is supported");
+        }
+        // Cancellation may precede registration. Polling the error still works without retaining the callback.
+        _reader = _readerDetached ? DETACHED_READER : reader;
+      } finally {
+        _lock.unlock();
       }
-      if (LOGGER.isDebugEnabled()) {
-        LOGGER.debug("==[MAILBOX]== Reader registered for mailbox: " + _id);
-      }
-      _reader = reader;
     }
   }
 }

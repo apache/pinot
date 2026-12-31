@@ -48,7 +48,7 @@ import org.apache.pinot.spi.utils.CommonConstants;
 ///  cluster.
 /// - SAFE: In this mode, we will send stats unless we detect a problematic version in the cluster, which means any
 ///  instance reporting a version other than this one. This doesn't require human intervention, and is the mode to
-///  use for a cluster that may still run versions older than 1.4. SAFE waits for an initial live-version snapshot
+///  use for a cluster that may still run versions older than 1.4. SAFE waits for an initial configured-member snapshot
 ///  and disables stats after Helix FINALIZE until tracking is initialized again.
 /// - NEVER: In this mode, we will never send stats, regardless of the version of the cluster. This is useful for
 /// testing purposes or if for whatever reason you want to disable stats.
@@ -139,8 +139,9 @@ public abstract class SendStatsPredicate implements InstanceConfigChangeListener
     private final ClusterVersionTracker _versionTracker;
 
     public Safe(HelixManager helixManager) {
-      // SAFE stats permits homogeneous SNAPSHOT versions and does not require either instance role to be present.
-      _versionTracker = new ClusterVersionTracker(helixManager, PinotVersion.VERSION, true, false);
+      // Include disconnected brokers: an older broker can still drain queries after leaving live instances.
+      // SAFE permits homogeneous SNAPSHOT versions and does not require either role to be present.
+      _versionTracker = new ClusterVersionTracker(helixManager, PinotVersion.VERSION, true, false, false);
     }
 
     @Override
