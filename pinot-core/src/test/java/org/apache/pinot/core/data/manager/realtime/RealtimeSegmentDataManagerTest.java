@@ -55,6 +55,11 @@ import org.apache.helix.PropertyKey;
 import org.apache.helix.model.CurrentState;
 import org.apache.helix.model.IdealState;
 import org.apache.helix.model.LiveInstance;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerGauge;
 import org.apache.pinot.common.metrics.ServerMeter;
@@ -2815,6 +2820,33 @@ public class RealtimeSegmentDataManagerTest {
     }
   }
 
+  @Test
+  public void testEveryRowDroppedAtDecodeIsLoggedWithItsOffsetAndPartition()
+      throws Exception {
+    OffsetPayloadDecoder.reset();
+    // Two in the first batch, one in the next
+    List<Long> droppedOffsets = List.of(START_OFFSET_VALUE + 2, START_OFFSET_VALUE + 5, START_OFFSET_VALUE + 12);
+    OffsetPayloadDecoder.DROPPED_OFFSETS.addAll(droppedOffsets);
+    ServerMetrics serverMetrics = new ServerMetrics(PinotMetricUtils.getPinotMetricsRegistry());
+    CapturingAppender appender =
+        CapturingAppender.attachTo(RealtimeSegmentDataManager.class.getName() + "_" + SEGMENT_NAME_STR);
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createOffsetPayloadSegmentManager(serverMetrics)) {
+      consumeToRowLimitAndCommit(segmentDataManager);
+    } finally {
+      appender.detach();
+    }
+
+    List<LogEvent> drops = appender.eventsContaining("failed to decode");
+    Assert.assertEquals(drops.size(), droppedOffsets.size());
+    for (int i = 0; i < drops.size(); i++) {
+      String message = drops.get(i).getMessage().getFormattedMessage();
+      Assert.assertTrue(message.contains("offset: " + droppedOffsets.get(i)), message);
+      Assert.assertTrue(message.contains("partition: " + PARTITION_GROUP_ID), message);
+      // Only the first drop in the segment carries the stack trace
+      Assert.assertEquals(drops.get(i).getThrown() != null, i == 0, message);
+    }
+  }
+
   private FakeRealtimeSegmentDataManager createOffsetPayloadSegmentManager(ServerMetrics serverMetrics)
       throws Exception {
     return createOffsetPayloadSegmentManager(serverMetrics, new TimeSupplier(), Map.of());
@@ -3160,6 +3192,43 @@ public class RealtimeSegmentDataManagerTest {
     @Override
     public GenericRow decode(byte[] payload, int offset, int length, GenericRow destination) {
       return decode(Arrays.copyOfRange(payload, offset, offset + length), destination);
+    }
+  }
+
+  /// Captures the events logged to a logger that log4j2.xml does not declare, until detached.
+  private static final class CapturingAppender extends AbstractAppender {
+    private final List<LogEvent> _events = new CopyOnWriteArrayList<>();
+    private final Logger _logger;
+
+    private CapturingAppender(Logger logger) {
+      super(CapturingAppender.class.getSimpleName(), null, null, true, Property.EMPTY_ARRAY);
+      _logger = logger;
+    }
+
+    static CapturingAppender attachTo(String loggerName) {
+      CapturingAppender appender = new CapturingAppender(LoggerContext.getContext(false).getLogger(loggerName));
+      appender.start();
+      appender._logger.addAppender(appender);
+      return appender;
+    }
+
+    void detach() {
+      _logger.removeAppender(this);
+      stop();
+      // Attaching the appender registered a config for the logger: remove it to leave the shared configuration as found
+      LoggerContext context = _logger.getContext();
+      context.getConfiguration().removeLogger(_logger.getName());
+      context.updateLoggers();
+    }
+
+    List<LogEvent> eventsContaining(String substring) {
+      return _events.stream().filter(event -> event.getMessage().getFormattedMessage().contains(substring)).toList();
+    }
+
+    @Override
+    public void append(LogEvent event) {
+      // The event may be reused once this returns
+      _events.add(event.toImmutable());
     }
   }
 
