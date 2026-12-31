@@ -178,7 +178,7 @@ public class ProjectionBlockValSet implements BlockValSet {
   @Override
   public void forEachBytesValueSV(int from, int to, ObjIntConsumer<ByteBuffer> consumer) {
     try (InvocationScope scope = Tracing.getTracer().createScope(ProjectionBlockValSet.class)) {
-      recordReadValues(scope, DataType.BYTES, true);
+      recordReadValues(scope, DataType.BYTES, true, to - from);
       _dataBlockCache.forEachBytesValueSV(_column, from, to, consumer);
     }
   }
@@ -285,8 +285,11 @@ public class ProjectionBlockValSet implements BlockValSet {
   }
 
   private void recordReadValues(InvocationRecording recording, DataType dataType, boolean singleValue) {
+    recordReadValues(recording, dataType, singleValue, _dataBlockCache.getNumDocs());
+  }
+
+  private void recordReadValues(InvocationRecording recording, DataType dataType, boolean singleValue, int numDocs) {
     if (recording.isEnabled()) {
-      int numDocs = _dataBlockCache.getNumDocs();
       recording.setNumDocsScanned(numDocs);
       recording.setColumnName(_column);
       recording.setOutputDataType(dataType, singleValue);

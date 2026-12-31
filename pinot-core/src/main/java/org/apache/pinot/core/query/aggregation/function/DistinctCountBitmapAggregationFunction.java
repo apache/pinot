@@ -82,12 +82,8 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
           // callback returns, and keeps unions on heap containers, which are much faster than buffer-backed ones for
           // sparse inputs.
           RoaringBitmap value = RoaringBitmapUtils.deserialize(buffer);
-          RoaringBitmap valueBitmap = aggregationResultHolder.getResult();
-          if (valueBitmap != null) {
-            valueBitmap.or(value);
-          } else {
-            aggregationResultHolder.setValue(value);
-          }
+          Object result = aggregationResultHolder.getResult();
+          aggregationResultHolder.setValue(addBitmap(result == null ? new RoaringBitmapUnion() : result, value));
         }));
         return;
       }
@@ -283,12 +279,9 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
           // Heap deserialization copies the borrowed view into owned storage; see the scalar path for rationale.
           RoaringBitmap value = RoaringBitmapUtils.deserialize(buffer);
           int groupKey = groupKeyArray[index];
-          RoaringBitmap valueBitmap = groupByResultHolder.getResult(groupKey);
-          if (valueBitmap != null) {
-            valueBitmap.or(value);
-          } else {
-            groupByResultHolder.setValueForKey(groupKey, value);
-          }
+          Object result = groupByResultHolder.getResult(groupKey);
+          groupByResultHolder.setValueForKey(groupKey,
+              addBitmap(result == null ? new RoaringBitmapUnion() : result, value));
         }));
         return;
       }
@@ -482,13 +475,9 @@ public class DistinctCountBitmapAggregationFunction extends BaseSingleInputAggre
           // Heap deserialization copies the borrowed view into owned storage; see the scalar path for rationale.
           RoaringBitmap value = RoaringBitmapUtils.deserialize(buffer);
           for (int groupKey : groupKeysArray[index]) {
-            RoaringBitmap bitmap = groupByResultHolder.getResult(groupKey);
-            if (bitmap != null) {
-              bitmap.or(value);
-            } else {
-              // Clone a bitmap for the group
-              groupByResultHolder.setValueForKey(groupKey, value.clone());
-            }
+            Object result = groupByResultHolder.getResult(groupKey);
+            groupByResultHolder.setValueForKey(groupKey,
+                addBitmap(result == null ? new RoaringBitmapUnion() : result, value));
           }
         }));
         return;

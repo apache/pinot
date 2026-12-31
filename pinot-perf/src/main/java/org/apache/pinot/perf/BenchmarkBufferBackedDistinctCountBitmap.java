@@ -73,7 +73,7 @@ import org.roaringbitmap.RoaringBitmap;
 @Fork(1)
 @Warmup(iterations = 3, time = 2)
 @Measurement(iterations = 5, time = 2)
-@State(Scope.Benchmark)
+@State(Scope.Thread)
 public class BenchmarkBufferBackedDistinctCountBitmap {
   private static final String COLUMN = "bitmap";
   private static final int NUM_BITMAPS = 64;
