@@ -212,9 +212,7 @@ public class GrpcBrokerRequestHandler extends BaseSingleStageBrokerRequestHandle
   /// Check if a server that was previously detected as unhealthy is now healthy.
   private FailureDetector.ServerState retryUnhealthyServer(String instanceId) {
     LOGGER.info("Checking gRPC connection to unhealthy server: {}", instanceId);
-    ServerInstance serverInstance = _routingManager.getEnabledServerInstanceMap().get(instanceId);
-    // Not an enabled server of the routing manager, for example a disabled server or a server of a remote cluster.
-    // Leave it to the other retriers.
+    ServerInstance serverInstance = getServerInstanceForRetry(instanceId);
     if (serverInstance == null) {
       LOGGER.info("Failed to find enabled server: {} in routing manager, skipping the retry", instanceId);
       return FailureDetector.ServerState.UNKNOWN;

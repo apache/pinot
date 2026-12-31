@@ -19,7 +19,10 @@
 package org.apache.pinot.broker.routing.instanceselector;
 
 import com.google.common.collect.Sets;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import javax.annotation.concurrent.Immutable;
 
@@ -43,8 +46,13 @@ public final class SegmentStates {
   // Routing of each group under the enabled instances
   final GroupRouting[] _routings;
   final boolean[] _enabledBySlot;
+  // Whether the instance of each slot can be used by fail-open routing: it is not administratively disabled, even
+  // though it can be excluded from the enabled instances by the failure detection
+  final boolean[] _failOpenEligibleBySlot;
   private final Set<String> _servingInstances;
   private final TableReplicaHealth _replicaHealth;
+  // Whether any group is fail-open eligible, so that the query threads can skip the per-segment check otherwise
+  private final boolean _hasFailOpenEligibleSegments;
   // Number of segments with at least one enabled candidate. With the per-slot fields below, a hint to presize the
   // per-query segment lists of each slot.
   final int _numRoutableSegments;
@@ -55,11 +63,24 @@ public final class SegmentStates {
   // Number of segments the slot gets when every group spreads its segments evenly over its enabled candidates
   final int[] _numSpreadSegmentsBySlot;
 
+  /// Creates the segment states with every instance eligible for fail-open routing.
   SegmentStates(SegmentGroups segmentGroups, GroupRouting[] routings, boolean[] enabledBySlot,
       TableReplicaHealth replicaHealth) {
+    this(segmentGroups, routings, enabledBySlot, allEligible(enabledBySlot.length), replicaHealth);
+  }
+
+  private static boolean[] allEligible(int numSlots) {
+    boolean[] failOpenEligibleBySlot = new boolean[numSlots];
+    Arrays.fill(failOpenEligibleBySlot, true);
+    return failOpenEligibleBySlot;
+  }
+
+  SegmentStates(SegmentGroups segmentGroups, GroupRouting[] routings, boolean[] enabledBySlot,
+      boolean[] failOpenEligibleBySlot, TableReplicaHealth replicaHealth) {
     _segmentGroups = segmentGroups;
     _routings = routings;
     _enabledBySlot = enabledBySlot;
+    _failOpenEligibleBySlot = failOpenEligibleBySlot;
     _replicaHealth = replicaHealth;
 
     // Every slot is a candidate of a group, so the enabled slots are the union of the enabled candidates
@@ -80,10 +101,13 @@ public final class SegmentStates {
     int[][] firstGroupSlotsBySlot = new int[numSlots][];
     double[] numSpreadSegmentsBySlot = new double[numSlots];
     int numGroups = routings.length;
+    boolean hasFailOpenEligibleSegments = false;
     for (int groupId = 0; groupId < numGroups; groupId++) {
       GroupRouting routing = routings[groupId];
       int numCandidates = routing.getNumCandidates();
-      if (numCandidates > 0) {
+      if (numCandidates == 0) {
+        hasFailOpenEligibleSegments |= isFailOpenEligible(groupId);
+      } else {
         int groupSize = segmentGroups._groupSizes[groupId];
         numRoutableSegments += groupSize;
         int[] slots = routing._slots;
@@ -100,6 +124,7 @@ public final class SegmentStates {
         }
       }
     }
+    _hasFailOpenEligibleSegments = hasFailOpenEligibleSegments;
     _numRoutableSegments = numRoutableSegments;
     _numHostedSegmentsBySlot = numHostedSegmentsBySlot;
     _mirroredBySlot = mirroredBySlot;
@@ -122,6 +147,45 @@ public final class SegmentStates {
   /// Returns whether the segments of the given group are unavailable: old segments without enabled candidate.
   public boolean isUnavailable(int groupId) {
     return _routings[groupId].getNumCandidates() == 0 && !_segmentGroups._groups[groupId]._new;
+  }
+
+  /// Returns the slots of the candidates of the given group that fail-open routing can use, in instance order: the
+  /// ones whose instance is not administratively disabled, and is among the given unhealthy instances.
+  int[] getFailOpenSlots(int groupId, Set<String> unhealthyInstances) {
+    int[] slots = _segmentGroups._groups[groupId]._routing._slots;
+    IntArrayList failOpenSlots = new IntArrayList(slots.length);
+    for (int slot : slots) {
+      if (_failOpenEligibleBySlot[slot] && unhealthyInstances.contains(_segmentGroups._slotInstances[slot])) {
+        failOpenSlots.add(slot);
+      }
+    }
+    return failOpenSlots.toIntArray();
+  }
+
+  /// Returns the routing over the candidates of the given group that fail-open routing can use, in instance order:
+  /// the ones whose instance is excluded from the enabled instances without being administratively disabled, and is
+  /// among the given unhealthy instances. Unlike [#getFailOpenSlots], this also applies to a group that still has
+  /// enabled candidates, whose fail-open candidates are a last resort for a selection that must keep several groups
+  /// on the same instances (see [MultiStageReplicaGroupSelector]).
+  GroupRouting getFailOpenRouting(int groupId, Set<String> unhealthyInstances) {
+    GroupRouting routing = _segmentGroups._groups[groupId]._routing;
+    int numCandidates = routing.getNumCandidates();
+    List<SegmentInstanceCandidate> failOpenCandidates = null;
+    IntArrayList failOpenSlots = null;
+    for (int i = 0; i < numCandidates; i++) {
+      int slot = routing.getSlot(i);
+      if (!_enabledBySlot[slot] && _failOpenEligibleBySlot[slot]
+          && unhealthyInstances.contains(_segmentGroups._slotInstances[slot])) {
+        if (failOpenCandidates == null) {
+          failOpenCandidates = new ArrayList<>(numCandidates);
+          failOpenSlots = new IntArrayList(numCandidates);
+        }
+        failOpenCandidates.add(routing.getCandidates().get(i));
+        failOpenSlots.add(slot);
+      }
+    }
+    return failOpenCandidates != null ? new GroupRouting(failOpenCandidates, failOpenSlots.toIntArray())
+        : GroupRouting.EMPTY;
   }
 
   /// Returns whether the given segment is a new segment that an enabled instance might not have loaded yet: it is not
@@ -163,5 +227,27 @@ public final class SegmentStates {
   /// Returns how well the segments are replicated across the enabled instances.
   public TableReplicaHealth getReplicaHealth() {
     return _replicaHealth;
+  }
+
+  /// Returns whether the segments of the given group are fail-open eligible: unavailable, but with a candidate that is
+  /// excluded without being administratively disabled, as opposed to old segments without any such candidate.
+  boolean isFailOpenEligible(int groupId) {
+    return isUnavailable(groupId) && hasFailOpenEligibleCandidate(_segmentGroups._groups[groupId],
+        _failOpenEligibleBySlot);
+  }
+
+  /// Returns whether the given group has a candidate whose instance is not administratively disabled.
+  static boolean hasFailOpenEligibleCandidate(CandidateGroup group, boolean[] failOpenEligibleBySlot) {
+    for (int slot : group._routing._slots) {
+      if (failOpenEligibleBySlot[slot]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Returns whether any segment is fail-open eligible (see [#isFailOpenEligible]).
+  boolean hasFailOpenEligibleSegments() {
+    return _hasFailOpenEligibleSegments;
   }
 }

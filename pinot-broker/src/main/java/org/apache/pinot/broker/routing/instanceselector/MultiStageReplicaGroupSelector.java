@@ -22,10 +22,12 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,7 +41,9 @@ import org.apache.pinot.broker.routing.adaptiveserverselector.ServerSelectionCon
 import org.apache.pinot.common.assignment.InstancePartitions;
 import org.apache.pinot.common.assignment.InstancePartitionsUtils;
 import org.apache.pinot.common.metrics.BrokerMetrics;
+import org.apache.pinot.common.request.BrokerRequest;
 import org.apache.pinot.common.utils.LLCSegmentName;
+import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.transport.ServerInstance;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -54,8 +58,19 @@ import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 /// member variable. There may be scenarios where an instance in the chosen replica-group is down. In that case, this
 /// strategy will try to pick another replica-group. For realtime tables, this strategy uses only CONSUMING partitions.
 /// This is feature is in **Beta**.
+///
+/// Fail-open routing (see [#selectFailOpen]) keeps this guarantee: instead of only completing the normal selection
+/// with the unavailable segments, it selects again for all the queried segments, so that the segments queried in an
+/// instance partition are still served by one replica group. When it is enabled, the normal selection reports the
+/// unavailable segments instead of failing on them.
+///
+/// Thread-safe: the state of a selection is local to the query thread, or carried by the [SelectionResult] of the
+/// normal selection.
 public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
   private static final int NOT_QUERIED = -1;
+  // Group whose segments are skipped by the fail-open selection
+  private static final int SKIPPED = -2;
+  private static final int NOT_SELECTED = -1;
 
   private volatile InstancePartitions _instancePartitions;
 
@@ -81,12 +96,39 @@ public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
     _instancePartitions = getInstancePartitions();
   }
 
+  /// {@inheritDoc}
+  ///
+  /// Throws when the normal selection left an instance partition to fail-open routing (see [#assign]), and fail-open
+  /// routing could not serve it either: the segments queried in it are neither selected nor reported as unavailable,
+  /// and serving the query without them is as unsafe as serving them from different replica groups.
+  @Override
+  public SelectionResult select(BrokerRequest brokerRequest, Collection<String> segments, long requestId) {
+    SelectionResult selectionResult = super.select(brokerRequest, segments, requestId);
+    // The fail-open selection is complete, so only the normal selection can have a deferred segment
+    if (selectionResult instanceof MultiStageSelectionResult multiStageSelectionResult
+        && multiStageSelectionResult._deferredSegment != null) {
+      throw new RuntimeException(String.format(
+          "Segment: %s for table: %s was dropped from the selection because fail-open could not rebuild a single "
+              + "consistent replica group for its partition", multiStageSelectionResult._deferredSegment,
+          _tableNameWithType));
+    }
+    return selectionResult;
+  }
+
   @Override
   public SelectionResult select(Collection<String> segments, int requestId, SegmentStates segmentStates,
       Map<String, String> queryOptions) {
     // Read the instance partitions once, so that the whole selection uses the same instance partitions
     InstancePartitions instancePartitions = _instancePartitions;
-    int replicaGroupSelected;
+    return assign(segments, segmentStates, instancePartitions,
+        getPreferredReplicaGroup(requestId, instancePartitions, queryOptions), _failOpenPolicy.isEnabled());
+  }
+
+  /// Returns the replica group to try first. Shared by the normal and the fail-open selection, so that fixed replica
+  /// routing is honored by both, and the instance partitions that fail-open routing does not need to move stay on the
+  /// replica group of the normal selection.
+  private int getPreferredReplicaGroup(int requestId, InstancePartitions instancePartitions,
+      Map<String, String> queryOptions) {
     ServerSelectionContext ctx = new ServerSelectionContext(queryOptions, _config);
     if (ctx.isUseFixedReplica()) {
       // When using sticky routing, we want to iterate over the instancePartitions in order to ensure deterministic
@@ -94,12 +136,9 @@ public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
       // Since the instances within a selected replica group are iterated in order, the assignment within a selected
       // replica group is guaranteed to be deterministic.
       // Note: This can cause major hotspots in the cluster.
-      replicaGroupSelected = 0;
-    } else {
-      replicaGroupSelected = requestId % instancePartitions.getNumReplicaGroups();
+      return 0;
     }
-
-    return assign(segments, segmentStates, instancePartitions, replicaGroupSelected);
+    return requestId % instancePartitions.getNumReplicaGroups();
   }
 
   /// Returns the segments to query on each instance. A segment is queried in the instance partitions of its
@@ -110,10 +149,24 @@ public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
   /// selected. A queried segment that cannot be routed (not tracked, or without enabled candidate) is skipped when it
   /// is a new LLC segment, and fails the selection otherwise.
   ///
+  /// When fail-open routing is enabled, the selection leaves to it what it would otherwise fail on:
+  /// - An unavailable segment is reported as unavailable. A new segment without enabled candidate is skipped when one
+  ///   of its candidates is not administratively disabled.
+  /// - An instance partition that no replica group can serve is skipped when a queried unavailable segment has a
+  ///   candidate in it that is not administratively disabled, i.e. when fail-open routing is attempted and has a
+  ///   chance to serve the instance partition. The result then carries one of the segments that were not selected
+  ///   (see [MultiStageSelectionResult]), for [#select(BrokerRequest, Collection, long)] to fail the query if
+  ///   fail-open routing does not serve them either.
+  ///
   /// As the candidates are the same for all the segments of a group, all of this is computed once per queried group.
   private SelectionResult assign(Collection<String> segments, SegmentStates segmentStates,
-      InstancePartitions instancePartitions, int preferredReplicaGroup) {
+      InstancePartitions instancePartitions, int preferredReplicaGroup, boolean failOpenEnabled) {
     SelectionCollector collector = new SelectionCollector(segmentStates, segments.size(), false);
+    Map<String, Integer> instanceToPartitionMap = instancePartitions.getInstanceToPartitionIdMap();
+    int numPartitions = instancePartitions.getNumPartitions();
+    // Instance partitions that fail-open routing has a chance to serve, tracked once per unavailable group
+    boolean[] failOpenPartitions = null;
+    IntOpenHashSet unavailableGroupIds = null;
 
     // Resolve the group of each segment once, and index the queried groups in the order they are first queried
     int[] queriedGroupIndexes = new int[segments.size()];
@@ -125,8 +178,33 @@ public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
       int groupId = segmentStates.getGroupId(segment);
       GroupRouting routing = collector.resolveRouting(segment, groupId);
       if (routing == null) {
+        boolean leftToFailOpen = false;
+        if (failOpenEnabled && groupId != SegmentStates.UNKNOWN_SEGMENT) {
+          CandidateGroup group = segmentStates._segmentGroups._groups[groupId];
+          if (segmentStates.isUnavailable(groupId)) {
+            leftToFailOpen = true;
+            if (unavailableGroupIds == null) {
+              unavailableGroupIds = new IntOpenHashSet();
+              failOpenPartitions = new boolean[numPartitions];
+            }
+            if (unavailableGroupIds.add(groupId)) {
+              for (int slot : group._routing._slots) {
+                if (segmentStates._failOpenEligibleBySlot[slot]) {
+                  Integer partition = instanceToPartitionMap.get(segmentStates._segmentGroups._slotInstances[slot]);
+                  if (partition != null && partition >= 0 && partition < numPartitions) {
+                    failOpenPartitions[partition] = true;
+                  }
+                }
+              }
+            }
+          } else {
+            leftToFailOpen =
+                SegmentStates.hasFailOpenEligibleCandidate(group, segmentStates._failOpenEligibleBySlot);
+          }
+        }
         // New segments might not be tracked in segmentStates yet.
-        Preconditions.checkState(isNewLLCSegment(segment), "Failed to find servers for segment: %s", segment);
+        Preconditions.checkState(leftToFailOpen || isNewLLCSegment(segment), "Failed to find servers for segment: %s",
+            segment);
         queriedGroupIndexes[index++] = NOT_QUERIED;
         continue;
       }
@@ -139,10 +217,187 @@ public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
       queriedGroupIndexes[index++] = queriedGroupIndex;
     }
 
-    // Collect the queried groups of each instance partition, and the highest instance partition of each queried group
-    Map<String, Integer> instanceToPartitionMap = instancePartitions.getInstanceToPartitionIdMap();
+    IntArrayList[] queriedGroupIndexesByPartition = new IntArrayList[numPartitions];
+    int numQueriedGroups = queriedRoutings.size();
+    int[] maxPartitions = indexByPartition(queriedRoutings, instanceToPartitionMap, queriedGroupIndexesByPartition);
+
+    // Select the replica group of each queried instance partition, along with the candidate of the queried groups
+    // whose highest instance partition it is
+    int[] candidateIndexes = new int[numQueriedGroups];
+    Arrays.fill(candidateIndexes, NOT_SELECTED);
+    // Queried groups that are not selected because their highest instance partition is left to fail-open routing
+    boolean[] deferredGroups = null;
+    InstancePositions instancePositions = new InstancePositions(segmentStates);
+    for (int partitionId = 0; partitionId < numPartitions; partitionId++) {
+      IntArrayList queriedGroupIndexesOfPartition = queriedGroupIndexesByPartition[partitionId];
+      if (queriedGroupIndexesOfPartition == null || selectReplicaGroup(instancePartitions, partitionId,
+          preferredReplicaGroup, queriedRoutings, null, queriedGroupIndexesOfPartition, maxPartitions,
+          instancePositions, candidateIndexes, null)) {
+        continue;
+      }
+      if (failOpenPartitions == null || !failOpenPartitions[partitionId]) {
+        throw new RuntimeException(String.format(
+            "Unable to find any replica-group to serve segments in the instance-partition %s for table: %s",
+            partitionId, _tableNameWithType));
+      }
+      if (deferredGroups == null) {
+        deferredGroups = new boolean[numQueriedGroups];
+      }
+      int numGroupsOfPartition = queriedGroupIndexesOfPartition.size();
+      for (int i = 0; i < numGroupsOfPartition; i++) {
+        int queriedGroupIndex = queriedGroupIndexesOfPartition.getInt(i);
+        if (maxPartitions[queriedGroupIndex] == partitionId) {
+          deferredGroups[queriedGroupIndex] = true;
+        }
+      }
+    }
+
+    String deferredSegment = null;
+    index = 0;
+    for (String segment : segments) {
+      int queriedGroupIndex = queriedGroupIndexes[index++];
+      if (queriedGroupIndex != NOT_QUERIED) {
+        int candidateIndex = candidateIndexes[queriedGroupIndex];
+        if (candidateIndex >= 0) {
+          collector.add(queriedRoutings.get(queriedGroupIndex), candidateIndex, segment);
+        } else if (deferredSegment == null && deferredGroups != null && deferredGroups[queriedGroupIndex]) {
+          deferredSegment = segment;
+        }
+      }
+    }
+    SelectionResult selectionResult = collector.build();
+    return new MultiStageSelectionResult(selectionResult.getInstanceToSegmentsMap(),
+        selectionResult.getUnavailableSegments(), instancePartitions, deferredSegment);
+  }
+
+  /// Selects again for all the queried segments, with the unavailable segments routed to their fail-open candidates
+  /// (see [SegmentStates#getFailOpenRouting]), so that the segments queried in an instance partition are still served
+  /// by one replica group. Uses the instance partitions and the preferred replica group of the normal selection.
+  ///
+  /// The available segments keep their enabled candidates, so an instance partition that a replica group can serve
+  /// this way is selected as the normal selection does. Only when there is no such replica group, the available
+  /// segments can also be selected on their fail-open candidates: within the selected replica group, a segment is
+  /// still selected on an enabled candidate when it has one.
+  ///
+  /// The segments that the normal selection skips are skipped: the ones that are not tracked, and the new segments
+  /// without enabled candidate, which would otherwise be required in their instance partition.
+  ///
+  /// @return the selection, or `null` when an unavailable segment has no fail-open candidate, an instance partition
+  ///         cannot be served by one replica group, or a segment has no candidate in the instance partitions
+  @Nullable
+  @Override
+  protected SelectionResult selectFailOpen(Collection<String> segments, SelectionResult selectionResult,
+      int requestId, SegmentStates segmentStates, Map<String, String> queryOptions) {
+    InstancePartitions instancePartitions =
+        selectionResult instanceof MultiStageSelectionResult multiStageSelectionResult
+            ? multiStageSelectionResult._instancePartitions
+            : _instancePartitions;
+    int preferredReplicaGroup = getPreferredReplicaGroup(requestId, instancePartitions, queryOptions);
+    Set<String> unhealthyServers = Set.copyOf(_failureDetector.getUnhealthyServers());
+
+    // Resolve the group of each segment once, and index the queried groups in the order they are first queried
+    int[] queriedGroupIndexes = new int[segments.size()];
+    Int2IntOpenHashMap groupIdToQueriedGroupIndex = new Int2IntOpenHashMap();
+    groupIdToQueriedGroupIndex.defaultReturnValue(NOT_QUERIED);
+    List<GroupRouting> queriedRoutings = new ArrayList<>();
+    // Fail-open candidates of the queried groups that have enabled candidates
+    List<GroupRouting> fallbackRoutings = new ArrayList<>();
+    int index = 0;
+    for (String segment : segments) {
+      int groupId = segmentStates.getGroupId(segment);
+      if (groupId == SegmentStates.UNKNOWN_SEGMENT) {
+        queriedGroupIndexes[index++] = NOT_QUERIED;
+        continue;
+      }
+      int queriedGroupIndex = groupIdToQueriedGroupIndex.get(groupId);
+      if (queriedGroupIndex == NOT_QUERIED) {
+        GroupRouting routing = segmentStates.getGroupRouting(groupId);
+        if (routing.getNumCandidates() > 0) {
+          queriedGroupIndex = queriedRoutings.size();
+          queriedRoutings.add(routing);
+          fallbackRoutings.add(segmentStates.getFailOpenRouting(groupId, unhealthyServers));
+        } else if (segmentStates.isUnavailable(groupId)) {
+          GroupRouting failOpenRouting = segmentStates.getFailOpenRouting(groupId, unhealthyServers);
+          if (failOpenRouting.getNumCandidates() == 0) {
+            return null;
+          }
+          queriedGroupIndex = queriedRoutings.size();
+          queriedRoutings.add(failOpenRouting);
+          fallbackRoutings.add(GroupRouting.EMPTY);
+        } else {
+          queriedGroupIndex = SKIPPED;
+        }
+        groupIdToQueriedGroupIndex.put(groupId, queriedGroupIndex);
+      }
+      queriedGroupIndexes[index++] = queriedGroupIndex == SKIPPED ? NOT_QUERIED : queriedGroupIndex;
+    }
+
     int numPartitions = instancePartitions.getNumPartitions();
     IntArrayList[] queriedGroupIndexesByPartition = new IntArrayList[numPartitions];
+    int numQueriedGroups = queriedRoutings.size();
+    int[] maxPartitions = indexByPartition(queriedRoutings, instancePartitions.getInstanceToPartitionIdMap(),
+        queriedGroupIndexesByPartition);
+
+    // Select the replica group of each queried instance partition, first on the enabled candidates of the available
+    // segments only, along with the candidate of the queried groups whose highest instance partition it is
+    int[] candidateIndexes = new int[numQueriedGroups];
+    Arrays.fill(candidateIndexes, NOT_SELECTED);
+    int[] fallbackCandidateIndexes = new int[numQueriedGroups];
+    Arrays.fill(fallbackCandidateIndexes, NOT_SELECTED);
+    InstancePositions instancePositions = new InstancePositions(segmentStates);
+    for (int partitionId = 0; partitionId < numPartitions; partitionId++) {
+      IntArrayList queriedGroupIndexesOfPartition = queriedGroupIndexesByPartition[partitionId];
+      if (queriedGroupIndexesOfPartition != null
+          && !selectReplicaGroup(instancePartitions, partitionId, preferredReplicaGroup, queriedRoutings, null,
+          queriedGroupIndexesOfPartition, maxPartitions, instancePositions, candidateIndexes, null)
+          && !selectReplicaGroup(instancePartitions, partitionId, preferredReplicaGroup, queriedRoutings,
+          fallbackRoutings, queriedGroupIndexesOfPartition, maxPartitions, instancePositions, candidateIndexes,
+          fallbackCandidateIndexes)) {
+        return null;
+      }
+    }
+
+    Map<String, SegmentsToQuery> instanceToSegmentsMap = new HashMap<>();
+    SegmentsToQuery[] segmentsToQueryByQueriedGroup = new SegmentsToQuery[numQueriedGroups];
+    boolean[] optionalByQueriedGroup = new boolean[numQueriedGroups];
+    for (int queriedGroupIndex = 0; queriedGroupIndex < numQueriedGroups; queriedGroupIndex++) {
+      SegmentInstanceCandidate candidate;
+      if (candidateIndexes[queriedGroupIndex] >= 0) {
+        candidate = queriedRoutings.get(queriedGroupIndex).getCandidates().get(candidateIndexes[queriedGroupIndex]);
+      } else if (fallbackCandidateIndexes[queriedGroupIndex] >= 0) {
+        candidate = fallbackRoutings.get(queriedGroupIndex).getCandidates()
+            .get(fallbackCandidateIndexes[queriedGroupIndex]);
+      } else {
+        return null;
+      }
+      segmentsToQueryByQueriedGroup[queriedGroupIndex] = instanceToSegmentsMap.computeIfAbsent(candidate.getInstance(),
+          k -> new SegmentsToQuery(new ArrayList<>(), new ArrayList<>()));
+      // This can only be offline when it is a new segment. And such segment is marked as optional segment so that
+      // broker or server can skip it upon any issue to process it.
+      optionalByQueriedGroup[queriedGroupIndex] = !candidate.isOnline();
+    }
+    index = 0;
+    for (String segment : segments) {
+      int queriedGroupIndex = queriedGroupIndexes[index++];
+      if (queriedGroupIndex != NOT_QUERIED) {
+        SegmentsToQuery segmentsToQuery = segmentsToQueryByQueriedGroup[queriedGroupIndex];
+        if (optionalByQueriedGroup[queriedGroupIndex]) {
+          segmentsToQuery.getOptionalSegments().add(segment);
+        } else {
+          segmentsToQuery.getSegments().add(segment);
+        }
+      }
+    }
+    // Keep recovery owned by the failure detector, as the fail-open selection of the other selectors does
+    return new SelectionResult(instanceToSegmentsMap, List.of(), 0);
+  }
+
+  /// Collects the queried groups of each instance partition into the given array, from the candidates of the given
+  /// routings, and returns the highest instance partition of each queried group, -1 when it has no candidate in the
+  /// instance partitions.
+  private static int[] indexByPartition(List<GroupRouting> queriedRoutings,
+      Map<String, Integer> instanceToPartitionMap, IntArrayList[] queriedGroupIndexesByPartition) {
+    int numPartitions = queriedGroupIndexesByPartition.length;
     int numQueriedGroups = queriedRoutings.size();
     int[] maxPartitions = new int[numQueriedGroups];
     for (int queriedGroupIndex = 0; queriedGroupIndex < numQueriedGroups; queriedGroupIndex++) {
@@ -168,40 +423,23 @@ public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
       }
       maxPartitions[queriedGroupIndex] = maxPartition;
     }
-
-    // Select the replica group of each queried instance partition, along with the candidate of the queried groups
-    // whose highest instance partition it is
-    int[] candidateIndexes = new int[numQueriedGroups];
-    Arrays.fill(candidateIndexes, -1);
-    InstancePositions instancePositions = new InstancePositions(segmentStates);
-    for (int partitionId = 0; partitionId < numPartitions; partitionId++) {
-      IntArrayList queriedGroupIndexesOfPartition = queriedGroupIndexesByPartition[partitionId];
-      if (queriedGroupIndexesOfPartition != null) {
-        selectReplicaGroup(instancePartitions, partitionId, preferredReplicaGroup, queriedRoutings,
-            queriedGroupIndexesOfPartition, maxPartitions, instancePositions, candidateIndexes);
-      }
-    }
-
-    index = 0;
-    for (String segment : segments) {
-      int queriedGroupIndex = queriedGroupIndexes[index++];
-      if (queriedGroupIndex != NOT_QUERIED) {
-        int candidateIndex = candidateIndexes[queriedGroupIndex];
-        if (candidateIndex >= 0) {
-          collector.add(queriedRoutings.get(queriedGroupIndex), candidateIndex, segment);
-        }
-      }
-    }
-    return collector.build();
+    return maxPartitions;
   }
 
   /// Selects the first replica group whose instances serve all the given queried groups of the given instance
-  /// partition, iterating the replica groups in a round-robin fashion starting from the preferred replica group, or
-  /// throws if there is none. Sets the candidate of each given group whose highest instance partition is this one: the
-  /// candidate that comes last in the instances of the selected replica group.
-  private void selectReplicaGroup(InstancePartitions instancePartitions, int partitionId, int preferredReplicaGroup,
-      List<GroupRouting> queriedRoutings, IntArrayList queriedGroupIndexes, int[] maxPartitions,
-      InstancePositions instancePositions, int[] candidateIndexes) {
+  /// partition, iterating the replica groups in a round-robin fashion starting from the preferred replica group. Sets
+  /// the candidate of each given group whose highest instance partition is this one: the candidate that comes last in
+  /// the instances of the selected replica group.
+  ///
+  /// With fallback routings, a group is also served by a replica group through a candidate of its fallback routing.
+  /// The candidate of a group is then set in the fallback candidate indexes when the selected replica group has none
+  /// of the candidates of its routing.
+  ///
+  /// @return whether a replica group is selected
+  private static boolean selectReplicaGroup(InstancePartitions instancePartitions, int partitionId,
+      int preferredReplicaGroup, List<GroupRouting> queriedRoutings, @Nullable List<GroupRouting> fallbackRoutings,
+      IntArrayList queriedGroupIndexes, int[] maxPartitions, InstancePositions instancePositions,
+      int[] candidateIndexes, @Nullable int[] fallbackCandidateIndexes) {
     int numReplicaGroups = instancePartitions.getNumReplicaGroups();
     int numGroups = queriedGroupIndexes.size();
     for (int replicaGroupOffset = 0; replicaGroupOffset < numReplicaGroups; replicaGroupOffset++) {
@@ -209,7 +447,10 @@ public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
       instancePositions.record(instancePartitions.getInstances(partitionId, replicaGroup));
       boolean servesAllGroups = true;
       for (int i = 0; i < numGroups; i++) {
-        if (instancePositions.getLastCandidateIndex(queriedRoutings.get(queriedGroupIndexes.getInt(i))) < 0) {
+        int queriedGroupIndex = queriedGroupIndexes.getInt(i);
+        if (instancePositions.getLastCandidateIndex(queriedRoutings.get(queriedGroupIndex)) < 0 && (
+            fallbackRoutings == null
+                || instancePositions.getLastCandidateIndex(fallbackRoutings.get(queriedGroupIndex)) < 0)) {
           servesAllGroups = false;
           break;
         }
@@ -218,19 +459,21 @@ public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
         for (int i = 0; i < numGroups; i++) {
           int queriedGroupIndex = queriedGroupIndexes.getInt(i);
           if (maxPartitions[queriedGroupIndex] == partitionId) {
-            candidateIndexes[queriedGroupIndex] =
-                instancePositions.getLastCandidateIndex(queriedRoutings.get(queriedGroupIndex));
+            int candidateIndex = instancePositions.getLastCandidateIndex(queriedRoutings.get(queriedGroupIndex));
+            candidateIndexes[queriedGroupIndex] = candidateIndex;
+            if (fallbackRoutings != null) {
+              fallbackCandidateIndexes[queriedGroupIndex] = candidateIndex >= 0 ? NOT_SELECTED
+                  : instancePositions.getLastCandidateIndex(fallbackRoutings.get(queriedGroupIndex));
+            }
           }
         }
       }
       instancePositions.clear();
       if (servesAllGroups) {
-        return;
+        return true;
       }
     }
-    throw new RuntimeException(
-        String.format("Unable to find any replica-group to serve segments in the instance-partition %s for table: %s",
-            partitionId, _tableNameWithType));
+    return false;
   }
 
   private boolean isNewLLCSegment(String segmentName) {
@@ -253,6 +496,22 @@ public class MultiStageReplicaGroupSelector extends BaseInstanceSelector {
         InstancePartitionsUtils.getInstancePartitionsName(_tableNameWithType, instancePartitionsType));
     Preconditions.checkNotNull(instancePartitions);
     return instancePartitions;
+  }
+
+  /// The normal selection, with what the fail-open selection that can follow it needs.
+  private static final class MultiStageSelectionResult extends SelectionResult {
+    // Instance partitions of the selection, for the fail-open selection to use the same ones even if they change
+    final InstancePartitions _instancePartitions;
+    // One of the segments that are not selected because their instance partition is left to fail-open routing, if any
+    @Nullable
+    final String _deferredSegment;
+
+    MultiStageSelectionResult(Map<String, SegmentsToQuery> instanceToSegmentsMap, List<String> unavailableSegments,
+        InstancePartitions instancePartitions, @Nullable String deferredSegment) {
+      super(instanceToSegmentsMap, unavailableSegments, 0);
+      _instancePartitions = instancePartitions;
+      _deferredSegment = deferredSegment;
+    }
   }
 
   /// The positions of the instances of one replica group of an instance partition, by slot, to find the candidate of a

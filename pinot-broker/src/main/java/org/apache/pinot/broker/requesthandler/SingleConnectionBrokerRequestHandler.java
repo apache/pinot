@@ -1085,7 +1085,7 @@ public class SingleConnectionBrokerRequestHandler extends BaseSingleStageBrokerR
   /// otherwise by re-establishing every channel it was queried over (see [QueryRouter#connect]).
   public FailureDetector.ServerState retryUnhealthyServer(String instanceId) {
     LOGGER.info("Retrying unhealthy server: {}", instanceId);
-    ServerInstance serverInstance = _routingManager.getEnabledServerInstanceMap().get(instanceId);
+    ServerInstance serverInstance = getServerInstanceForRetry(instanceId);
 
     // Not an enabled server of the routing manager, for example a disabled server or a server of a remote cluster.
     // Leave it to the other retriers.
