@@ -151,13 +151,13 @@ public class BaseTableDataManagerPartitionMetadataTest {
     doAnswer(invocation -> {
       table.addSegment(reloadedSegment, zkMetadata);
       return null;
-    }).when(table).reloadSegment(anyString(), any(), any(), any(), anyBoolean());
+    }).when(table).reloadSegment(anyString(), any(), any(), any(), anyBoolean(), anyBoolean());
     table.addOnlineSegment(SEGMENT_NAME);
 
     ImmutableSegmentDataManager onlineManager = getImmutableManager(table);
     assertTrue(onlineManager.isPartitionMetadataInitialized());
     if (failInitialization) {
-      verify(table).reloadSegment(SEGMENT_NAME, indexLoadingConfig, zkMetadata, segmentMetadata, false);
+      verify(table).reloadSegment(SEGMENT_NAME, indexLoadingConfig, zkMetadata, segmentMetadata, false, false);
       // The segment is tracked as newly added again before the replacement moves any keys to it
       InOrder inOrder = inOrder(partition);
       inOrder.verify(partition).trackNewlyAddedSegment(SEGMENT_NAME);
@@ -168,7 +168,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
       assertSame(onlineManager.getSegment(), reloadedSegment);
       verify(segment).offload();
     } else {
-      verify(table, never()).reloadSegment(anyString(), any(), any(), any(), anyBoolean());
+      verify(table, never()).reloadSegment(anyString(), any(), any(), any(), anyBoolean(), anyBoolean());
       verify(partition).trackNewlyAddedSegment(SEGMENT_NAME);
       assertSame(onlineManager, loadedManager);
     }
@@ -208,7 +208,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
     }).doAnswer(invocation -> {
       table.addSegment(rebuiltSegment, zkMetadata);
       return null;
-    }).when(table).reloadSegment(anyString(), any(), any(), any(), anyBoolean());
+    }).when(table).reloadSegment(anyString(), any(), any(), any(), anyBoolean(), anyBoolean());
     IllegalStateException replaceFailure = new IllegalStateException("Metadata replacement failed");
     doThrow(replaceFailure).when(partition).replaceSegment(failedSegment, segment);
     assertSame(expectThrows(IllegalStateException.class, () -> table.addOnlineSegment(SEGMENT_NAME)), replaceFailure);
@@ -303,7 +303,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
 
     if (failInitialization) {
       assertSame(expectThrows(IllegalStateException.class,
-          () -> table.replaceUpsertSegment(SEGMENT_NAME, oldManager, newManager, partition)), failure);
+          () -> table.replaceUpsertSegment(SEGMENT_NAME, oldManager, newManager, partition, false)), failure);
       assertFalse(newManager.isPartitionMetadataInitialized());
       // A failed replacement of an immutable segment with initialized upsert metadata keeps both segments registered
       if (consistencyMode == ConsistencyMode.NONE) {
@@ -313,11 +313,80 @@ public class BaseTableDataManagerPartitionMetadataTest {
       }
       verify(oldSegment, never()).offload();
     } else {
-      table.replaceUpsertSegment(SEGMENT_NAME, oldManager, newManager, partition);
+      table.replaceUpsertSegment(SEGMENT_NAME, oldManager, newManager, partition, false);
       assertTrue(newManager.isPartitionMetadataInitialized());
       verify(oldSegment).offload();
     }
     verify(partition).replaceSegment(replacement, oldSegment);
+  }
+
+  @DataProvider
+  public Object[][] viewModes() {
+    return new Object[][]{{ConsistencyMode.SYNC}, {ConsistencyMode.SNAPSHOT}};
+  }
+
+  /// After a failed replace leaves a DuoSegmentDataManager serving both copies, a repair replays over its primary, the
+  /// failed copy, without trying the in place path. It then registers only the repaired copy and offloads both others.
+  @Test(dataProvider = "viewModes")
+  public void testRepairReplacesBothCopiesLeftByAFailedReplace(ConsistencyMode consistencyMode) {
+    PartitionUpsertMetadataManager partition = mock(PartitionUpsertMetadataManager.class);
+    BaseTableDataManager table = createTableManager(partition);
+    UpsertContext context = mock(UpsertContext.class);
+    when(context.getConsistencyMode()).thenReturn(consistencyMode);
+    when(table._tableUpsertMetadataManager.getContext()).thenReturn(context);
+    ImmutableSegment oldSegment = createSegment();
+    ImmutableSegmentDataManager oldManager = new ImmutableSegmentDataManager(oldSegment);
+    oldManager.markPartitionMetadataInitialized();
+    table.registerSegment(SEGMENT_NAME, oldManager);
+    ImmutableSegment failedSegment = createSegment();
+    IllegalStateException failure = new IllegalStateException("Metadata replacement failed");
+    doThrow(failure).when(partition).replaceSegment(failedSegment, oldSegment);
+    assertSame(expectThrows(IllegalStateException.class, () -> table.replaceUpsertSegment(SEGMENT_NAME, oldManager,
+        new ImmutableSegmentDataManager(failedSegment), partition, false)), failure);
+    SegmentDataManager duoManager = table.getSegmentDataManager(SEGMENT_NAME);
+    assertTrue(duoManager instanceof DuoSegmentDataManager);
+
+    ImmutableSegment repairedSegment = createSegment();
+    ImmutableSegmentDataManager repairedManager = new ImmutableSegmentDataManager(repairedSegment);
+    table.replaceUpsertSegment(SEGMENT_NAME, duoManager, repairedManager, partition, true);
+
+    assertSame(table.getSegmentDataManager(SEGMENT_NAME), repairedManager);
+    verify(partition, never()).tryReplaceSegmentInPlace(eq(repairedSegment), any());
+    verify(partition).replaceSegment(repairedSegment, failedSegment);
+    verify(failedSegment).offload();
+    verify(oldSegment).offload();
+  }
+
+  /// An in place replace shares the valid docs between the two copies, so queries must never see both copies through
+  /// a DuoSegmentDataManager, in any consistency mode, and the replay must not run.
+  @Test(dataProvider = "consistencyModes")
+  public void testUpsertInPlaceReplacementNeverExposesBothCopies(ConsistencyMode consistencyMode) {
+    PartitionUpsertMetadataManager partition = mock(PartitionUpsertMetadataManager.class);
+    BaseTableDataManager table = createTableManager(partition);
+    UpsertContext context = mock(UpsertContext.class);
+    when(context.getConsistencyMode()).thenReturn(consistencyMode);
+    when(table._tableUpsertMetadataManager.getContext()).thenReturn(context);
+    ImmutableSegment oldSegment = createSegment();
+    ImmutableSegmentDataManager oldManager = new ImmutableSegmentDataManager(oldSegment);
+    oldManager.markPartitionMetadataInitialized();
+    table.registerSegment(SEGMENT_NAME, oldManager);
+    ImmutableSegment replacement = createSegment();
+    ImmutableSegmentDataManager newManager = new ImmutableSegmentDataManager(replacement);
+    doAnswer(invocation -> {
+      assertSame(table.getSegmentDataManager(SEGMENT_NAME), oldManager);
+      return true;
+    }).when(partition).tryReplaceSegmentInPlace(replacement, oldSegment);
+    doAnswer(invocation -> {
+      assertSame(table.getSegmentDataManager(SEGMENT_NAME), newManager);
+      assertTrue(newManager.isPartitionMetadataInitialized());
+      return null;
+    }).when(oldSegment).offload();
+
+    table.replaceUpsertSegment(SEGMENT_NAME, oldManager, newManager, partition, false);
+
+    assertSame(table.getSegmentDataManager(SEGMENT_NAME), newManager);
+    verify(oldSegment).offload();
+    verify(partition, never()).replaceSegment(any(), any());
   }
 
   @Test(dataProvider = "consistencyModes")
@@ -346,7 +415,7 @@ public class BaseTableDataManagerPartitionMetadataTest {
     }).when(partition).untrackSegmentForUpsertView(committedSegment);
 
     assertSame(expectThrows(IllegalStateException.class,
-        () -> table.replaceUpsertSegment(SEGMENT_NAME, consumingManager, committedManager, partition)), failure);
+        () -> table.replaceUpsertSegment(SEGMENT_NAME, consumingManager, committedManager, partition, false)), failure);
     assertSame(table.getSegmentDataManager(SEGMENT_NAME), consumingManager);
     assertEquals(consumingManager.getReferenceCount(), 1);
     verify(consumingSegment, never()).offload();

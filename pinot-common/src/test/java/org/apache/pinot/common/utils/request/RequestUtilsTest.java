@@ -56,6 +56,16 @@ import static org.testng.Assert.expectThrows;
 public class RequestUtilsTest {
 
   @Test
+  public void testIsGroovyFunction() {
+    for (String name : List.of("groovy", "GROOVY", "gr_oovy")) {
+      assertTrue(RequestUtils.isGroovyFunction(name), name);
+    }
+    for (String name : List.of("groovyx", "lookup", "")) {
+      assertFalse(RequestUtils.isGroovyFunction(name), name);
+    }
+  }
+
+  @Test
   public void testNullLiteralParsing() {
     SqlLiteral nullLiteral = SqlLiteral.createNull(SqlParserPos.ZERO);
     Expression nullExpr = RequestUtils.getLiteralExpression(nullLiteral);

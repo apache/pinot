@@ -19,17 +19,18 @@
 package org.apache.pinot.query.planner.physical;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import org.apache.calcite.rel.RelDistribution;
 import org.apache.pinot.calcite.rel.logical.PinotRelExchangeType;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.QueryEnvironmentTestBase;
+import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
+import org.apache.pinot.query.planner.plannode.PlanNode;
+import org.apache.pinot.query.planner.plannode.SetOpNode;
 import org.apache.pinot.query.routing.MailboxInfo;
 import org.apache.pinot.query.routing.MailboxInfos;
 import org.apache.pinot.query.routing.QueryServerInstance;
@@ -86,13 +87,15 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
   private static final int RECEIVER_STAGE = 0;
 
   /// A SINGLETON local exchange where sender worker `i` and receiver worker `i` land on different servers (as can
-  /// happen for a colocated semi-join during a rolling restart) must not fail: it falls back to a cross-server send
-  /// for the diverged worker while keeping the co-located worker local.
+  /// happen for a colocated semi-join between partitioned tables during a rolling restart) must not fail: it falls
+  /// back to a cross-server send for the diverged worker while keeping the co-located worker local.
   @Test
   public void testSingletonFallsBackToCrossServerWhenWorkersDiverge() {
     // Worker 0 co-located on A; worker 1 diverged (sender on B, receiver on C).
     DispatchablePlanMetadata sender = metadata(Map.of(0, server("A"), 1, server("B")));
+    sender.setPartitionFunction("absHashCodeSum");
     DispatchablePlanMetadata receiver = metadata(Map.of(0, server("A"), 1, server("C")));
+    receiver.setPartitionFunction("absHashCodeSum");
     process(singletonSendNode(List.of()), sender, receiver);
 
     Map<Integer, Map<Integer, MailboxInfos>> senderMailboxes = sender.getWorkerIdToMailboxesMap();
@@ -122,7 +125,7 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
     DispatchablePlanMetadata sender = metadata(Map.of(0, server("A"), 1, server("B")));
     DispatchablePlanMetadata receiver = metadata(Map.of(0, server("A"), 1, server("B"), 2, server("C")));
     MailboxSendNode sendNode = singletonSendNode(List.of(0));
-    process(sendNode, sender, receiver);
+    process(sendNode, sender, receiver, Map.of(RECEIVER_STAGE, unionAllOfSenderStage()));
 
     assertEquals(sendNode.getDistributionType(), RelDistribution.Type.HASH_DISTRIBUTED);
     // Shuffled: every receiver worker reads from every sender worker.
@@ -131,34 +134,57 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
     }
   }
 
-  /// The parallelism path addresses a whole receiver range at the range's FIRST host, which is only valid when the
-  /// receiver map was derived from the sender. Here the single sender's two receivers sit on DIFFERENT servers, so
-  /// that assumption does not hold: posting both to host_A would strand the receiver on host_B until the deadline.
-  /// Co-residency is verified rather than assumed, and the exchange falls back to a full shuffle.
+  /// A range of receivers that runs on several servers is addressed at each of them, in worker id order, which is the
+  /// order the sender hashes its rows over.
   @Test
-  public void testSingletonWithParallelismAcrossHostsShuffles() {
+  public void testSingletonWithParallelismAddressesEachReceiverAtItsServer() {
     DispatchablePlanMetadata sender = metadata(Map.of(0, server("A")));
-    DispatchablePlanMetadata receiver = metadata(Map.of(0, server("A"), 1, server("B")));
+    DispatchablePlanMetadata receiver = pairedMetadata(Map.of(0, server("A"), 1, server("B")));
     MailboxSendNode sendNode = singletonSendNode(List.of(0));
     process(sendNode, sender, receiver);
 
     assertEquals(sendNode.getDistributionType(), RelDistribution.Type.HASH_DISTRIBUTED);
-    Set<String> hosts = new HashSet<>();
-    for (MailboxInfo mailboxInfo : sender.getWorkerIdToMailboxesMap().get(0).get(RECEIVER_STAGE).getMailboxInfos()) {
-      hosts.add(mailboxInfo.getHostname());
-    }
-    assertEquals(hosts, Set.of("host_A", "host_B"), "Each receiver must be addressed at its own host");
+    List<MailboxInfo> mailboxInfos = sender.getWorkerIdToMailboxesMap().get(0).get(RECEIVER_STAGE).getMailboxInfos();
+    assertEquals(mailboxInfos.size(), 2);
+    assertEquals(mailboxInfos.get(0).getHostname(), "host_A");
+    assertEquals(mailboxInfos.get(0).getWorkerIds(), List.of(0));
+    assertEquals(mailboxInfos.get(1).getHostname(), "host_B");
+    assertEquals(mailboxInfos.get(1).getWorkerIds(), List.of(1));
   }
 
-  /// A KEYLESS local exchange must still fail loudly when the workers do not line up. This is the colocated
-  /// dynamic-broadcast semi-join build side: every receiver needs the WHOLE build side to build its filter
-  /// (the non-colocated variant broadcasts for exactly that reason), so redistributing it would silently
+  /// A sender on another server than its receivers still sends to its own range of them only: the receiving stage pairs
+  /// its worker ids with those of its local inputs, so the others are wired by the same ranges, and the rows that share
+  /// a key meet on one worker.
+  @Test
+  public void testSingletonWithParallelismKeepsRangeOfSenderOnAnotherServer() {
+    DispatchablePlanMetadata sender = metadata(Map.of(0, server("C"), 1, server("B")));
+    DispatchablePlanMetadata receiver =
+        pairedMetadata(Map.of(0, server("A"), 1, server("A"), 2, server("B"), 3, server("B")));
+    MailboxSendNode sendNode = singletonSendNode(List.of(0));
+    process(sendNode, sender, receiver);
+
+    assertEquals(sendNode.getDistributionType(), RelDistribution.Type.HASH_DISTRIBUTED);
+    assertEquals(singleMailbox(sender.getWorkerIdToMailboxesMap(), 0, RECEIVER_STAGE).getHostname(), "host_A");
+    assertEquals(expandedWorkerIds(sender.getWorkerIdToMailboxesMap(), 0, RECEIVER_STAGE), List.of(0, 1));
+    assertEquals(expandedWorkerIds(sender.getWorkerIdToMailboxesMap(), 1, RECEIVER_STAGE), List.of(2, 3));
+    for (int workerId = 0; workerId < 4; workerId++) {
+      assertEquals(expandedWorkerIds(receiver.getWorkerIdToMailboxesMap(), workerId, SENDER_STAGE),
+          List.of(workerId / 2));
+    }
+    assertOnlyReceiversCarryInstanceIdHash(sender, receiver);
+  }
+
+  /// A KEYLESS local exchange between partitioned stages must still fail loudly when the workers do not line up. This
+  /// is the colocated dynamic-broadcast semi-join build side: every receiver needs the WHOLE build side to build its
+  /// filter (the non-colocated variant broadcasts for exactly that reason), so redistributing it would silently
   /// drop matches. A UNION ALL input never reaches here because it carries the projected columns as keys.
   @Test(expectedExceptions = IllegalStateException.class,
       expectedExceptionsMessageRegExp = ".*requires keys.*")
   public void testKeylessSingletonWithUnequalWorkersStillFails() {
     DispatchablePlanMetadata sender = metadata(Map.of(0, server("A"), 1, server("B")));
+    sender.setPartitionFunction("absHashCodeSum");
     DispatchablePlanMetadata receiver = metadata(Map.of(0, server("A"), 1, server("B"), 2, server("C")));
+    receiver.setPartitionFunction("absHashCodeSum");
     process(singletonSendNode(List.of()), sender, receiver);
   }
 
@@ -185,7 +211,7 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
   public void testSingletonWithParallelismAllowsCrossServer() {
     // 1 sender on A, 2 receivers on B (parallelism 2), so the fan-out is cross-server.
     DispatchablePlanMetadata sender = metadata(Map.of(0, server("A")));
-    DispatchablePlanMetadata receiver = metadata(Map.of(0, server("B"), 1, server("B")));
+    DispatchablePlanMetadata receiver = pairedMetadata(Map.of(0, server("B"), 1, server("B")));
     MailboxSendNode sendNode = singletonSendNode(List.of(0));
     process(sendNode, sender, receiver);
 
@@ -238,6 +264,21 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
 
     assertEquals(expandedWorkerIds(receiver.getWorkerIdToMailboxesMap(), 0, SENDER_STAGE), List.of(0));
     assertEquals(expandedWorkerIds(receiver.getWorkerIdToMailboxesMap(), 1, SENDER_STAGE), List.of(1));
+  }
+
+  /// A BROADCAST send goes to every receiver, also from a pre-partitioned sender whose workers line up with the
+  /// receiver's: every receiver needs every row.
+  @Test
+  public void testPrePartitionedBroadcastSendGoesToEveryReceiver() {
+    DispatchablePlanMetadata sender = prePartitionedSender();
+    sender.setPartitionClassIds(new int[]{0, 2});
+    DispatchablePlanMetadata receiver = metadata(Map.of(0, server("A"), 1, server("B")));
+    receiver.setPartitionClassIds(new int[]{0, 2});
+    receiver.setPartitionFunction("absHashCodeSum");
+    process(broadcastSendNode(), sender, receiver);
+
+    assertEquals(expandedWorkerIds(receiver.getWorkerIdToMailboxesMap(), 0, SENDER_STAGE), List.of(0, 1));
+    assertEquals(expandedWorkerIds(receiver.getWorkerIdToMailboxesMap(), 1, SENDER_STAGE), List.of(0, 1));
   }
 
   /// A receiver stage with no worker at all (an empty or fully pruned leaf, while another leaf of the plan is not) must
@@ -351,6 +392,14 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
     return metadata;
   }
 
+  /// Returns the metadata of a stage that pairs its worker ids with those of its local exchange inputs.
+  private static DispatchablePlanMetadata pairedMetadata(
+      Map<Integer, QueryServerInstance> workerIdToServerInstanceMap) {
+    DispatchablePlanMetadata metadata = metadata(workerIdToServerInstanceMap);
+    metadata.setPairedWithLocalExchangeInputs(true);
+    return metadata;
+  }
+
   /// A 2 worker sender marked pre-partitioned, i.e. one whose hash send may be wired 1-to-1.
   private static DispatchablePlanMetadata prePartitionedSender() {
     DispatchablePlanMetadata sender = metadata(Map.of(0, server("A"), 1, server("B")));
@@ -371,6 +420,12 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
         RelDistribution.Type.HASH_DISTRIBUTED, List.of(0), false, null, false, "absHashCode");
   }
 
+  private static MailboxSendNode broadcastSendNode() {
+    DataSchema dataSchema = new DataSchema(new String[]{"col"}, new ColumnDataType[]{ColumnDataType.INT});
+    return new MailboxSendNode(SENDER_STAGE, dataSchema, List.of(), RECEIVER_STAGE, PinotRelExchangeType.STREAMING,
+        RelDistribution.Type.BROADCAST_DISTRIBUTED, List.of(), false, null, false, "absHashCode");
+  }
+
   /// The sender worker ids the given receiver worker reads from, in mailbox order.
   private static List<Integer> expandedWorkerIds(Map<Integer, Map<Integer, MailboxInfos>> mailboxesMap, int workerId,
       int stageId) {
@@ -383,10 +438,26 @@ public class MailboxAssignmentVisitorTest extends QueryEnvironmentTestBase {
 
   private static void process(MailboxSendNode sendNode, DispatchablePlanMetadata sender,
       DispatchablePlanMetadata receiver) {
+    process(sendNode, sender, receiver, Map.of());
+  }
+
+  /// Runs the visitor on the given send node, with the given roots of the stages.
+  private static void process(MailboxSendNode sendNode, DispatchablePlanMetadata sender,
+      DispatchablePlanMetadata receiver, Map<Integer, PlanNode> stageRoots) {
     DispatchablePlanContext context = Mockito.mock(DispatchablePlanContext.class);
     Mockito.when(context.getDispatchablePlanMetadataMap())
         .thenReturn(Map.of(SENDER_STAGE, sender, RECEIVER_STAGE, receiver));
-    MailboxAssignmentVisitor.INSTANCE.process(sendNode, context);
+    Mockito.when(context.getDispatchablePlanStageRootMap()).thenReturn(stageRoots);
+    new MailboxAssignmentVisitor().process(sendNode, context);
+  }
+
+  /// Returns the root of a receiver stage that reads the sender stage as an input of a `UNION ALL`.
+  private static PlanNode unionAllOfSenderStage() {
+    DataSchema dataSchema = new DataSchema(new String[]{"col"}, new ColumnDataType[]{ColumnDataType.INT});
+    MailboxReceiveNode receiveNode = new MailboxReceiveNode(RECEIVER_STAGE, dataSchema, SENDER_STAGE,
+        PinotRelExchangeType.STREAMING, RelDistribution.Type.SINGLETON, List.of(0), null, false, false, null);
+    return new SetOpNode(RECEIVER_STAGE, dataSchema, PlanNode.NodeHint.EMPTY, List.of(receiveNode),
+        SetOpNode.SetOpType.UNION, true);
   }
 
   private static MailboxInfo singleMailbox(Map<Integer, Map<Integer, MailboxInfos>> mailboxesMap, int workerId,

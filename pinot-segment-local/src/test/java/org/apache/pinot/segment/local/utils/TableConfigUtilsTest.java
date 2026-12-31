@@ -22,7 +22,9 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.base.Throwables;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
@@ -35,6 +37,7 @@ import org.apache.pinot.segment.local.utils.TableConfigUtils.ValidationType;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.segment.spi.Constants;
 import org.apache.pinot.segment.spi.index.startree.AggregationFunctionColumnPair;
+import org.apache.pinot.spi.config.ConfigUtils;
 import org.apache.pinot.spi.config.table.BloomFilterConfig;
 import org.apache.pinot.spi.config.table.ColumnPartitionConfig;
 import org.apache.pinot.spi.config.table.DedupConfig;
@@ -68,6 +71,7 @@ import org.apache.pinot.spi.config.table.assignment.SegmentAssignmentConfig;
 import org.apache.pinot.spi.config.table.ingestion.AggregationConfig;
 import org.apache.pinot.spi.config.table.ingestion.BatchIngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.ComplexTypeConfig;
+import org.apache.pinot.spi.config.table.ingestion.EnrichmentConfig;
 import org.apache.pinot.spi.config.table.ingestion.FilterConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.ParallelSegmentConsumptionPolicy;
@@ -5441,6 +5445,210 @@ public class TableConfigUtilsTest {
 
     TableConfig seededRandomConfig = buildPostPartialUpsertTransformTableConfig(streamConfigs, "rand(123)");
     TableConfigUtils.validateUpsertConfig(seededRandomConfig, schema);
+  }
+
+  @DataProvider
+  public Object[][] groovyConfigsAndSkipTypes() {
+    List<Object[]> cases = new ArrayList<>();
+    for (TableConfig tableConfig : groovyTableConfigs("Groovy({6 * 7})", "generateColumn")) {
+      for (ValidationType skipType : List.of(ValidationType.ALL, ValidationType.UPSERT)) {
+        cases.add(new Object[]{tableConfig, EnumSet.of(skipType)});
+      }
+    }
+    // Readers resolve templates, so a default value is an expression too.
+    for (TableConfig tableConfig : groovyTableConfigs("${unset.test.variable:Groovy({6 * 7})}",
+        "${unset.test.variable:generateColumn}")) {
+      cases.add(new Object[]{tableConfig, EnumSet.of(ValidationType.ALL)});
+    }
+    return cases.toArray(new Object[0][]);
+  }
+
+  private List<TableConfig> groovyTableConfigs(String script, String enricherType) {
+    IngestionConfig filter = new IngestionConfig();
+    filter.setFilterConfig(new FilterConfig(script));
+    IngestionConfig transform = new IngestionConfig();
+    transform.setTransformConfigs(List.of(new TransformConfig("total", script)));
+    IngestionConfig enrichment = new IngestionConfig();
+    enrichment.setEnrichmentConfigs(List.of(new EnrichmentConfig(enricherType,
+        JsonUtils.newObjectNode().set("fieldToFunctionMap", JsonUtils.newObjectNode().put("total", script)), true)));
+    List<TableConfig> tableConfigs = new ArrayList<>();
+    for (IngestionConfig ingestionConfig : List.of(filter, transform, enrichment)) {
+      tableConfigs.add(new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+          .setIngestionConfig(ingestionConfig).build());
+    }
+    tableConfigs.add(buildPostPartialUpsertTransformTableConfig(getStreamConfigs(), script));
+    return tableConfigs;
+  }
+
+  private static Schema groovyTableSchema() {
+    return new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension("pk", DataType.STRING)
+        .addMetric("total", DataType.DOUBLE)
+        .addDateTime(TIME_COLUMN, DataType.LONG, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS")
+        .setPrimaryKeyColumns(List.of("pk"))
+        .build();
+  }
+
+  @Test(dataProvider = "groovyConfigsAndSkipTypes")
+  public void testDisabledGroovyIsRejectedWhateverIsSkipped(TableConfig tableConfig,
+      EnumSet<ValidationType> skipTypes) {
+    Schema schema = groovyTableSchema();
+    TableConfigUtils.setDisableGroovy(true);
+    try {
+      RuntimeException e = expectThrows(RuntimeException.class,
+          () -> TableConfigUtils.validateUnresolved(tableConfig, schema, skipTypes, null));
+      assertTrue(e.getMessage().contains("Groovy"), e.getMessage());
+    } finally {
+      TableConfigUtils.setDisableGroovy(false);
+    }
+    TableConfigUtils.validateUnresolved(tableConfig, schema, skipTypes, null);
+  }
+
+  /// Each server resolves the stored template on its own, so one without the variable uses the default value.
+  @Test
+  public void testDisabledGroovyIsRejectedInTemplateValueOrDefault() {
+    String scriptKey = "TableConfigUtilsTest.script";
+    String groovyKey = "TableConfigUtilsTest.groovyScript";
+    String typeKey = "TableConfigUtilsTest.enricherType";
+    Schema schema = groovyTableSchema();
+    List<TableConfig> tableConfigs =
+        new ArrayList<>(groovyTableConfigs("${" + scriptKey + ":Groovy({6 * 7})}", "generateColumn"));
+    tableConfigs.addAll(groovyTableConfigs("Groovy({6 * 7})", "${" + typeKey + ":generateColumn}"));
+    tableConfigs.addAll(groovyTableConfigs("${" + groovyKey + ":plus(3, 4)}", "generateColumn"));
+    System.setProperty(scriptKey, "plus(1, 2)");
+    System.setProperty(groovyKey, "Groovy({6 * 7})");
+    System.setProperty(typeKey, "clpEnricher");
+    TableConfigUtils.setDisableGroovy(true);
+    try {
+      for (TableConfig tableConfig : tableConfigs) {
+        RuntimeException e = expectThrows(RuntimeException.class,
+            () -> TableConfigUtils.validateUnresolved(tableConfig, schema, EnumSet.of(ValidationType.ALL), null));
+        assertTrue(e.getMessage().contains("Groovy"), e.getMessage());
+      }
+      for (TableConfig tableConfig : groovyTableConfigs("${" + scriptKey + ":plus(3, 4)}", "generateColumn")) {
+        TableConfigUtils.validateUnresolved(tableConfig, schema, EnumSet.of(ValidationType.ALL), null);
+      }
+    } finally {
+      TableConfigUtils.setDisableGroovy(false);
+      System.clearProperty(scriptKey);
+      System.clearProperty(groovyKey);
+      System.clearProperty(typeKey);
+    }
+  }
+
+  /// Schema updates and tuners validate configs that were resolved when they were read, so they must not be resolved
+  /// again.
+  @Test
+  public void testDisabledGroovyIsRejectedInResolvedConfigs()
+      throws IOException {
+    Schema schema = groovyTableSchema();
+    UpsertConfig inactive = new UpsertConfig(UpsertConfig.Mode.NONE);
+    inactive.setPostPartialUpsertTransformConfigs(List.of(new TransformConfig("total", "$${unset.test.variable}")));
+    TableConfig inactiveUpsert = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+        .setUpsertConfig(inactive).build();
+    TableConfig consumingTier = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setTimeColumnName(TIME_COLUMN).setStreamConfigs(getStreamConfigs()).setUpsertConfig(inactive).build();
+    consumingTier.getIndexingConfig()
+        .setTierOverwrites(JsonUtils.stringToJsonNode("{\"consuming\": {\"invertedIndexColumns\": [\"pk\"]}}"));
+    TableConfigUtils.setDisableGroovy(true);
+    try {
+      for (TableConfig tableConfig : List.of(inactiveUpsert, consumingTier)) {
+        SchemaUtils.validate(schema, List.of(ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(tableConfig)));
+      }
+      String groovyTemplate = "${unset.test.variable:Groovy({6 * 7})}";
+      List<TableConfig> tableConfigs =
+          new ArrayList<>(groovyTableConfigs(groovyTemplate, "${unset.test.variable:generateColumn}"));
+      inactive.setPostPartialUpsertTransformConfigs(List.of(new TransformConfig("total", groovyTemplate)));
+      tableConfigs.add(inactiveUpsert);
+      for (TableConfig tableConfig : tableConfigs) {
+        TableConfig stored = ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(tableConfig);
+        IllegalStateException e =
+            expectThrows(IllegalStateException.class, () -> SchemaUtils.validate(schema, List.of(stored)));
+        assertTrue(e.getMessage().contains("Groovy"), e.getMessage());
+        expectThrows(RuntimeException.class,
+            () -> TableConfigUtils.validate(stored, schema, EnumSet.of(ValidationType.ALL)));
+      }
+    } finally {
+      TableConfigUtils.setDisableGroovy(false);
+    }
+  }
+
+  /// Schema updates and tuners validate configs that were resolved when they were read.
+  @Test
+  public void testDisabledGroovyLeavesOtherTemplatesUnresolved() {
+    Schema schema = groovyTableSchema();
+    TableConfig escaped = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+        .setCustomConfig(new TableCustomConfig(Map.of("password", "$${unset.test.variable}"))).build();
+    TableConfigUtils.setDisableGroovy(true);
+    try {
+      TableConfigUtils.validateUnresolved(escaped, schema, null, null);
+      TableConfig stored = ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(escaped);
+      TableConfigUtils.validate(stored, schema);
+      SchemaUtils.validate(schema, List.of(stored));
+    } finally {
+      TableConfigUtils.setDisableGroovy(false);
+    }
+  }
+
+  @Test
+  public void testNullTransformAndEnrichmentEntriesAreRejected() {
+    IngestionConfig transform = new IngestionConfig();
+    transform.setTransformConfigs(Collections.singletonList(null));
+    IngestionConfig enrichment = new IngestionConfig();
+    enrichment.setEnrichmentConfigs(Collections.singletonList(null));
+    IngestionConfig function = new IngestionConfig();
+    function.setEnrichmentConfigs(List.of(new EnrichmentConfig("generateColumn",
+        JsonUtils.newObjectNode().set("fieldToFunctionMap", JsonUtils.newObjectNode().putNull("total")), false)));
+    TableConfig upsert = buildPostPartialUpsertTransformTableConfig(getStreamConfigs(), "total");
+    upsert.getUpsertConfig().setPostPartialUpsertTransformConfigs(Collections.singletonList(null));
+    Map<String, TableConfig> tableConfigs = Map.of(
+        "transformConfigs", new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+            .setIngestionConfig(transform).build(),
+        "enrichmentConfigs", new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+            .setIngestionConfig(enrichment).build(),
+        "fieldToFunctionMap", new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+            .setIngestionConfig(function).build(),
+        "postPartialUpsertTransformConfigs", upsert);
+    Schema schema = groovyTableSchema();
+    TableConfigUtils.setDisableGroovy(true);
+    try {
+      tableConfigs.forEach((list, tableConfig) -> {
+        for (EnumSet<ValidationType> skipTypes : List.of(EnumSet.noneOf(ValidationType.class),
+            EnumSet.of(ValidationType.ALL))) {
+          IllegalArgumentException e = expectThrows(IllegalArgumentException.class,
+              () -> TableConfigUtils.validate(tableConfig, schema, skipTypes));
+          assertEquals(e.getMessage(), list + " must not contain a null entry");
+        }
+      });
+    } finally {
+      TableConfigUtils.setDisableGroovy(false);
+    }
+  }
+
+  /// The Groovy check must not bring back enricher validation that the caller asked to skip.
+  @Test
+  public void testDisabledGroovyKeepsOtherEnricherValidationSkippable() {
+    Map<EnrichmentConfig, String> errors = Map.of(
+        new EnrichmentConfig("unknownEnricher", null, true), "No record enricher found for type: unknownEnricher",
+        new EnrichmentConfig("generateColumn", JsonUtils.newObjectNode().put("fieldToFunctionMap", "not a map"), true),
+        "Failed to parse custom function enricher config");
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension("pk", DataType.STRING).build();
+    TableConfigUtils.setDisableGroovy(true);
+    try {
+      errors.forEach((enrichmentConfig, error) -> {
+        IngestionConfig ingestionConfig = new IngestionConfig();
+        ingestionConfig.setEnrichmentConfigs(List.of(enrichmentConfig));
+        TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+            .setIngestionConfig(ingestionConfig).build();
+        TableConfigUtils.validate(tableConfig, schema, EnumSet.of(ValidationType.ALL));
+        RuntimeException e =
+            expectThrows(RuntimeException.class, () -> TableConfigUtils.validate(tableConfig, schema));
+        assertTrue(e.getMessage().contains(error), e.getMessage());
+      });
+    } finally {
+      TableConfigUtils.setDisableGroovy(false);
+    }
   }
 
   private static TableConfig buildPostPartialUpsertTransformTableConfig(Map<String, String> streamConfigs,

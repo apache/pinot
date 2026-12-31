@@ -189,6 +189,21 @@ public class AggregationFunctionUtils {
     return false;
   }
 
+  /// Returns whether any of the functions has a text filter argument that calls Groovy. Such filters require
+  /// `disableGroovy` to be `false` in the query config of the queried table.
+  public static boolean hasGroovyInTextFilters(@Nullable AggregationFunction[] aggregationFunctions) {
+    if (aggregationFunctions == null) {
+      return false;
+    }
+    for (AggregationFunction aggregationFunction : aggregationFunctions) {
+      if (aggregationFunction instanceof DistinctCountThetaSketchAggregationFunction thetaSketchFunction
+          && thetaSketchFunction.hasGroovyInTextFilters()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Creates a map from expression required by the [AggregationFunction] to [BlockValSet] fetched from the
   /// [ValueBlock].
   public static Map<ExpressionContext, BlockValSet> getBlockValSetMap(AggregationFunction aggregationFunction,
@@ -517,8 +532,6 @@ public class AggregationFunctionUtils {
     Map<FilterContext, FilteredAggregationContext> filteredAggregationContexts = new HashMap<>();
     List<AggregationFunction> nonFilteredFunctions = new ArrayList<>();
     FilterContext mainFilter = queryContext.getFilter();
-    // The sub-filters cover the documents the main filter covers, since a consuming segment keeps indexing in between
-    int numDocs = mainFilterPlan.getNumDocs();
     for (Pair<AggregationFunction, FilterContext> functionFilterPair : queryContext.getFilteredAggregationFunctions()) {
       AggregationFunction aggregationFunction = functionFilterPair.getLeft();
       FilterContext filter = functionFilterPair.getRight();
@@ -531,7 +544,8 @@ public class AggregationFunctionUtils {
             combinedFilter = FilterContext.forAnd(List.of(mainFilter, filter));
           }
 
-          FilterPlanNode subFilterPlan = new FilterPlanNode(segmentContext, queryContext, filter, numDocs);
+          // The sub-filter is planned on the documents of the main filter, since a consuming segment changes in between
+          FilterPlanNode subFilterPlan = new FilterPlanNode(mainFilterPlan, filter);
           BaseFilterOperator subFilterOperator = subFilterPlan.run();
           BaseFilterOperator combinedFilterOperator;
           if (mainFilterOperator.isResultMatchingAll() || subFilterOperator.isResultEmpty()) {

@@ -50,7 +50,8 @@ public class FilterTransformer implements RecordTransformer {
     } else {
       _filterFunction = null;
     }
-    _evaluator = _filterFunction != null ? FunctionEvaluatorFactory.getExpressionEvaluator(_filterFunction) : null;
+    _evaluator =
+        _filterFunction != null ? FunctionEvaluatorFactory.getTableConfigExpressionEvaluator(_filterFunction) : null;
     _continueOnError = ingestionConfig != null && ingestionConfig.isContinueOnError();
     _throttledLogger = new ThrottledLogger(LOGGER, ingestionConfig);
   }

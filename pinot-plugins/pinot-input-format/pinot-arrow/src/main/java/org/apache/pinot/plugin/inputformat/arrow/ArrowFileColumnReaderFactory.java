@@ -65,14 +65,15 @@ public class ArrowFileColumnReaderFactory implements BatchColumnReaderFactory {
   }
 
   /// @param dataFile the Arrow IPC file to read
-  /// @param columns the columns to read
+  /// @param columns the columns to read; one that appears more than once in the file's schema is rejected with
+  ///                [IllegalArgumentException]
   /// @param allocatorLimit limit in bytes of the private Arrow allocator
   /// @param extractRawTimeValues whether temporal columns surface raw epoch values rather than canonical JDK types,
   ///                             mirroring [ArrowRecordExtractorConfig#EXTRACT_RAW_TIME_VALUES] on the row-major path
   public ArrowFileColumnReaderFactory(File dataFile, Set<String> columns, long allocatorLimit,
       boolean extractRawTimeValues)
       throws IOException {
-    _source = new BatchedArrowFileSource(dataFile, allocatorLimit, extractRawTimeValues);
+    _source = new BatchedArrowFileSource(dataFile, columns, allocatorLimit, extractRawTimeValues);
     Map<String, ColumnReader> columnReaders = Maps.newHashMapWithExpectedSize(columns.size());
     try {
       for (String column : columns) {

@@ -20,10 +20,8 @@ package org.apache.pinot.sql.ddl.compile;
 
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertThrows;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// Behavioural tests for the new stateful [DdlCompiler#compile(String, DdlCompileContext)] entry point and its
@@ -32,9 +30,10 @@ public class DdlCompileContextTest {
 
   @Test
   public void statelessSingletonHasNullTableCache() {
-    assertNull(DdlCompileContext.STATELESS.tableCache(),
-        "STATELESS context must report a null TableCache so DDL paths that need one can "
-            + "produce an actionable error rather than NPE-ing inside the inferer.");
+    assertThat(DdlCompileContext.STATELESS.tableCache())
+        .as("STATELESS context must report a null TableCache so DDL paths that need one can "
+            + "produce an actionable error rather than NPE-ing inside the inferer.")
+        .isNull();
   }
 
   // ----------------------------------------------------------------------------------------------
@@ -43,11 +42,9 @@ public class DdlCompileContextTest {
 
   @Test
   public void newEntryRejectsNullContext() {
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class,
-        () -> DdlCompiler.compile("DROP TABLE foo", null));
-    org.assertj.core.api.Assertions.assertThat(ex.getMessage())
-        .contains("DdlCompileContext must not be null")
-        .contains("DdlCompileContext.STATELESS");
+    assertThatThrownBy(() -> DdlCompiler.compile("DROP TABLE foo", null))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContainingAll("DdlCompileContext must not be null", "DdlCompileContext.STATELESS");
   }
 
   @Test
@@ -55,7 +52,7 @@ public class DdlCompileContextTest {
     // Sanity-check that the DDL forms which never need cluster state (every form except
     // future MV inference) still compile cleanly with the migration target STATELESS.
     CompiledDdl compiled = DdlCompiler.compile("DROP TABLE IF EXISTS foo", DdlCompileContext.STATELESS);
-    assertNotNull(compiled);
+    assertThat(compiled).isNotNull();
   }
 
   @SuppressWarnings("deprecation")
@@ -67,13 +64,13 @@ public class DdlCompileContextTest {
     // because CompiledDdl subclasses don't override equals().
     CompiledDdl viaDeprecated = DdlCompiler.compile("DROP TABLE IF EXISTS foo");
     CompiledDdl viaStateless = DdlCompiler.compile("DROP TABLE IF EXISTS foo", DdlCompileContext.STATELESS);
-    org.testng.Assert.assertEquals(viaDeprecated.getOperation(), viaStateless.getOperation());
+    assertThat(viaDeprecated.getOperation()).isEqualTo(viaStateless.getOperation());
   }
 
   @Test
   public void newEntryRejectsEmptySql() {
     // The original entry point's failure modes must stay reachable through the new entry.
-    assertThrows(DdlCompilationException.class,
-        () -> DdlCompiler.compile("", DdlCompileContext.STATELESS));
+    assertThatThrownBy(() -> DdlCompiler.compile("", DdlCompileContext.STATELESS))
+        .isInstanceOf(DdlCompilationException.class);
   }
 }

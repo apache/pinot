@@ -20,7 +20,6 @@ package org.apache.pinot.sql.ddl.compile;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -30,12 +29,8 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// Tests the [CreateTableWithOptionsHandler] extension point: the default handler rejects the
@@ -51,29 +46,27 @@ public class CreateTableWithOptionsHandlerTest {
 
   @Test
   public void defaultsToRejectingHandler() {
-    assertTrue(DdlCompiler.getCreateTableWithOptionsHandler() instanceof DefaultCreateTableWithOptionsHandler);
+    assertThat(DdlCompiler.getCreateTableWithOptionsHandler()).isInstanceOf(DefaultCreateTableWithOptionsHandler.class);
   }
 
   @Test
   public void nullHandlerInstallationFailsFast() {
     // The getters are documented never-null; a null installation must fail at the setter rather
     // than as a confusing NPE on the next DDL compilation.
-    expectThrows(NullPointerException.class,
-        () -> DdlCompiler.setCreateTableWithOptionsHandler(null));
-    expectThrows(NullPointerException.class,
-        () -> DdlCompiler.setMaterializedViewDdlHandler(null));
+    assertThatThrownBy(() -> DdlCompiler.setCreateTableWithOptionsHandler(null))
+        .isInstanceOf(NullPointerException.class);
+    assertThatThrownBy(() -> DdlCompiler.setMaterializedViewDdlHandler(null))
+        .isInstanceOf(NullPointerException.class);
     // The previously installed handlers survive the rejected installation.
-    assertTrue(DdlCompiler.getCreateTableWithOptionsHandler() instanceof DefaultCreateTableWithOptionsHandler);
+    assertThat(DdlCompiler.getCreateTableWithOptionsHandler()).isInstanceOf(DefaultCreateTableWithOptionsHandler.class);
   }
 
   @Test
   public void defaultHandlerRejectsWithGuidance() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> DdlCompiler.compile("CREATE TABLE trips WITH (type = 'iceberg')", DdlCompileContext.STATELESS));
-    assertTrue(e.getMessage().contains("not supported"),
-        "Expected 'not supported' in: " + e.getMessage());
-    assertTrue(e.getMessage().contains("column-list form"),
-        "Expected guidance toward the column-list form in: " + e.getMessage());
+    assertThatThrownBy(
+        () -> DdlCompiler.compile("CREATE TABLE trips WITH (type = 'iceberg')", DdlCompileContext.STATELESS))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContainingAll("not supported", "column-list form");
   }
 
   @Test
@@ -90,17 +83,18 @@ public class CreateTableWithOptionsHandlerTest {
             + ")",
         DdlCompileContext.STATELESS);
 
-    assertEquals(handler._databaseName, "myDb");
-    assertEquals(handler._tableName, "trips");
-    assertTrue(handler._ifNotExists);
+    assertThat(handler._databaseName).isEqualTo("myDb");
+    assertThat(handler._tableName).isEqualTo("trips");
+    assertThat(handler._ifNotExists).isTrue();
     // Options arrive in declaration order with case-preserved keys and stringified values.
-    assertEquals(new ArrayList<>(handler._options.keySet()),
-        List.of("type", "catalog_type", "storage.region", "enable_schema_evolution"));
-    assertEquals(handler._options.get("type"), "iceberg");
-    assertEquals(handler._options.get("enable_schema_evolution"), "true");
+    assertThat(handler._options.keySet())
+        .containsExactly("type", "catalog_type", "storage.region", "enable_schema_evolution");
+    assertThat(handler._options)
+        .containsEntry("type", "iceberg")
+        .containsEntry("enable_schema_evolution", "true");
 
-    assertSame(compiled, handler._result);
-    assertEquals(compiled.getOperation(), DdlOperation.CREATE_TABLE);
+    assertThat(compiled).isSameAs(handler._result);
+    assertThat(compiled.getOperation()).isEqualTo(DdlOperation.CREATE_TABLE);
   }
 
   @Test
@@ -108,20 +102,19 @@ public class CreateTableWithOptionsHandlerTest {
     RecordingHandler handler = new RecordingHandler();
     DdlCompiler.setCreateTableWithOptionsHandler(handler);
     DdlCompiler.compile("CREATE TABLE trips WITH (type = 'iceberg')", DdlCompileContext.STATELESS);
-    assertNull(handler._databaseName);
-    assertEquals(handler._tableName, "trips");
-    assertFalse(handler._ifNotExists);
+    assertThat(handler._databaseName).isNull();
+    assertThat(handler._tableName).isEqualTo("trips");
+    assertThat(handler._ifNotExists).isFalse();
   }
 
   @Test
   public void emptyOptionsRejectedBeforeHandler() {
     RecordingHandler handler = new RecordingHandler();
     DdlCompiler.setCreateTableWithOptionsHandler(handler);
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> DdlCompiler.compile("CREATE TABLE trips WITH ()", DdlCompileContext.STATELESS));
-    assertTrue(e.getMessage().contains("at least one option"),
-        "Expected empty-options rejection in: " + e.getMessage());
-    assertNull(handler._tableName, "Handler must not be invoked for empty options");
+    assertThatThrownBy(() -> DdlCompiler.compile("CREATE TABLE trips WITH ()", DdlCompileContext.STATELESS))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining("at least one option");
+    assertThat(handler._tableName).as("Handler must not be invoked for empty options").isNull();
   }
 
   @Test
@@ -129,12 +122,11 @@ public class CreateTableWithOptionsHandlerTest {
     RecordingHandler handler = new RecordingHandler();
     DdlCompiler.setCreateTableWithOptionsHandler(handler);
     // Duplicate detection is case-insensitive, matching PROPERTIES behavior.
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> DdlCompiler.compile("CREATE TABLE trips WITH (type = 'iceberg', 'TYPE' = 'delta')",
-            DdlCompileContext.STATELESS));
-    assertTrue(e.getMessage().contains("Duplicate property key"),
-        "Expected duplicate-key rejection in: " + e.getMessage());
-    assertNull(handler._tableName, "Handler must not be invoked for duplicate options");
+    assertThatThrownBy(() -> DdlCompiler.compile("CREATE TABLE trips WITH (type = 'iceberg', 'TYPE' = 'delta')",
+        DdlCompileContext.STATELESS))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining("Duplicate property key");
+    assertThat(handler._tableName).as("Handler must not be invoked for duplicate options").isNull();
   }
 
   @Test
@@ -178,21 +170,20 @@ public class CreateTableWithOptionsHandlerTest {
   }
 
   private static void assertIdentityRejected(String expectedFragment) {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> DdlCompiler.compile("CREATE TABLE trips WITH (type = 'iceberg')",
-            DdlCompileContext.STATELESS));
-    assertTrue(e.getMessage().contains(expectedFragment),
-        "Expected '" + expectedFragment + "' in: " + e.getMessage());
+    assertThatThrownBy(() -> DdlCompiler.compile("CREATE TABLE trips WITH (type = 'iceberg')",
+        DdlCompileContext.STATELESS))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining(expectedFragment);
   }
 
   @Test
   public void nullHandlerResultRejected() {
     DdlCompiler.setCreateTableWithOptionsHandler(
         (databaseName, tableName, ifNotExists, options, ctx) -> null);
-    DdlCompilationException e = expectThrows(DdlCompilationException.class,
-        () -> DdlCompiler.compile("CREATE TABLE trips WITH (type = 'iceberg')", DdlCompileContext.STATELESS));
-    assertTrue(e.getMessage().contains("returned no result"),
-        "Expected null-result rejection in: " + e.getMessage());
+    assertThatThrownBy(
+        () -> DdlCompiler.compile("CREATE TABLE trips WITH (type = 'iceberg')", DdlCompileContext.STATELESS))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining("returned no result");
   }
 
   @Test
@@ -201,8 +192,8 @@ public class CreateTableWithOptionsHandlerTest {
     DdlCompiler.setCreateTableWithOptionsHandler(handler);
     CompiledDdl compiled = DdlCompiler.compile(
         "CREATE TABLE events (id INT, name STRING) TABLE_TYPE = OFFLINE", DdlCompileContext.STATELESS);
-    assertEquals(compiled.getOperation(), DdlOperation.CREATE_TABLE);
-    assertNull(handler._tableName, "Column-list form must not route through the options handler");
+    assertThat(compiled.getOperation()).isEqualTo(DdlOperation.CREATE_TABLE);
+    assertThat(handler._tableName).as("Column-list form must not route through the options handler").isNull();
   }
 
   /// Records the arguments it was called with and returns a minimal valid compilation result.

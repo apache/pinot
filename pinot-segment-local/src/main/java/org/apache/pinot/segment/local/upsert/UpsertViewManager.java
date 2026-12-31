@@ -19,7 +19,9 @@
 package org.apache.pinot.segment.local.upsert;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -245,12 +247,22 @@ public class UpsertViewManager {
       }
       Map<IndexSegment, MutableRoaringBitmap> updatedQueryable = new HashMap<>();
       Map<IndexSegment, MutableRoaringBitmap> updatedValid = new HashMap<>();
+      // Copies of a segment replaced in place share one valid docs object, so a mark on any copy, even one already
+      // untracked, refreshes every copy that queries can still acquire.
+      Set<ThreadSafeMutableRoaringBitmap> updatedValidDocIds = Collections.newSetFromMap(new IdentityHashMap<>());
+      for (IndexSegment segment : _updatedSegmentsSinceLastRefresh) {
+        ThreadSafeMutableRoaringBitmap validDocIds = segment.getValidDocIds();
+        if (validDocIds != null) {
+          updatedValidDocIds.add(validDocIds);
+        }
+      }
       for (IndexSegment segment : _trackedSegments) {
         // Update bitmap for segment updated since last refresh or not in the view yet. This also handles segments
         // that are tracked by _trackedSegments but not by _updatedSegmentsSinceLastRefresh, like those didn't update
         // any bitmaps as their docs simply lost all the upsert comparisons with the existing docs.
         if (queryableDocIds == null || queryableDocIds.get(segment) == null
-            || _updatedSegmentsSinceLastRefresh.contains(segment)) {
+            || _updatedSegmentsSinceLastRefresh.contains(segment)
+            || updatedValidDocIds.contains(segment.getValidDocIds())) {
           MutableRoaringBitmap validSnapshot = UpsertUtils.getValidDocIdsSnapshotFromSegment(segment, true);
           updatedValid.put(segment, validSnapshot);
           // Without delete enabled, queryable docs equal valid docs; reuse the clone instead of cloning twice.

@@ -23,20 +23,26 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.ingestion.EnrichmentConfig;
+import org.apache.pinot.spi.config.table.ingestion.FilterConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.FieldSpec.MaxLengthExceedStrategy;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class TransformPipelineTest {
@@ -69,6 +75,33 @@ public class TransformPipelineTest {
     TransformPipeline pipeline = new TransformPipeline(config, schema);
     GenericRow simpleRow = Fixtures.createInvalidSingleRow(9527);
     pipeline.processRow(simpleRow);
+  }
+
+  @DataProvider
+  public Object[][] executableExpressions() {
+    String function = "concat('password=synthetic', tag)";
+    IngestionConfig filter = new IngestionConfig();
+    filter.setFilterConfig(new FilterConfig("tag = 'password=synthetic' AND tag <> '*****'"));
+    IngestionConfig transform = new IngestionConfig();
+    transform.setTransformConfigs(List.of(new TransformConfig("result", function)));
+    IngestionConfig enrichment = new IngestionConfig();
+    enrichment.setEnrichmentConfigs(List.of(new EnrichmentConfig("generateColumn", JsonUtils.objectToJsonNode(
+        Map.of("fieldToFunctionMap", Map.of("result", function))), false)));
+    return new Object[][]{{filter}, {transform}, {enrichment}};
+  }
+
+  @Test(dataProvider = "executableExpressions")
+  public void testRejectRedactedIngestionExpressions(IngestionConfig ingestionConfig) {
+    TableConfig config = new TableConfigBuilder(TableType.OFFLINE).setTableName("expressions").build();
+    config.setIngestionConfig(ingestionConfig);
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("expressions")
+        .addSingleValueDimension("tag", DataType.STRING).addSingleValueDimension("result", DataType.STRING).build();
+    assertTrue(new TransformPipeline(config, schema).getInputColumns().contains("tag"));
+
+    TableConfig redacted = TableConfigRedactionUtils.redact(config);
+    IllegalArgumentException exception = expectThrows(IllegalArgumentException.class,
+        () -> new TransformPipeline(redacted, schema));
+    assertTrue(exception.getMessage().contains("Provide an explicit table config"), exception.getMessage());
   }
 
   @Test

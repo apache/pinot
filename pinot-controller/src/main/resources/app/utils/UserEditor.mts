@@ -19,13 +19,13 @@
  */
 
 import lodash from 'lodash';
-import type { UserObject } from '../Models';
+import type { UpdateUserRequest, UserResponse } from '../Models';
 
 const PERMISSIONS = ['READ', 'CREATE', 'UPDATE', 'DELETE'];
 
-export type EditableUser = UserObject & Required<Pick<UserObject, 'tables' | 'permissions'>>;
+export type EditableUser = UpdateUserRequest & Required<Pick<UserResponse, 'tables' | 'permissions'>>;
 
-export function toEditableUser(user: UserObject): EditableUser {
+export function toEditableUser(user: UserResponse): EditableUser {
   return {
     component: user.component,
     role: user.role,
@@ -34,14 +34,13 @@ export function toEditableUser(user: UserObject): EditableUser {
     tables: user.tables || ['ALL'],
     excludeTables: user.excludeTables,
     permissions: user.permissions || PERMISSIONS,
-    fineGrainedPermissions: user.fineGrainedPermissions,
-    password: user.password
+    fineGrainedPermissions: user.fineGrainedPermissions
   };
 }
 
-export function toUserUpdate(user: EditableUser): UserObject {
-  const update: UserObject = lodash.cloneDeep(user);
-  if (user.tables.includes('ALL')) {
+export function toUserUpdate(user: UpdateUserRequest): UpdateUserRequest {
+  const update = lodash.cloneDeep(user);
+  if (user.tables?.includes('ALL')) {
     delete update.tables;
   }
   return update;

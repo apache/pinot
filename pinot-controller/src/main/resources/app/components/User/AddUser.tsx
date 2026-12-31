@@ -33,21 +33,16 @@ import {
 import Visibility from '@material-ui/icons/Visibility';
 import VisibilityOff from '@material-ui/icons/VisibilityOff';
 import {cloneDeep} from "lodash";
+import type { CreateUserRequest } from 'Models';
+
 type Props = {
   tableList: Array<{
     name: string,
     checked: boolean,
     disabled: boolean
   }>,
-  setUserInfo: Function,
-  userProp?: {
-    username: string,
-    password: string,
-    component: string,
-    role: string,
-    tables: Array<string>,
-    permissions: Array<string>
-  }
+  setUserInfo: (user: CreateUserRequest) => void,
+  userProp: CreateUserRequest
 }
 
 export default function AddUser({
