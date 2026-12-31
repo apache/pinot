@@ -49,17 +49,13 @@ public final class FilteredBlockValSet extends TransformBlockValSet {
     _values = values;
   }
 
-  /// Bind the input for a WHERE block. An aggregate can stop reading an argument, e.g. ANY_VALUE after its
-  /// first result. Leave scalars lazy since evaluating them on skipped rows can raise an error.
+  /// Bind without reading. An aggregate such as ANY_VALUE can stop requesting an input after its first result.
   public void bind(BlockValSet source) {
     _values.reset(null);
     _values._source = source;
-    if (_values._column.getDataSource() != null) {
-      _values.nativeValues();
-    }
   }
 
-  /// Accumulate matching rows across source blocks. If an unfiltered aggregate skipped a scalar in any of
+  /// Accumulate matching rows across source blocks. If an unfiltered aggregate skipped an input in any of
   /// those blocks, let the caller project it independently for this batch of selected document ids.
   public void copyFrom(FilteredBlockValSet source, int offset, int dest, int count, int capacity) {
     Object values = source._values._nativeValues;

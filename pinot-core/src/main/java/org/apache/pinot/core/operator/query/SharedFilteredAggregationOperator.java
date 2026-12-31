@@ -49,9 +49,11 @@ import org.apache.pinot.core.operator.ProjectionOperatorUtils;
 import org.apache.pinot.core.operator.blocks.DocIdSetBlock;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
+import org.apache.pinot.core.operator.dociditerators.BitmapDocIdIterator;
 import org.apache.pinot.core.operator.dociditerators.SortedDocIdIterator;
 import org.apache.pinot.core.operator.docvalsets.FilteredBlockValSet;
 import org.apache.pinot.core.operator.filter.BaseFilterOperator;
+import org.apache.pinot.core.operator.filter.InvertedIndexFilterOperator;
 import org.apache.pinot.core.operator.transform.function.TransformFunctionFactory;
 import org.apache.pinot.core.plan.DocIdSetPlanNode;
 import org.apache.pinot.core.plan.ProjectPlanNode;
@@ -137,6 +139,13 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
       if (!filter.canProduceBitmaps() && !filter.isResultEmpty() && !filter.isResultMatchingAll()) {
         return null;
       }
+      // For one shared column and one inverted-index pair, let AndDocIdSet intersect the bitmaps directly.
+      // Seeking once per WHERE candidate can cost more than the extra column read, especially for disjoint sets.
+      if (main instanceof InvertedIndexFilterOperator && filter instanceof InvertedIndexFilterOperator
+          && filtered.size() == 1 && shared.size() == 1
+          && shared.iterator().next().getType() == ExpressionContext.Type.IDENTIFIER) {
+        return null;
+      }
       entry.getValue()._filter = filter;
     }
     BaseProjectOperator<?> project = new ProjectPlanNode(segmentContext, queryContext, unfiltered._inputs,
@@ -149,15 +158,9 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
         group._project = new ProjectPlanNode(segmentContext, queryContext, other, DocIdSetPlanNode.MAX_DOC_PER_CALL,
             group._filter).run(group._docIds);
       }
-      // A scalar might never be requested by an unfiltered aggregate. Only open this projection if that happens.
-      Set<ExpressionContext> fallback = new HashSet<>(other);
-      for (ExpressionContext input : group._inputs) {
-        if (input.getType() == ExpressionContext.Type.FUNCTION && shared.contains(input)) {
-          fallback.add(input);
-        }
-      }
-      if (fallback.size() > other.size()) {
-        group._fallbackPlan = new ProjectPlanNode(segmentContext, queryContext, fallback,
+      // An unfiltered aggregate can skip an argument. Only open this projection for batches missing that input.
+      if (other.size() < group._inputs.size()) {
+        group._fallbackPlan = new ProjectPlanNode(segmentContext, queryContext, group._inputs,
             DocIdSetPlanNode.MAX_DOC_PER_CALL, group._filter);
       }
     }
@@ -194,11 +197,15 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
   @Nullable
   private static FunctionInfo immutableScalar(FunctionContext function) {
     String name = TransformFunctionFactory.canonicalize(function.getFunctionName());
-    if (TransformFunctionFactory.getAllFunctions().containsKey(name)
-        || !(FunctionRegistry.getFunctions().get(name) instanceof ArgumentCountBasedScalarFunction f)) {
+    if (TransformFunctionFactory.getAllFunctions().containsKey(name)) {
       return null;
     }
-    FunctionInfo info = f.getFunctionInfo(function.getArguments().size());
+    // A plugin subclass can override typed dispatch independently of its arity lookup.
+    var scalar = FunctionRegistry.getFunctions().get(name);
+    if (scalar == null || scalar.getClass() != ArgumentCountBasedScalarFunction.class) {
+      return null;
+    }
+    FunctionInfo info = scalar.getFunctionInfo(function.getArguments().size());
     if (info == null || info.getVolatility() != FunctionVolatility.IMMUTABLE) {
       return null;
     }
@@ -213,9 +220,11 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
   @Override
   protected AggregationResultsBlock getNextBlock() {
     AggregationFunction[] functions = _queryContext.getAggregationFunctions();
-    _unfiltered.init(functions);
-    for (Group group : _filtered) {
-      group.init(functions);
+    // The combine operator retains segment operators after merging their results. Keep holders local to this call.
+    DefaultAggregationExecutor unfiltered = _unfiltered.newExecutor(functions);
+    DefaultAggregationExecutor[] filtered = new DefaultAggregationExecutor[_filtered.size()];
+    for (int i = 0; i < filtered.length; i++) {
+      filtered[i] = _filtered.get(i).newExecutor(functions);
     }
     // Like CombinedFilterOperator, skip FILTER lookups entirely if WHERE produces no documents.
     ValueBlock block = _project.nextBlock();
@@ -223,8 +232,8 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
       SelectedBlock source = new SelectedBlock(_shared);
       List<FilterCursor> cursors = new ArrayList<>(_filtered.size());
       try {
-        for (Group group : _filtered) {
-          cursors.add(new FilterCursor(group, source, block.getNumDocs()));
+        for (int i = 0; i < filtered.length; i++) {
+          cursors.add(new FilterCursor(_filtered.get(i), filtered[i], source, block.getNumDocs()));
         }
         do {
           int length = block.getNumDocs();
@@ -234,7 +243,7 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
           for (var entry : source._values.entrySet()) {
             entry.getValue().bind(block.getBlockValueSet(entry.getKey()));
           }
-          _unfiltered._executor.aggregate(source);
+          unfiltered.aggregate(source);
           for (FilterCursor cursor : cursors) {
             cursor.append(block.getDocIds(), length);
           }
@@ -249,9 +258,9 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
       }
     }
     Object[] result = new Object[functions.length];
-    _unfiltered.collect(result);
-    for (Group group : _filtered) {
-      group.collect(result);
+    _unfiltered.collect(unfiltered, result);
+    for (int i = 0; i < filtered.length; i++) {
+      _filtered.get(i).collect(filtered[i], result);
     }
     return new AggregationResultsBlock(functions, Arrays.asList(result), _queryContext);
   }
@@ -303,15 +312,14 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
     private BaseProjectOperator<?> _project;
     private ProjectPlanNode _fallbackPlan;
     private BaseProjectOperator<?> _fallback;
-    private DefaultAggregationExecutor _executor;
 
-    void init(AggregationFunction[] functions) {
-      _executor = new DefaultAggregationExecutor(_indices.stream().map(i -> functions[i])
+    DefaultAggregationExecutor newExecutor(AggregationFunction[] functions) {
+      return new DefaultAggregationExecutor(_indices.stream().map(i -> functions[i])
           .toArray(AggregationFunction[]::new));
     }
 
-    void collect(Object[] result) {
-      List<Object> results = _executor.getResult();
+    void collect(DefaultAggregationExecutor executor, Object[] result) {
+      List<Object> results = executor.getResult();
       for (int i = 0; i < _indices.size(); i++) {
         result[_indices.get(i)] = results.get(i);
       }
@@ -344,6 +352,7 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
   /// independent projection, since SUM and AVG round their subtotals once per batch.
   private final class FilterCursor {
     private final Group _group;
+    private final DefaultAggregationExecutor _executor;
     private final SelectedBlock _source;
     private final SelectedBlock _selected;
     private final ColumnCopy[] _copies;
@@ -353,8 +362,9 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
     private int _nextDocId = -1;
     private int _size;
 
-    FilterCursor(Group group, SelectedBlock source, int capacity) {
+    FilterCursor(Group group, DefaultAggregationExecutor executor, SelectedBlock source, int capacity) {
       _group = group;
+      _executor = executor;
       _source = source;
       _selected = new SelectedBlock(group._inputs);
       _copies = _selected._values.entrySet().stream()
@@ -411,7 +421,15 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
           start = i;
         }
         end = i + 1;
-        match = _iterator.next();
+        // A NOT iterator can walk the entire excluded tail looking for one more match. Wait for another candidate.
+        if (end == length) {
+          match = -1;
+          break;
+        }
+        // A bitmap can return its next set bit directly. Avoid seeking at every gap in WHERE.
+        match = contiguous || _iterator instanceof BitmapDocIdIterator || docIds[end] == match + 1
+            ? _iterator.next()
+            : _iterator.advance(docIds[end]);
       }
       if (end > start) {
         appendRange(docIds, start, end - start);
@@ -421,7 +439,7 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
 
     private void appendRange(int[] docIds, int offset, int count) {
       if (_size == 0 && offset == 0 && count == _capacity && _group._project == null) {
-        _group._executor.aggregate(_source);
+        _executor.aggregate(_source);
         return;
       }
       while (count > 0) {
@@ -461,7 +479,7 @@ public final class SharedFilteredAggregationOperator extends BaseOperator<Aggreg
         _selected._other = project.nextBlock();
         recordScan(project, _size);
       }
-      _group._executor.aggregate(_selected);
+      _executor.aggregate(_selected);
       _size = 0;
     }
 

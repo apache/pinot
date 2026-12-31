@@ -22,22 +22,35 @@ import java.io.File;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.RandomStringUtils;
+import org.apache.pinot.common.function.FunctionInfo;
+import org.apache.pinot.common.function.FunctionRegistry;
+import org.apache.pinot.common.function.FunctionRegistry.ArgumentCountBasedScalarFunction;
 import org.apache.pinot.common.response.broker.ResultTable;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.RoaringBitmapUtils;
+import org.apache.pinot.core.common.BlockDocIdIterator;
+import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.common.Operator;
+import org.apache.pinot.core.operator.blocks.FilterBlock;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
+import org.apache.pinot.core.operator.docidsets.NotDocIdSet;
+import org.apache.pinot.core.operator.filter.BaseFilterOperator;
 import org.apache.pinot.core.operator.query.FilteredAggregationOperator;
 import org.apache.pinot.core.operator.query.SharedFilteredAggregationOperator;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunctionUtils.FilteredAggregationPlan;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.spi.Constants;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
@@ -67,6 +80,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.atLeastOnce;
@@ -74,6 +88,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.testng.Assert.assertEquals;
@@ -109,7 +124,7 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
   private static final List<FieldConfig> FIELD_CONFIGS = new ArrayList<>();
   private static final TableConfig TABLE_CONFIG = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
       .setNoDictionaryColumns(List.of(RAW_LONG_COL, RAW_FLOAT_COL, RAW_DOUBLE_COL, RAW_DECIMAL_COL))
-      .setInvertedIndexColumns(List.of(INT_COL_NAME)).setRangeIndexColumns(List.of(INT_COL_NAME))
+      .setInvertedIndexColumns(List.of(INT_COL_NAME, BOOLEAN_COL_NAME)).setRangeIndexColumns(List.of(INT_COL_NAME))
       .setFieldConfigList(FIELD_CONFIGS).build();
 
   private IndexSegment _indexSegment;
@@ -337,6 +352,80 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
     String sql = "SELECT ANY_VALUE(" + value + ", 'LONG'), MAX(" + value + ") FILTER(WHERE INT_COL < 20001), "
         + "SUM(NO_INDEX_COL), MIN(NO_INDEX_COL) FILTER(WHERE INT_COL < 20001) FROM MyTable";
     assertSharedResults(sql);
+  }
+
+  @Test
+  public void testSkippedIdentifierBlocks() {
+    String sql = "SELECT ANY_VALUE(RAW_LONG_COL, 'LONG'), MIN(RAW_LONG_COL) FILTER (WHERE INT_COL = %d) FROM MyTable";
+    // ANY_VALUE reads just the first block. A later match needs only its own value on the fallback path.
+    for (int docId : List.of(2, 20002)) {
+      String query = sql.formatted(docId);
+      assertSharedResults(query);
+      assertEquals(countProjectedValues("SET enableNullHandling=true; " + query, RAW_LONG_COL), 10001);
+      assertEquals(countProjectedValues(query, RAW_LONG_COL), docId == 2 ? 10000 : 10001);
+    }
+  }
+
+  @Test
+  public void testTypedScalarOverloadSkipsSharing() {
+    // A plugin can override typed dispatch even if its arity lookup describes an immutable scalar.
+    var plugin = new ArgumentCountBasedScalarFunction("factorial", Map.of(1,
+        FunctionRegistry.lookupFunctionInfo("factorial", 1))) {
+      @Override
+      public FunctionInfo getFunctionInfo(ColumnDataType[] types) {
+        return FunctionRegistry.lookupFunctionInfo("toepochsecondsmv", 1);
+      }
+    };
+    assertEquals(plugin.getFunctionInfo(1).getMethod().getReturnType(), long.class);
+    ColumnDataType[] argumentTypes = {ColumnDataType.INT};
+    FunctionInfo typed = plugin.getFunctionInfo(argumentTypes);
+    assertEquals(typed.getMethod().getReturnType(), long[].class);
+    var functions = new HashMap<>(FunctionRegistry.getFunctions());
+    functions.put("factorial", plugin);
+    for (String input : List.of("factorial(INT_COL)", "intDiv(factorial(INT_COL), 2)")) {
+      String sql = "SELECT MIN(" + input + "), DISTINCTCOUNT(" + input + ") FILTER (WHERE INT_COL = 2) FROM MyTable";
+      assertTrue(getOperator(sql) instanceof SharedFilteredAggregationOperator);
+      try (var registry = mockStatic(FunctionRegistry.class, CALLS_REAL_METHODS)) {
+        registry.when(FunctionRegistry::getFunctions).thenReturn(functions);
+        registry.when(() -> FunctionRegistry.lookupFunctionInfo("factorial", argumentTypes)).thenReturn(typed);
+        assertTrue(getOperator(sql) instanceof FilteredAggregationOperator);
+        registry.verify(() -> FunctionRegistry.lookupFunctionInfo("factorial", argumentTypes), atLeastOnce());
+      }
+    }
+  }
+
+  @Test
+  public void testNoFilterReadPastLastWhereCandidate() {
+    String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER (WHERE INT_COL != 1) "
+        + "FROM MyTable WHERE INT_COL = 0";
+    QueryContext context = QueryContextConverterUtils.getQueryContext(sql);
+    context.setServerReturnFinalResult(true);
+    SegmentContext segment = new SegmentContext(_indexSegment);
+    var plan = mock(FilteredAggregationPlan.class, delegatesTo(new FilteredAggregationPlan(segment, context)));
+    // The NOT filter accepts doc 0. Seeking another match would consume the entire excluded tail.
+    BlockDocIdIterator excluded = mock(BlockDocIdIterator.class);
+    doReturn(1, 2, 3, Constants.EOF).when(excluded).next();
+    BlockDocIdSet child = mock(BlockDocIdSet.class);
+    doReturn(excluded).when(child).iterator();
+    BaseFilterOperator filter = mock(BaseFilterOperator.class);
+    doReturn(true).when(filter).canProduceBitmaps();
+    doReturn(new FilterBlock(new NotDocIdSet(child, 4))).when(filter).nextBlock();
+    doReturn(filter).when(plan).getFilter(any());
+    var operator = SharedFilteredAggregationOperator.tryCreate(segment, context, plan);
+    assertEquals(operator.nextBlock().getRows().getFirst(), new Object[]{(double) (1L << 53), 1});
+    verify(excluded).next();
+    verify(excluded).close();
+  }
+
+  @Test
+  public void testInvertedIndexIntersection() {
+    String sql = "SELECT MIN(RAW_LONG_COL), DISTINCTCOUNT(RAW_LONG_COL) FILTER (WHERE BOOLEAN_COL = false) "
+        + "FROM MyTable WHERE BOOLEAN_COL = true";
+    // The two bitmaps are disjoint. Intersect them directly instead of seeking once per WHERE candidate.
+    assertTrue(getOperator(sql) instanceof FilteredAggregationOperator);
+    assertEquals(getBrokerResponse(sql).getResultTable().getRows().getFirst()[1], 0);
+    // A shared transform can still be worth computing only once for overlapping filters.
+    assertSharedResults(sql.replace("RAW_LONG_COL", "intDiv(RAW_LONG_COL, 2)").replace("false", "true"));
   }
 
   @Test
