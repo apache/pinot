@@ -247,6 +247,16 @@ public class SegmentPrunerTest extends ControllerTest {
     segmentPruners = SegmentPrunerFactory.getSegmentPruners(tableConfig, _propertyStore);
     assertEquals(segmentPruners.size(), 0);
 
+    // These formats cannot use the interval tree. Do not register a segment metadata listener.
+    for (DateTimeFieldSpec field : List.of(
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd", "1:DAYS"),
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.INT, "SIMPLE_DATE_FORMAT|yyyyMMdd", "1:DAYS"),
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "2:MICROSECONDS:EPOCH", "1:MILLISECONDS"))) {
+      schema = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME).addField(field).build();
+      ZKMetadataProvider.setSchema(_propertyStore, schema);
+      assertTrue(SegmentPrunerFactory.getSegmentPruners(tableConfig, _propertyStore).isEmpty());
+    }
+
     // Time range pruner should be returned
     schema = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
         .addDateTimeField(TIME_COLUMN, DataType.TIMESTAMP, "TIMESTAMP", "1:MILLISECONDS").build();
@@ -653,11 +663,11 @@ public class SegmentPrunerTest extends ControllerTest {
     segmentZkMetadataFetcher.init(idealState, externalView, onlineSegments);
 
     Set<String> input = Set.of(segment0, segment1, segment2);
-    assertEquals(segmentPruner.prune(brokerRequest1, input), Set.of(segment0));
-    assertEquals(segmentPruner.prune(brokerRequest2, input), Set.of(segment0, segment1));
-    assertEquals(segmentPruner.prune(brokerRequest3, input), Set.of(segment1));
+    assertEquals(segmentPruner.prune(brokerRequest1, input), input);
+    assertEquals(segmentPruner.prune(brokerRequest2, input), input);
+    assertEquals(segmentPruner.prune(brokerRequest3, input), input);
     assertEquals(segmentPruner.prune(brokerRequest4, input), input);
-    assertEquals(segmentPruner.prune(brokerRequest5, input), Set.of());
+    assertEquals(segmentPruner.prune(brokerRequest5, input), input);
   }
 
   @Test
@@ -742,16 +752,16 @@ public class SegmentPrunerTest extends ControllerTest {
   @Test
   public void testTimeSegmentPrunerKeepsOverflowingEpoch() {
     DateTimeFieldSpec field =
-        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "2:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "1:SECONDS:EPOCH", "1:MILLISECONDS");
     TimeSegmentPruner pruner = initSingleSegmentPruner(field, 1700000000000L, 1700000000000L);
     assertTrue(isKept(pruner, "timeColumn < 4611686018427387904"));
-    assertFalse(isKept(pruner, "timeColumn < 850000000000"));
+    assertFalse(isKept(pruner, "timeColumn < 1700000000"));
   }
 
   @Test
   public void testTimeSegmentPrunerKeepsOverflowingRange() {
     DateTimeFieldSpec field =
-        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "2:MILLISECONDS:EPOCH", "1:MILLISECONDS");
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "1:SECONDS:EPOCH", "1:MILLISECONDS");
     TimeSegmentPruner pruner = initSingleSegmentPruner(field, 1700000000000L, 1700000000000L);
     BrokerRequest request =
         CalciteSqlCompiler.compileToBrokerRequest("SELECT * FROM testTable WHERE timeColumn < 'x'");
@@ -796,39 +806,6 @@ public class SegmentPrunerTest extends ControllerTest {
     TimeSegmentPruner textEpochPruner = initSingleSegmentPruner(textEpoch, 1000, 2000);
     assertTrue(isKept(textEpochPruner, "timeColumn < 999"));
     assertTrue(isKept(textEpochPruner, "timeColumn = 999"));
-  }
-
-  @Test(dataProvider = "timeOrderedPatterns")
-  public void testPatternSortsAsTime(String pattern, boolean sortsAsTime) {
-    assertEquals(TimeSegmentPruner.patternSortsAsTime(pattern), sortsAsTime, pattern);
-  }
-
-  @DataProvider
-  public Object[][] timeOrderedPatterns() {
-    return new Object[][]{
-        {"yyyy-MM-dd", true}, {"yyyyMMdd", true}, {"yyyyMMddHH", true}, {"yyyy-MM-dd HH:mm:ss", true},
-        {"yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", true}, {"yyyy/MM/dd HH:mm:ss.S", true}, {"yyyy-DDD", true},
-        {"yyyy''MM", true},
-        {"dd-MM-yyyy", false}, {"MM/dd/yyyy", false}, {"yy-MM-dd", false}, {"yyyy-MMM-dd", false},
-        {"yyyy-M-d", false}, {"EEE yyyy-MM-dd", false}, {"yyyy-MM-dd hh:mm a", false}, {"yyyy-MM-dd kk", false},
-        {"yyyy-MM-dd HH:mm:ssZ", false}, {"yyyy-MM-dd'", false}, {"'yyyy'", false}
-    };
-  }
-
-  @Test
-  public void testValuesSortAsTimesNeedsAFixedZoneForClockTimes() {
-    assertFalse(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG,
-        "SIMPLE_DATE_FORMAT|yyyyMMddHH|America/Los_Angeles", "1:HOURS")));
-    assertTrue(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG,
-        "SIMPLE_DATE_FORMAT|yyyyMMddHH|UTC", "1:HOURS")));
-    assertTrue(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.INT,
-        "SIMPLE_DATE_FORMAT|yyyyMMdd", "1:DAYS")));
-    assertFalse(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.INT,
-        "SIMPLE_DATE_FORMAT|ddMMyyyy", "1:DAYS")));
-    assertTrue(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.TIMESTAMP,
-        "TIMESTAMP", "1:MILLISECONDS")));
-    assertFalse(TimeSegmentPruner.valuesSortAsTimes(new DateTimeFieldSpec(TIME_COLUMN, DataType.STRING,
-        "TIMESTAMP", "1:MILLISECONDS")));
   }
 
   /// A microsecond epoch puts a thousand values in each millisecond, and ZK records the segment's interval in
@@ -877,7 +854,7 @@ public class SegmentPrunerTest extends ControllerTest {
         {DataType.DOUBLE, "1:MILLISECONDS:EPOCH", false}, {DataType.STRING, "1:MILLISECONDS:EPOCH", false},
         {DataType.TIMESTAMP, "TIMESTAMP", true}, {DataType.STRING, "TIMESTAMP", false},
         {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd", false},
-        {DataType.LONG, "SIMPLE_DATE_FORMAT|yyyyMMddHHmmssSSS", true},
+        {DataType.LONG, "SIMPLE_DATE_FORMAT|yyyyMMddHHmmssSSS", false},
         {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd HH:mm:ss.SSSSSS", false},
         {DataType.STRING, "SIMPLE_DATE_FORMAT|yyyy-MM-dd'T'HH:mm:ssZ", false}
     };
@@ -905,6 +882,8 @@ public class SegmentPrunerTest extends ControllerTest {
     assertTrue(isKept(decimalPruner, "timeColumn > 1700000000000"));
     assertTrue(isKept(decimalPruner, "NOT timeColumn <= 1700000000000"));
     assertFalse(isKept(decimalPruner, "timeColumn > 1700000000001"));
+    assertTrue(isKept(initSingleSegmentPruner(decimal, 1700000000001L, 1700000000001L),
+        "timeColumn > 1700000000000.5"));
   }
 
   /// `2026-3-1` parses as `yyyy-MM-dd`, but the server compares its text, and `"2026-12-01"` sorts before it. A
@@ -926,7 +905,29 @@ public class SegmentPrunerTest extends ControllerTest {
         new DateTimeFieldSpec(TIME_COLUMN, DataType.INT, "SIMPLE_DATE_FORMAT|yyyyMMdd", "1:DAYS");
     TimeSegmentPruner numberPruner = initSingleSegmentPruner(dayNumbers, december, december);
     assertTrue(isKept(numberPruner, "timeColumn > 2026121"));
-    assertFalse(isKept(numberPruner, "timeColumn < 20261130"));
+    // The same interval can come from the stored value 2026121, which matches numerically.
+    assertEquals(dayNumbers.getFormatSpec().fromFormatToMillis("2026121"), december);
+    assertTrue(isKept(numberPruner, "timeColumn < 20261130"));
+  }
+
+  @Test
+  public void testStoredShortDateHidesInteriorValue() {
+    DateTimeFieldSpec field = new DateTimeFieldSpec(TIME_COLUMN, DataType.INT, "SIMPLE_DATE_FORMAT|yyyyMMdd", "1:DAYS");
+    // Numeric extrema of {2026121, 20260301, 20261202} both parse as December.
+    TimeSegmentPruner pruner = initSingleSegmentPruner(field, field.getFormatSpec().fromFormatToMillis("2026121"),
+        field.getFormatSpec().fromFormatToMillis("20261202"));
+    assertTrue(isKept(pruner, "timeColumn = 20260301"));
+    assertTrue(isKept(pruner, "timeColumn IN (20260301, 20260302)"));
+  }
+
+  @Test
+  public void testScaledEpochWithLegacyAndCurrentIntervals() {
+    DateTimeFieldSpec field =
+        new DateTimeFieldSpec(TIME_COLUMN, DataType.LONG, "2:MICROSECONDS:EPOCH", "1:MILLISECONDS");
+    // The same stored value 850000000000001 was recorded without and then with the size multiplier.
+    for (long millis : List.of(850000000000L, 1700000000000L)) {
+      assertTrue(isKept(initSingleSegmentPruner(field, millis, millis), "timeColumn > 850000000000000"));
+    }
   }
 
   /// Combining filters needs their intervals in time order, whatever order an IN lists its values in.
