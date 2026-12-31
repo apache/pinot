@@ -320,11 +320,13 @@ public interface MatchTerm {
         checkTerminationPeriodically();
         Object value = _argument.apply(partitionRows.get(tape.rowAt(_symbolOrdinal, i)));
         if (value != null) {
+          long addend = numericValue(value).longValue();
           try {
-            sum = Math.addExact(sum, numericValue(value).longValue());
+            sum = Math.addExact(sum, addend);
           } catch (ArithmeticException e) {
             if (_kind == Kind.AVG) {
-              return evaluateLargeIntegralAverage(tape, rowCount, partitionRows);
+              BigInteger largeSum = BigInteger.valueOf(sum).add(BigInteger.valueOf(addend));
+              return evaluateLargeIntegralAverage(tape, rowCount, partitionRows, i + 1, largeSum, count + 1);
             }
             throw resultTypeOverflow(e);
           }
@@ -337,13 +339,11 @@ public interface MatchTerm {
       return toIntegralResult(_kind == Kind.AVG ? sum / count : sum);
     }
 
-    /// The `AVG` of integral values whose sum leaves the `BIGINT` range, computed over [BigInteger] and truncated
-    /// toward zero like the `long` division of [#evaluateIntegralSumOrAverage]. Scans the rows again, which only
-    /// happens for values close to the `BIGINT` limits.
-    private Object evaluateLargeIntegralAverage(MatchTape tape, int rowCount, List<Object[]> partitionRows) {
-      BigInteger sum = BigInteger.ZERO;
-      long count = 0;
-      for (int i = 0; i < rowCount; i++) {
+    /// Continue after the overflowing row so a volatile argument is evaluated only once per row.
+    /// [BigInteger] division truncates toward zero just like the `long` division in [#evaluateIntegralSumOrAverage].
+    private Object evaluateLargeIntegralAverage(MatchTape tape, int rowCount, List<Object[]> partitionRows,
+        int startRow, BigInteger sum, long count) {
+      for (int i = startRow; i < rowCount; i++) {
         checkTerminationPeriodically();
         Object value = _argument.apply(partitionRows.get(tape.rowAt(_symbolOrdinal, i)));
         if (value != null) {

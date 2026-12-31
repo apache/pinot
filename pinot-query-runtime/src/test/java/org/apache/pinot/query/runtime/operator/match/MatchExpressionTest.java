@@ -244,12 +244,33 @@ public class MatchExpressionTest {
         Long.MAX_VALUE - 1);
     assertEquals(longAverage.evaluate(tape(List.of(new Object[]{Long.MIN_VALUE}, new Object[]{Long.MIN_VALUE + 1}))),
         Long.MIN_VALUE + 1);
+    List<Object[]> rows = List.of(
+        new Object[]{Long.MAX_VALUE}, new Object[]{7L}, new Object[]{null}, new Object[]{Long.MIN_VALUE});
+    assertEquals(longAverage.evaluate(tape(rows)), 2L);
 
     MatchTerm.Aggregate intAverage = aggregate(MatchTerm.Aggregate.Kind.AVG, ColumnDataType.INT, ColumnDataType.INT);
     Object average =
         intAverage.evaluate(tape(List.of(new Object[]{Integer.MAX_VALUE}, new Object[]{Integer.MAX_VALUE})));
     assertTrue(average instanceof Integer);
     assertEquals(average, Integer.MAX_VALUE);
+  }
+
+  @Test
+  public void testIntegralAverageEvaluatesEachArgumentOnceOnOverflow() {
+    AtomicInteger evaluations = new AtomicInteger();
+    ReferenceOperand argument = new ReferenceOperand(0, schema(ColumnDataType.LONG)) {
+      @Override
+      public Object apply(List<Object> row) {
+        // A volatile expression can return null if the same rows are evaluated again.
+        return evaluations.incrementAndGet() <= 2 ? super.apply(row) : null;
+      }
+    };
+    MatchTerm.Aggregate average =
+        new MatchTerm.Aggregate(MatchTerm.Aggregate.Kind.AVG, UNIVERSAL_SYMBOL_ORDINAL, argument, ColumnDataType.LONG);
+
+    assertEquals(average.evaluate(tape(List.of(new Object[]{Long.MAX_VALUE}, new Object[]{Long.MAX_VALUE}))),
+        Long.MAX_VALUE);
+    assertEquals(evaluations.get(), 2);
   }
 
   @Test
