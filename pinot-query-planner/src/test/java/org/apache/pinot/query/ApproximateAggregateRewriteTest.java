@@ -23,6 +23,7 @@ import java.util.Map;
 import org.apache.pinot.core.routing.MockRoutingManagerFactory;
 import org.apache.pinot.core.routing.RoutingManager;
 import org.apache.pinot.query.routing.WorkerManager;
+import org.apache.pinot.spi.data.ColumnNameMode;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -234,6 +235,20 @@ public class ApproximateAggregateRewriteTest extends QueryEnvironmentTestBase {
   }
 
   @Test
+  public void testXXH128SchemaAliases() {
+    for (boolean physical : List.of(false, true)) {
+      QueryEnvironment env = newQueryEnvironment(false, "", "", physical, true);
+      // col1 is renamed to payload, while col2 (STRING) and payloadJson (JSON) exchange names.
+      for (String column : List.of("payload", "payloadJson")) {
+        String plan = explain(env, "SELECT COUNT(DISTINCT " + column + ") FROM c");
+        assertTrue(plan.contains("XXH3128(TOUTF8("), plan);
+      }
+      String json = explain(env, "SELECT COUNT(DISTINCT col2) FROM c");
+      assertFalse(json.contains("XXH3128"), json);
+    }
+  }
+
+  @Test
   public void testXXH128OnlyRewritesEligibleColumns() {
     QueryEnvironment env = newQueryEnvironment(false, "", "", false, true);
     for (String sql : List.of("SELECT COUNT(DISTINCT col3), DISTINCTCOUNT(payloadJson), COUNT(col1) FROM a",
@@ -285,6 +300,12 @@ public class ApproximateAggregateRewriteTest extends QueryEnvironmentTestBase {
       if (useXXH128 && entry.getKey().equals("a_REALTIME")) {
         schema = getSchemaBuilder("a").addSingleValueDimension("payloadBytes", DataType.BYTES)
             .addSingleValueDimension("payloadJson", DataType.JSON).setEnableColumnBasedNullHandling(true).build();
+      } else if (useXXH128 && entry.getKey().equals("c_OFFLINE")) {
+        schema = getSchemaBuilder("c").setColumnNameMode(ColumnNameMode.ALIASES_OVERRIDE)
+            .addSingleValueDimension("payloadJson", DataType.JSON).build();
+        schema.getFieldSpecFor("col1").setAliases(List.of("payload"));
+        schema.getFieldSpecFor("col2").setAliases(List.of("payloadJson"));
+        schema.getFieldSpecFor("payloadJson").setAliases(List.of("col2"));
       }
       factory.registerTable(schema, entry.getKey());
     }

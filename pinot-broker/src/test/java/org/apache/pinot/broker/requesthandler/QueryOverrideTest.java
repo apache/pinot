@@ -29,6 +29,7 @@ import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.common.response.broker.ResultTable;
 import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.query.reduce.AggregationDataTableReducer;
 import org.apache.pinot.core.query.reduce.GapfillProcessorFactory;
@@ -94,8 +95,8 @@ public class QueryOverrideTest {
     QueryContext context = QueryContextConverterUtils.getQueryContext(outer);
     QueryContext server = QueryContextConverterUtils.getQueryContext(inner);
     DataSchema result = new DataSchema(new String[]{"toepochhours(ts)",
-        server.getAggregationFunctions()[0].getResultColumnName(), "g"}, new DataSchema.ColumnDataType[]{
-          DataSchema.ColumnDataType.LONG, DataSchema.ColumnDataType.INT, DataSchema.ColumnDataType.STRING});
+        server.getAggregationFunctions()[0].getResultColumnName(), "g"}, new ColumnDataType[]{
+          ColumnDataType.LONG, ColumnDataType.INT, ColumnDataType.STRING});
     BrokerResponseNative response = new BrokerResponseNative();
     response.setResultTable(new ResultTable(result, new ArrayList<>(List.<Object[]>of(new Object[]{100L, 3, "a"}))));
     GapfillProcessorFactory.getGapfillProcessor(context, GapfillUtils.getGapfillType(context)).process(response);
@@ -111,7 +112,7 @@ public class QueryOverrideTest {
       BaseSingleStageBrokerRequestHandler.handleXXH128DistinctCountOverride(query, query, schema, null, null);
       QueryContext context = QueryContextConverterUtils.getQueryContext(query);
       BrokerResponseNative response = new BrokerResponseNative();
-      DataSchema input = new DataSchema(new String[3], new DataSchema.ColumnDataType[3]);
+      DataSchema input = new DataSchema(new String[3], new ColumnDataType[3]);
       new AggregationDataTableReducer(context).reduceAndSetResults("t", input, Map.of(), response, null, null);
       DataSchema reduced = new ParentAggregationResultRewriter()
           .rewrite(response.getResultTable().getDataSchema(), List.of()).getDataSchema();

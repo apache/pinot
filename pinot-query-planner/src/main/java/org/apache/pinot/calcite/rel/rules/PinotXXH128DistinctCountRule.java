@@ -36,11 +36,13 @@ import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rel.metadata.RelColumnOrigin;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.pinot.common.catalog.QueryNameRecordType;
 import org.apache.pinot.common.function.FunctionRegistry;
 import org.apache.pinot.query.QueryEnvironment;
 import org.apache.pinot.query.catalog.PinotTable;
@@ -169,7 +171,11 @@ public class PinotXXH128DistinctCountRule extends RelOptRule {
       if (origin.isDerived() || table == null) {
         return false;
       }
-      String column = source.getRowType().getFieldNames().get(origin.getOriginColumnOrdinal());
+      RelDataType rowType = source.getRowType();
+      String column = rowType.getFieldNames().get(origin.getOriginColumnOrdinal());
+      if (rowType instanceof QueryNameRecordType queryNameRowType) {
+        column = queryNameRowType.getPhysicalColumnName(column);
+      }
       FieldSpec field = table.getFieldSpec(column);
       if (field == null || !field.isSingleValueField()
           || (field.getDataType() != DataType.STRING && field.getDataType() != DataType.BYTES)) {
