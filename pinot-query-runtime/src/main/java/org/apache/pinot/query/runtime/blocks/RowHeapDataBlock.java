@@ -186,8 +186,9 @@ public class RowHeapDataBlock implements MseBlock.Data {
   }
 
   /// Returns a fresh cursor over this block's rows. As with [#getRows()], the arrays and their cells are shared.
+  /// The cursor does not support removal.
   public Iterator<Object[]> getRowIterator() {
-    return _tableRows != null ? _tableRows.iterator() : getRows().iterator();
+    return _tableRows != null ? _tableRows.iterator() : Iterators.unmodifiableIterator(getRows().iterator());
   }
 
   /// Returns the rows in the block, materializing and caching a list for table-backed blocks.
@@ -236,7 +237,7 @@ public class RowHeapDataBlock implements MseBlock.Data {
         return Iterators.transform(Iterators.unmodifiableIterator(_table.iterator()), Record::getValues);
       }
       assert _rows != null;
-      return _rows.iterator();
+      return Iterators.unmodifiableIterator(_rows.iterator());
     }
 
     private synchronized List<Object[]> getRows() {

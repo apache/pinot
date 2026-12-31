@@ -138,6 +138,28 @@ public class RowHeapDataBlockProjectionTest {
     assertThrows(IllegalArgumentException.class, () -> block().project(new int[]{0}, PROJECTED));
   }
 
+  @Test
+  public void rowIteratorsCannotRemoveRows() {
+    List<Record> records = List.of(new Record(new Object[]{1, "s", 10L}));
+    Table table = mock(Table.class);
+    when(table.size()).thenReturn(records.size());
+    when(table.iterator()).thenAnswer(inv -> records.iterator());
+    RowHeapDataBlock tableBlock = new RowHeapDataBlock(table, SCHEMA, null);
+    assertIteratorIsReadOnly(tableBlock.getRowIterator());
+    tableBlock.getRows();
+    assertIteratorIsReadOnly(tableBlock.getRowIterator());
+    assertEquals(tableBlock.getRows().size(), tableBlock.getNumRows());
+
+    RowHeapDataBlock listBlock = block();
+    assertIteratorIsReadOnly(listBlock.getRowIterator());
+    assertEquals(listBlock.getRows().size(), 5);
+  }
+
+  private static void assertIteratorIsReadOnly(Iterator<Object[]> iterator) {
+    iterator.next();
+    assertThrows(UnsupportedOperationException.class, iterator::remove);
+  }
+
   /// The aggregation functions of a view follow its columns: the function of an OBJECT column moves with the column.
   /// `copyObjectColumns` on the view copies that column through it, and `asSerialized` serializes it with it.
   @Test
