@@ -119,7 +119,7 @@ public class PageCacheWarmupRestletResource {
   @Path("/pagecache/queries/{tableName}")
   @Authenticate(AccessType.READ)
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName",
-      action = Actions.Table.GET_PAGE_CACHE_WARMUP_QUERIES, checkDefaultAccess = true)
+      action = Actions.Table.GET_PAGE_CACHE_WARMUP_QUERIES)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Fetches Warmup queries for a table", notes = "Fetches Warmup queries for a table")
   public Response getWarmupQueries(
@@ -200,7 +200,7 @@ public class PageCacheWarmupRestletResource {
   @Path("/pagecache/queries/{tableName}")
   @Authenticate(AccessType.CREATE)
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName",
-      action = Actions.Table.STORE_PAGE_CACHE_WARMUP_QUERIES, checkDefaultAccess = true)
+      action = Actions.Table.STORE_PAGE_CACHE_WARMUP_QUERIES)
   @Consumes(MediaType.APPLICATION_JSON)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Stores warmup queries for a table",
@@ -283,7 +283,7 @@ public class PageCacheWarmupRestletResource {
   @Path("/pagecache/queries/{tableName}")
   @Authenticate(AccessType.DELETE)
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName",
-      action = Actions.Table.DELETE_PAGE_CACHE_WARMUP_QUERIES, checkDefaultAccess = true)
+      action = Actions.Table.DELETE_PAGE_CACHE_WARMUP_QUERIES)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Deletes Warmup queries for a table",
       notes = "Deletes Warmup queries for a specific table and table type")

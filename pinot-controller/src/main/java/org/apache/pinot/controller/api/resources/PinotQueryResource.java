@@ -120,6 +120,8 @@ import org.slf4j.LoggerFactory;
 public class PinotQueryResource {
   private static final Logger LOGGER = LoggerFactory.getLogger(PinotQueryResource.class);
   private static final String SQL_ENDPOINT = "/sql";
+  private static final String TIME_SERIES_RANGE_ENDPOINT = "/timeseries/api/v1/query_range";
+  private static final String TIME_SERIES_POST_ENDPOINT = "/query/timeseries";
   /// Logged in place of the fingerprint of a `DELETE` that cannot be fingerprinted, see [#deleteLogMessage]
   private static final String REDACTED = "REDACTED";
 
@@ -175,7 +177,7 @@ public class PinotQueryResource {
   }
 
   @GET
-  @Path("/timeseries/api/v1/query_range")
+  @Path(TIME_SERIES_RANGE_ENDPOINT)
   @ManualAuthorization
   @ApiOperation(value = "Prometheus Compatible API for Pinot's Time Series Engine")
   public StreamingOutput handleTimeSeriesQueryRange(@QueryParam("language") String language,
@@ -185,7 +187,7 @@ public class PinotQueryResource {
   }
 
   @POST
-  @Path("/query/timeseries")
+  @Path(TIME_SERIES_POST_ENDPOINT)
   @ManualAuthorization
   @ApiOperation(value = "Query Pinot using the Time Series Engine (Broker Compatible API)")
   @Consumes(MediaType.APPLICATION_JSON)
@@ -635,7 +637,7 @@ public class PinotQueryResource {
     // Validate data access
     // we don't have a cross table access control rule so only ADMIN can make request to multi-stage engine.
     AccessControl accessControl = _accessControlFactory.create();
-    if (!accessControl.hasAccess(AccessType.READ, httpHeaders, "/sql")) {
+    if (!accessControl.hasAccess(AccessType.READ, httpHeaders, SQL_ENDPOINT)) {
       throw new WebApplicationException("Permission denied", Response.Status.FORBIDDEN);
     }
 
@@ -643,7 +645,7 @@ public class PinotQueryResource {
     List<String> tableNames = getTableNames(query, sqlNodeAndOptions, database);
     for (String tableName : tableNames) {
       String actualName = _pinotHelixResourceManager.getActualTableName(tableName, database);
-      authorizeQueryTable(actualName, accessControl, httpHeaders);
+      authorizeQueryTable(actualName, accessControl, httpHeaders, SQL_ENDPOINT);
     }
     List<String> instanceIds = getInstanceIds(query, tableNames, database);
     String instanceId = selectRandomInstanceId(instanceIds);
@@ -752,9 +754,10 @@ public class PinotQueryResource {
     }
     // Keep the routing table selection unchanged, but require access to every source in the parsed request.
     AccessControl accessControl = _accessControlFactory.create();
-    String rawTableName = authorizeQueryTable(tables.getFirst(), accessControl, httpHeaders);
+    // Single-stage providers historically receive the Query action as the READ endpoint.
+    String rawTableName = authorizeQueryTable(tables.getFirst(), accessControl, httpHeaders, Actions.Table.QUERY);
     for (int i = 1; i < tables.size(); i++) {
-      authorizeQueryTable(tables.get(i), accessControl, httpHeaders);
+      authorizeQueryTable(tables.get(i), accessControl, httpHeaders, Actions.Table.QUERY);
     }
     // Get brokers for the resource table.
     List<String> instanceIds = _pinotHelixResourceManager.getBrokerInstancesFor(rawTableName);
@@ -764,14 +767,15 @@ public class PinotQueryResource {
 
   /// Authorize the resolved query target and its physical sources before selecting a broker.
   /// A typed name must satisfy policies on both the raw table and the requested physical table.
-  private String authorizeQueryTable(String tableName, AccessControl accessControl, HttpHeaders headers) {
+  private String authorizeQueryTable(String tableName, AccessControl accessControl, HttpHeaders headers,
+      String endpointUrl) {
     TableCache tableCache = _pinotHelixResourceManager.getTableCache();
     String logicalName = tableCache.getActualLogicalTableName(tableName);
     LogicalTableConfig logical = logicalName != null ? tableCache.getLogicalTableConfig(logicalName) : null;
     Set<String> sources = logical != null ? logical.getPhysicalTableConfigMap().keySet() : Set.of(tableName);
     for (String source : sources) {
       String rawName = TableNameBuilder.extractRawTableName(source);
-      if (!accessControl.hasAccess(rawName, AccessType.READ, headers, Actions.Table.QUERY)
+      if (!accessControl.hasAccess(rawName, AccessType.READ, headers, endpointUrl)
           || !accessControl.hasAccess(headers, TargetType.TABLE, rawName, Actions.Table.QUERY)
           || (!rawName.equals(source)
               && !accessControl.hasAccess(headers, TargetType.TABLE, source, Actions.Table.QUERY))) {
@@ -956,10 +960,14 @@ public class PinotQueryResource {
     try {
       LOGGER.debug("Language: {}, Query: {}, Start: {}, End: {}, Step: {}, UseBrokerAPI: {}",
           language, query, start, end, step, useBrokerCompatibleApi);
-      String instanceId = retrieveBrokerForTimeSeriesQuery(query, language, start, end, httpHeaders);
+      String instanceId = retrieveBrokerForTimeSeriesQuery(query, language, start, end, httpHeaders,
+          useBrokerCompatibleApi ? TIME_SERIES_POST_ENDPOINT : TIME_SERIES_RANGE_ENDPOINT);
       return sendTimeSeriesRequestToBroker(language, query, start, end, step, queryOptions, mode, instanceId,
           httpHeaders, useBrokerCompatibleApi);
     } catch (QueryException ex) {
+      if (ex.getErrorCode() == QueryErrorCode.ACCESS_DENIED) {
+        throw new WebApplicationException("Permission denied", ex, Response.Status.FORBIDDEN);
+      }
       LOGGER.warn("Caught exception while processing timeseries request {}", ex.getMessage());
       return constructQueryExceptionResponse(ex.getErrorCode(), ex.getMessage());
     } catch (WebApplicationException wae) {
@@ -972,7 +980,7 @@ public class PinotQueryResource {
   }
 
   private String retrieveBrokerForTimeSeriesQuery(String query, String language, String start, String end,
-      HttpHeaders httpHeaders) {
+      HttpHeaders httpHeaders, String endpointUrl) {
     TimeSeriesLogicalPlanner planner = TimeSeriesQueryEnvironment.buildLogicalPlanner(language, _controllerConf);
     TimeSeriesLogicalPlanResult planResult = planner.plan(
         new RangeTimeSeriesRequest(language, query, Integer.parseInt(start), Long.parseLong(end),
@@ -983,7 +991,8 @@ public class PinotQueryResource {
     Set<String> targets = new HashSet<>(TimeSeriesQueryEnvironment.leafTableNames(planResult.getPlanNode()));
     targets.add(tableName);
     for (String target : targets) {
-      authorizeQueryTable(_pinotHelixResourceManager.getActualTableName(target, null), accessControl, httpHeaders);
+      authorizeQueryTable(_pinotHelixResourceManager.getActualTableName(target, null), accessControl, httpHeaders,
+          endpointUrl);
     }
     String rawTableName = TableNameBuilder.extractRawTableName(tableName);
     List<String> instanceIds = _pinotHelixResourceManager.getBrokerInstancesFor(rawTableName);

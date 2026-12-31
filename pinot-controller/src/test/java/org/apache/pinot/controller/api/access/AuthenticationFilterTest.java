@@ -53,6 +53,7 @@ import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.auth.BasicAuthTokenUtils;
 import org.apache.pinot.controller.api.resources.LLCSegmentCompletionHandlers;
 import org.apache.pinot.controller.api.resources.LandingPageHandler;
+import org.apache.pinot.controller.api.resources.PageCacheWarmupRestletResource;
 import org.apache.pinot.controller.api.resources.PinotBrokerRestletResource;
 import org.apache.pinot.controller.api.resources.PinotControllerAuthResource;
 import org.apache.pinot.controller.api.resources.PinotControllerHealthCheck;
@@ -76,6 +77,7 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.*;
@@ -529,6 +531,47 @@ public class AuthenticationFilterTest {
       assertEquals(_authFilter.extractAccessType(method), AccessType.READ,
           resourceClass.getSimpleName() + "." + methodName);
     }
+  }
+
+  @DataProvider
+  public Object[][] warmupActions() {
+    return new Object[][]{
+        {"getWarmupQueries", AccessType.READ, Actions.Table.GET_PAGE_CACHE_WARMUP_QUERIES},
+        {"storeWarmupQueries", AccessType.CREATE, Actions.Table.STORE_PAGE_CACHE_WARMUP_QUERIES},
+        {"deleteWarmupQueries", AccessType.DELETE, Actions.Table.DELETE_PAGE_CACHE_WARMUP_QUERIES}
+    };
+  }
+
+  @Test(dataProvider = "warmupActions")
+  public void testWarmupActionWithoutDefaultAccess(String methodName, AccessType type, String action)
+      throws Exception {
+    AuthenticationFilter filter = new AuthenticationFilter();
+    AccessControl access = mock(AccessControl.class);
+    filter._accessControlFactory = () -> access;
+    HttpHeaders headers = mock(HttpHeaders.class);
+    filter._httpHeaders = headers;
+    filter._resourceInfo = mock(ResourceInfo.class);
+    Method method = Arrays.stream(PageCacheWarmupRestletResource.class.getDeclaredMethods())
+        .filter(candidate -> candidate.getName().equals(methodName)).findFirst().orElseThrow();
+    when(filter._resourceInfo.getResourceMethod()).thenReturn(method);
+    Request request = mock(Request.class);
+    String path = "/pagecache/queries/orders";
+    when(request.getRequestURI()).thenReturn(path);
+    when(request.getContextPath()).thenReturn("");
+    filter._requestProvider = () -> request;
+    UriInfo uri = mock(UriInfo.class);
+    when(uri.getPathParameters()).thenReturn(new MultivaluedHashMap<>(Map.of("tableName", "orders")));
+    when(uri.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+    ContainerRequestContext context = mock(ContainerRequestContext.class);
+    when(context.getUriInfo()).thenReturn(uri);
+
+    when(access.defaultAccess(headers)).thenReturn(false);
+    when(access.hasAccess("orders", type, headers, path)).thenReturn(true);
+    when(access.hasAccess(headers, TargetType.TABLE, "orders", action)).thenReturn(true, false);
+    filter.filter(context);
+    WebApplicationException denied = expectThrows(WebApplicationException.class, () -> filter.filter(context));
+    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verify(access, never()).defaultAccess(headers);
   }
 
   @Test

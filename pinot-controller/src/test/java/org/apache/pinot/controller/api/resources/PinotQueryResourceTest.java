@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import javax.ws.rs.NotAuthorizedException;
+import javax.ws.rs.WebApplicationException;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MultivaluedHashMap;
 import javax.ws.rs.core.Response;
@@ -48,7 +49,7 @@ import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.core.query.executor.sql.SqlQueryExecutor;
 import org.apache.pinot.spi.config.table.TableType;
-import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.PhysicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
@@ -61,11 +62,15 @@ import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.apache.pinot.sql.parsers.dml.DataManipulationStatement;
 import org.apache.pinot.sql.parsers.dml.DataManipulationStatementParser;
 import org.apache.pinot.sql.parsers.dml.DeleteStatement;
+import org.apache.pinot.tsdb.planner.TimeSeriesQueryEnvironment;
+import org.apache.pinot.tsdb.spi.TimeSeriesLogicalPlanResult;
+import org.apache.pinot.tsdb.spi.TimeSeriesLogicalPlanner;
 import org.glassfish.grizzly.http.server.Request;
 import org.mockito.AdditionalAnswers;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
+import org.mockito.MockedStatic;
 import org.mockito.MockitoAnnotations;
 import org.testng.Assert;
 import org.testng.annotations.BeforeMethod;
@@ -75,6 +80,7 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -813,9 +819,9 @@ public class PinotQueryResourceTest {
   @Test(dataProvider = "groupByAliasQueries")
   public void testMultiStageTableNamesIgnoreHowGroupByNamesResolve(String sql, QueryErrorCode expectedError) {
     Schema schema = new Schema.SchemaBuilder().setSchemaName("a")
-        .addSingleValueDimension("col1", FieldSpec.DataType.STRING)
-        .addSingleValueDimension("col2", FieldSpec.DataType.STRING)
-        .addMetric("col3", FieldSpec.DataType.INT)
+        .addSingleValueDimension("col1", DataType.STRING)
+        .addSingleValueDimension("col2", DataType.STRING)
+        .addMetric("col3", DataType.INT)
         .build();
     TableCache tableCache = new StaticTableCache(
         List.of(new TableConfigBuilder(TableType.OFFLINE).setTableName("a").build()), List.of(schema), null, false);
@@ -825,7 +831,7 @@ public class PinotQueryResourceTest {
         any(Boolean.class))).thenReturn(true);
     AccessControl accessControl = mock(AccessControl.class);
     when(accessControl.hasAccess(any(AccessType.class), any(), any())).thenReturn(true);
-    when(accessControl.hasAccess(any(), eq(AccessType.READ), any(), eq(Actions.Table.QUERY))).thenReturn(true);
+    when(accessControl.hasAccess(any(), eq(AccessType.READ), any(), eq("/sql"))).thenReturn(true);
     when(accessControl.hasAccess(any(), eq(TargetType.TABLE), any(), eq(Actions.Table.QUERY))).thenReturn(true);
     when(_accessControlFactory.create()).thenReturn(accessControl);
 
@@ -837,19 +843,61 @@ public class PinotQueryResourceTest {
   @Test
   public void testMultiStageQueryChecksTableActionBeforeRouting() {
     Schema schema = new Schema.SchemaBuilder().setSchemaName("a")
-        .addSingleValueDimension("id", FieldSpec.DataType.INT).build();
+        .addSingleValueDimension("id", DataType.INT).build();
     when(_resourceManager.getTableCache()).thenReturn(new StaticTableCache(
         List.of(new TableConfigBuilder(TableType.OFFLINE).setTableName("a").build()), List.of(schema), null, false));
     when(_resourceManager.getActualTableName(any(), any())).then(AdditionalAnswers.returnsFirstArg());
     when(_controllerConf.getProperty(eq(CommonConstants.Helix.CONFIG_OF_MULTI_STAGE_ENGINE_ENABLED),
         any(Boolean.class))).thenReturn(true);
-    RecordingAccessControl accessControl = new RecordingAccessControl(Actions.Table.QUERY + " TABLE a");
+    AccessControl accessControl = mock(AccessControl.class);
+    when(accessControl.hasAccess(eq(AccessType.READ), any(), eq("/sql"))).thenReturn(true);
+    when(accessControl.hasAccess(eq("a"), eq(AccessType.READ), any(), eq("/sql"))).thenReturn(true);
     when(_accessControlFactory.create()).thenReturn(accessControl);
 
     String response = postSql("SET useMultistageEngine = 'true'; SELECT id FROM a", null);
     assertTrue(response.contains("\"errorCode\":" + QueryErrorCode.ACCESS_DENIED.getId()), response);
-    assertTrue(accessControl._checks.contains(Actions.Table.QUERY + " TABLE a"), accessControl._checks.toString());
+    verify(accessControl).hasAccess(any(), eq(TargetType.TABLE), eq("a"), eq(Actions.Table.QUERY));
     verify(_resourceManager, never()).hasOfflineTable(any());
+  }
+
+  @DataProvider
+  public Object[][] timeSeriesDenials() {
+    return new Object[][]{
+        {"/timeseries/api/v1/query_range", false}, {"/timeseries/api/v1/query_range", true},
+        {"/query/timeseries", false}, {"/query/timeseries", true}
+    };
+  }
+
+  @Test(dataProvider = "timeSeriesDenials")
+  public void testTimeSeriesDenialBeforeRouting(String endpoint, boolean allowRead) {
+    HttpHeaders headers = mock(HttpHeaders.class);
+    AccessControl access = mock(AccessControl.class);
+    when(_accessControlFactory.create()).thenReturn(access);
+    when(_resourceManager.getActualTableName("metrics", null)).thenReturn("metrics");
+    when(access.hasAccess("metrics", AccessType.READ, headers, endpoint)).thenReturn(allowRead);
+    TimeSeriesLogicalPlanner planner = mock(TimeSeriesLogicalPlanner.class);
+    TimeSeriesLogicalPlanResult plan = mock(TimeSeriesLogicalPlanResult.class);
+    when(planner.plan(any(), any())).thenReturn(plan);
+    when(planner.getTableName(plan)).thenReturn("metrics");
+    try (MockedStatic<TimeSeriesQueryEnvironment> environment = mockStatic(TimeSeriesQueryEnvironment.class)) {
+      environment.when(() -> TimeSeriesQueryEnvironment.buildLogicalPlanner("promql", _controllerConf))
+          .thenReturn(planner);
+      WebApplicationException denied = expectThrows(WebApplicationException.class, () -> {
+        if (endpoint.equals("/query/timeseries")) {
+          _pinotQueryResource.handleTimeSeriesQueryPost("""
+              {"language":"promql","query":"metrics","start":1,"end":2,"step":1}
+              """, headers);
+        } else {
+          _pinotQueryResource.handleTimeSeriesQueryRange("promql", "metrics", "1", "2", "1", headers);
+        }
+      });
+      assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    }
+    verify(access).hasAccess("metrics", AccessType.READ, headers, endpoint);
+    if (allowRead) {
+      verify(access).hasAccess(headers, TargetType.TABLE, "metrics", Actions.Table.QUERY);
+    }
+    verify(_resourceManager, never()).getBrokerInstancesFor(any());
   }
 
   @Test

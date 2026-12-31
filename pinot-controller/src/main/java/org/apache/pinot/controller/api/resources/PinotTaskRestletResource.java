@@ -70,6 +70,7 @@ import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.minion.BaseTaskGeneratorInfo;
 import org.apache.pinot.common.minion.TaskManagerStatusCache;
 import org.apache.pinot.common.utils.DatabaseUtils;
+import org.apache.pinot.common.utils.config.InstanceUtils;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.access.Authenticate;
@@ -663,13 +664,10 @@ public class PinotTaskRestletResource {
   private String getSubtaskProgressSync(HttpHeaders httpHeaders, String taskName,
       @Nullable String subtaskNames)
       throws Exception {
-    // Relying on original schema that was used to query the controller
-    String scheme = _uriInfo.getRequestUri().getScheme();
     List<InstanceConfig> workers = _pinotHelixResourceManager.getAllMinionInstanceConfigs();
     Map<String, String> workerEndpoints = new HashMap<>();
     for (InstanceConfig worker : workers) {
-      workerEndpoints.put(worker.getId(),
-          String.format("%s://%s:%d", scheme, worker.getHostName(), Integer.parseInt(worker.getPort())));
+      workerEndpoints.put(worker.getId(), InstanceUtils.getInstanceBaseUri(worker));
     }
     Map<String, String> requestHeaders = new HashMap<>();
     httpHeaders.getRequestHeaders().keySet().forEach(header -> {
@@ -722,14 +720,11 @@ public class PinotTaskRestletResource {
       selectedMinionWorkers.addAll(
           Arrays.stream(StringUtils.split(minionWorkerIds, ',')).map(String::trim).collect(Collectors.toList()));
     }
-    // Relying on original schema that was used to query the controller
-    String scheme = _uriInfo.getRequestUri().getScheme();
     List<InstanceConfig> allMinionWorkerInstanceConfigs = _pinotHelixResourceManager.getAllMinionInstanceConfigs();
     Map<String, String> selectedMinionWorkerEndpoints = new HashMap<>();
     for (InstanceConfig worker : allMinionWorkerInstanceConfigs) {
       if (selectedMinionWorkers.isEmpty() || selectedMinionWorkers.contains(worker.getId())) {
-        selectedMinionWorkerEndpoints.put(worker.getId(),
-            String.format("%s://%s:%d", scheme, worker.getHostName(), Integer.parseInt(worker.getPort())));
+        selectedMinionWorkerEndpoints.put(worker.getId(), InstanceUtils.getInstanceBaseUri(worker));
       }
     }
     Map<String, String> requestHeaders = new HashMap<>();

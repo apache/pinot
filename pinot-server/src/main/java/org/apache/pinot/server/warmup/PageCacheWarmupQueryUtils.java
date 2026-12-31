@@ -62,10 +62,12 @@ public class PageCacheWarmupQueryUtils {
   private PageCacheWarmupQueryUtils() {
   }
 
+  @Nullable
   public static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri) {
     return getWarmupQueries(tableNameWithType, controllerUri, null, null);
   }
 
+  @Nullable
   static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri,
       @Nullable AuthProvider authProvider, @Nullable Deadline deadline) {
     return getWarmupQueries(tableNameWithType, controllerUri, authProvider, deadline, HTTP_CLIENT,
@@ -73,6 +75,7 @@ public class PageCacheWarmupQueryUtils {
   }
 
   @VisibleForTesting
+  @Nullable
   static List<String> getWarmupQueries(String tableNameWithType, URI controllerUri, @Nullable AuthProvider authProvider,
       @Nullable Deadline deadline, HttpClient client, RetryPolicy retryPolicy) {
     try {
