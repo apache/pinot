@@ -19,6 +19,7 @@
 package org.apache.pinot.core.plan;
 
 import com.google.common.base.Preconditions;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -451,6 +452,101 @@ public class FilterPlanNode implements PlanNode {
         || filterOperator instanceof BitmapBasedFilterOperator;
   }
 
+  /// Returns the predicate of a filter that is a `TEXT_MATCH` predicate on a column or the negation of one, `null` for
+  /// any other filter.
+  @Nullable
+  private static TextMatchPredicate getTextMatchPredicate(FilterContext filter) {
+    if (filter.getType() == FilterContext.Type.NOT) {
+      filter = filter.getChildren().get(0);
+    }
+    if (filter.getType() == FilterContext.Type.PREDICATE) {
+      Predicate predicate = filter.getPredicate();
+      if (predicate.getType() == Predicate.Type.TEXT_MATCH
+          && predicate.getLhs().getType() == ExpressionContext.Type.IDENTIFIER) {
+        return (TextMatchPredicate) predicate;
+      }
+    }
+    return null;
+  }
+
+  /// Returns the text index that evaluates `TEXT_MATCH` on the given column: the text index of the column, or else the
+  /// multi-column text index of the segment when it covers the column.
+  private TextIndexReader getTextIndexReader(String column, DataSource dataSource) {
+    TextIndexReader textIndexReader = dataSource.getTextIndex();
+    if (textIndexReader == null) {
+      MultiColumnTextMetadata meta = _indexSegment.getSegmentMetadata().getMultiColumnTextMetadata();
+      if (meta != null && meta.getColumns().contains(column)) {
+        textIndexReader = _indexSegment.getMultiColumnTextIndex();
+      }
+    }
+    Preconditions.checkState(textIndexReader != null, "Cannot apply TEXT_MATCH on column: %s without text index",
+        column);
+    return textIndexReader;
+  }
+
+  /// Returns whether at least two of the given filters are a `TEXT_MATCH` predicate on a column or the negation of
+  /// one.
+  private static boolean hasMultipleTextMatchFilters(List<FilterContext> filters) {
+    boolean found = false;
+    for (FilterContext filter : filters) {
+      if (getTextMatchPredicate(filter) != null) {
+        if (found) {
+          return true;
+        }
+        found = true;
+      }
+    }
+    return false;
+  }
+
+  /// Plans the `TEXT_MATCH` predicates on one column among the children of an AND, negated or not, as a single
+  /// [TextMatchFilterOperator], which has the text index evaluate them as a whole instead of once per predicate. The
+  /// predicates are the one of the child at `index` and the ones on the same column of the children after it. They
+  /// are planned this way when there are at least two of them, at least one of them is not negated, and the text
+  /// index is not built on the dictionary: such an index is evaluated per predicate, through a predicate evaluator.
+  ///
+  /// @param covered the children covered by the operator of an earlier child, to which this method adds the children
+  ///                after `index` that the returned operator covers
+  /// @return the operator, or `null` when the child at `index` is to be planned on its own
+  @Nullable
+  private TextMatchFilterOperator constructTextMatchConjunctionOperator(List<FilterContext> childFilters, int index,
+      boolean[] covered, int numDocs, Schema schema) {
+    TextMatchPredicate firstPredicate = getTextMatchPredicate(childFilters.get(index));
+    if (firstPredicate == null) {
+      return null;
+    }
+    String column = firstPredicate.getLhs().getIdentifier();
+    List<TextMatchPredicate> predicates = new ArrayList<>();
+    List<TextMatchPredicate> negatedPredicates = new ArrayList<>();
+    IntArrayList indexes = new IntArrayList();
+    int numChildFilters = childFilters.size();
+    for (int i = index; i < numChildFilters; i++) {
+      FilterContext childFilter = childFilters.get(i);
+      TextMatchPredicate predicate = getTextMatchPredicate(childFilter);
+      if (predicate != null && predicate.getLhs().getIdentifier().equals(column)) {
+        if (childFilter.getType() == FilterContext.Type.NOT) {
+          negatedPredicates.add(predicate);
+        } else {
+          predicates.add(predicate);
+        }
+        indexes.add(i);
+      }
+    }
+    int numPredicates = indexes.size();
+    if (numPredicates < 2 || predicates.isEmpty()) {
+      return null;
+    }
+    TextIndexReader textIndexReader = getTextIndexReader(column, _indexSegment.getDataSource(column, schema));
+    if (textIndexReader.isBuildOnDictionary()) {
+      return null;
+    }
+    for (int i = 1; i < numPredicates; i++) {
+      covered[indexes.getInt(i)] = true;
+    }
+    return new TextMatchFilterOperator(textIndexReader.isMultiColumn() ? column : null, textIndexReader, predicates,
+        negatedPredicates, numDocs, getNumSearchableDocs(textIndexReader, numDocs), _queryContext);
+  }
+
   /// Helper method to build the operator tree from the filter.
   private BaseFilterOperator constructPhysicalOperator(FilterContext filter, int numDocs) {
     return constructPhysicalOperator(filter, numDocs, _queryContext.getSchema(), Integer.MAX_VALUE);
@@ -470,6 +566,9 @@ public class FilterPlanNode implements PlanNode {
         // Build the predicates on a function last, so that the cheap counts of their index-based siblings bound the
         // documents they can match, and so that an empty sibling skips their dictionary evaluation
         BaseFilterOperator[] childFilterOperatorArray = new BaseFilterOperator[numChildFilters];
+        // The TEXT_MATCH predicates on one column share an operator, which is built in the place of the first of them
+        boolean[] inTextMatchConjunction =
+            hasMultipleTextMatchFilters(childFilters) ? new boolean[numChildFilters] : null;
         boolean boundCandidateDocs = false;
         if (_queryContext.getExpressionDictFilterMode() == ExpressionDictFilterMode.AUTO
             && _queryContext.getExpressionDictSizeThreshold() > 0) {
@@ -484,8 +583,16 @@ public class FilterPlanNode implements PlanNode {
             if (isPredicateOnFunction(childFilter) != (pass == 1)) {
               continue;
             }
+            if (inTextMatchConjunction != null && inTextMatchConjunction[i]) {
+              continue;
+            }
+            TextMatchFilterOperator textMatchConjunctionOperator = inTextMatchConjunction != null
+                ? constructTextMatchConjunctionOperator(childFilters, i, inTextMatchConjunction, numDocs, schema)
+                : null;
             BaseFilterOperator childFilterOperator;
-            if (isVectorSimilarityFilter(childFilter) && hasSafeMetadataSibling(childFilters)) {
+            if (textMatchConjunctionOperator != null) {
+              childFilterOperator = textMatchConjunctionOperator;
+            } else if (isVectorSimilarityFilter(childFilter) && hasSafeMetadataSibling(childFilters)) {
               // Pass filtered context so vector operator reports correct execution mode
               childFilterOperator = constructFilteredVectorOperator(childFilter, numDocs, schema);
             } else {
@@ -505,8 +612,9 @@ public class FilterPlanNode implements PlanNode {
         childFilterOperators = new ArrayList<>(numChildFilters);
         List<FilterContext> retainedChildFilters = new ArrayList<>(numChildFilters);
         for (int i = 0; i < numChildFilters; i++) {
-          // Remove child filter operators that match all records
-          if (!childFilterOperatorArray[i].isResultMatchingAll()) {
+          // Remove child filter operators that match all records. A child without an operator is covered by the
+          // operator of a TEXT_MATCH conjunction.
+          if (childFilterOperatorArray[i] != null && !childFilterOperatorArray[i].isResultMatchingAll()) {
             childFilterOperators.add(childFilterOperatorArray[i]);
             retainedChildFilters.add(childFilters.get(i));
           }
@@ -564,17 +672,7 @@ public class FilterPlanNode implements PlanNode {
           TextIndexReader textIndexReader;
           switch (predicate.getType()) {
             case TEXT_MATCH:
-              textIndexReader = dataSource.getTextIndex();
-              if (textIndexReader == null) {
-                MultiColumnTextMetadata meta = _indexSegment.getSegmentMetadata().getMultiColumnTextMetadata();
-                if (meta != null && meta.getColumns().contains(column)) {
-                  textIndexReader = _indexSegment.getMultiColumnTextIndex();
-                }
-              }
-
-              Preconditions.checkState(textIndexReader != null,
-                  "Cannot apply TEXT_MATCH on column: %s without text index", column);
-
+              textIndexReader = getTextIndexReader(column, dataSource);
               if (textIndexReader.isBuildOnDictionary()) {
                 // Dictionary-based text index: search returns matching dictIds, resolved to docIds by the standard
                 // dictionary-based filter operators (inverted index / scan), exactly like FST/REGEXP_LIKE.

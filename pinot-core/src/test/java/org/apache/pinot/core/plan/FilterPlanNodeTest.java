@@ -752,6 +752,23 @@ public class FilterPlanNodeTest {
     assertEquals(getFilteredDocIds(operator), bitmapOf(0, 1, 2, 3, 4, 5));
   }
 
+  /// The predicates on a column within an AND are planned as one filter, which searches the documents the filter
+  /// planned before it on the index found searchable.
+  @Test
+  public void testTextMatchConjunctionSharesSearchableDocs() {
+    // Document 6 matches, document 7 does not
+    IndexSegment segment = segmentWithRefreshedTextIndex(0, 2, 6);
+    ExpressionContext title = ExpressionContext.forIdentifier("title");
+    FilterContext usb = FilterContext.forPredicate(new TextMatchPredicate(title, "usb"));
+    FilterContext hub = FilterContext.forPredicate(new TextMatchPredicate(title, "hub"));
+    QueryContext queryContext = mock(QueryContext.class);
+    when(queryContext.getFilter()).thenReturn(
+        FilterContext.forOr(List.of(FilterContext.forNot(usb), FilterContext.forAnd(List.of(usb, hub)))));
+
+    BaseFilterOperator operator = new FilterPlanNode(new SegmentContext(segment), queryContext).run();
+    assertEquals(getFilteredDocIds(operator), bitmapOf(0, 1, 2, 3, 4, 5));
+  }
+
   /// A consuming segment can also refresh a text index between two plans. The plan of a sub-filter searches the
   /// documents that the plans before it found searchable.
   @Test

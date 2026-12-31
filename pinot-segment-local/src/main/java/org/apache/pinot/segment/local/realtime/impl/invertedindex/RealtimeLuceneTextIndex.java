@@ -22,6 +22,7 @@ import it.unimi.dsi.fastutil.ints.Int2FloatMap;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
@@ -44,6 +45,8 @@ import org.apache.pinot.segment.local.segment.store.TextIndexUtils;
 import org.apache.pinot.segment.local.utils.LuceneTextIndexUtils;
 import org.apache.pinot.segment.spi.index.TextIndexConfig;
 import org.apache.pinot.segment.spi.index.mutable.MutableTextIndex;
+import org.apache.pinot.segment.spi.index.reader.QueryScopedCache;
+import org.apache.pinot.segment.spi.index.reader.TextMatchClause;
 import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
 import org.apache.pinot.spi.exception.QueryException;
 import org.roaringbitmap.IntIterator;
@@ -244,6 +247,51 @@ public class RealtimeLuceneTextIndex implements MutableTextIndex {
               _column, e.getMessage());
         }
       }
+    }
+  }
+
+  /// Evaluates the conjunction in a single search, on one searcher, see
+  /// [LuceneTextIndexUtils#createConjunctionQuery]. Each search query is parsed as the query of a predicate of its own.
+  ///
+  /// When that search exceeds the clause limit of Lucene, see [LuceneTextIndexUtils#exceedsClauseLimit], the clauses
+  /// are evaluated one by one instead. Their searches are started from the calling thread, not from the task of the
+  /// failed search: a task of the searcher pool must not wait for other tasks of the pool.
+  @Override
+  public MutableRoaringBitmap getDocIds(List<TextMatchClause> clauses, @Nullable QueryScopedCache queryScopedCache,
+      int numDocs) {
+    RealtimeLuceneDocIdCollector docIdCollector = new RealtimeLuceneDocIdCollector(new MutableRoaringBitmap());
+    // The search runs on the searcher pool, see getDocIdsWithOptions
+    Future<MutableRoaringBitmap> searchFuture =
+        SEARCHER_POOL.getExecutorService().submit(() -> executeConjunctionSearch(clauses, docIdCollector));
+    MutableRoaringBitmap docIds;
+    try {
+      docIds = searchFuture.get();
+    } catch (InterruptedException e) {
+      docIdCollector.markShouldCancel();
+      throw new RuntimeException("TEXT_MATCH query interrupted while querying the consuming segment " + _segmentName
+          + " for column " + _column + " with search queries: " + clauses, e);
+    } catch (Exception e) {
+      if (LuceneTextIndexUtils.exceedsClauseLimit(e)) {
+        return MutableTextIndex.super.getDocIds(clauses, queryScopedCache, numDocs);
+      }
+      throw new RuntimeException("Failed while searching the realtime text index for segment " + _segmentName
+          + " for column " + _column + " with search queries: " + clauses, e);
+    }
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
+  }
+
+  private MutableRoaringBitmap executeConjunctionSearch(List<TextMatchClause> clauses,
+      RealtimeLuceneDocIdCollector docIdCollector)
+      throws Exception {
+    Query query = LuceneTextIndexUtils.createConjunctionQuery(clauses,
+        clause -> parseQuery(clause.searchQuery(), clause.optionsString()));
+    IndexSearcher indexSearcher = _searcherManager.acquire();
+    try {
+      indexSearcher.search(query, docIdCollector);
+      return getPinotDocIds(indexSearcher, docIdCollector.getDocIds());
+    } finally {
+      releaseSearcher(indexSearcher);
     }
   }
 

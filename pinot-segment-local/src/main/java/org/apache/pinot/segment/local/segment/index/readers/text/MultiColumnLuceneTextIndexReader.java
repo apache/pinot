@@ -52,6 +52,7 @@ import org.apache.pinot.segment.spi.index.TextIndexConfig;
 import org.apache.pinot.segment.spi.index.TextIndexConfig.DocIdTranslatorMode;
 import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextIndexConstants;
 import org.apache.pinot.segment.spi.index.reader.MultiColumnTextIndexReader;
+import org.apache.pinot.segment.spi.index.reader.TextMatchClause;
 import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
@@ -383,6 +384,27 @@ public class MultiColumnLuceneTextIndexReader implements MultiColumnTextIndexRea
       String msg =
           "Caught exception while searching the text index for columns: " + _columns + " search query:" + searchQuery;
       throw new RuntimeException(msg, e);
+    }
+  }
+
+  /// Evaluates the conjunction in a single search, see [LuceneTextIndexUtils#createConjunctionQuery], and clause by
+  /// clause instead when that search exceeds the clause limit of Lucene, see
+  /// [LuceneTextIndexUtils#exceedsClauseLimit]. Each search query is parsed for `column` as the query of a predicate
+  /// of its own.
+  @Override
+  public MutableRoaringBitmap getDocIds(String column, List<TextMatchClause> clauses, int numDocs) {
+    MutableRoaringBitmap docIds = new MutableRoaringBitmap();
+    try {
+      Query query = LuceneTextIndexUtils.createConjunctionQuery(clauses,
+          clause -> parseQuery(column, clause.searchQuery(), clause.optionsString()));
+      _indexSearcher.search(query, new LuceneDocIdCollector(docIds, _docIdTranslator));
+      return docIds;
+    } catch (Exception e) {
+      if (LuceneTextIndexUtils.exceedsClauseLimit(e)) {
+        return MultiColumnTextIndexReader.super.getDocIds(column, clauses, numDocs);
+      }
+      throw new RuntimeException(
+          "Failed while searching the text index for column " + column + " with search queries: " + clauses, e);
     }
   }
 

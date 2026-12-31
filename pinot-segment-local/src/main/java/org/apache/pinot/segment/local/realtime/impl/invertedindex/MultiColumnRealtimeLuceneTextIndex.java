@@ -51,6 +51,7 @@ import org.apache.pinot.segment.local.utils.LuceneTextIndexUtils;
 import org.apache.pinot.segment.spi.index.TextIndexConfig;
 import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextIndexConstants;
 import org.apache.pinot.segment.spi.index.reader.MultiColumnTextIndexReader;
+import org.apache.pinot.segment.spi.index.reader.TextMatchClause;
 import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
 import org.apache.pinot.spi.config.table.MultiColumnTextIndexConfig;
 import org.apache.pinot.spi.exception.QueryException;
@@ -266,6 +267,51 @@ public class MultiColumnRealtimeLuceneTextIndex implements MultiColumnTextIndexR
               _columns, e.getMessage());
         }
       }
+    }
+  }
+
+  /// Evaluates the conjunction in a single search, on one searcher, see
+  /// [LuceneTextIndexUtils#createConjunctionQuery]. Each search query is parsed for `column` as the query of a
+  /// predicate of its own.
+  ///
+  /// When that search exceeds the clause limit of Lucene, see [LuceneTextIndexUtils#exceedsClauseLimit], the clauses
+  /// are evaluated one by one instead. Their searches are started from the calling thread, not from the task of the
+  /// failed search: a task of the searcher pool must not wait for other tasks of the pool.
+  @Override
+  public MutableRoaringBitmap getDocIds(String column, List<TextMatchClause> clauses, int numDocs) {
+    RealtimeLuceneDocIdCollector docIdCollector = new RealtimeLuceneDocIdCollector(new MutableRoaringBitmap());
+    // The search runs on the searcher pool, see getDocIdsWithOptions
+    Future<MutableRoaringBitmap> searchFuture =
+        SEARCHER_POOL.getExecutorService().submit(() -> executeConjunctionSearch(column, clauses, docIdCollector));
+    MutableRoaringBitmap docIds;
+    try {
+      docIds = searchFuture.get();
+    } catch (InterruptedException e) {
+      docIdCollector.markShouldCancel();
+      throw new RuntimeException("TEXT_MATCH query interrupted while querying the consuming segment " + _segmentName
+          + " for columns " + _columns + " with search queries: " + clauses, e);
+    } catch (Exception e) {
+      if (LuceneTextIndexUtils.exceedsClauseLimit(e)) {
+        return MultiColumnTextIndexReader.super.getDocIds(column, clauses, numDocs);
+      }
+      throw new RuntimeException("Failed while searching the realtime text index for segment " + _segmentName
+          + " for columns " + _columns + " with search queries: " + clauses, e);
+    }
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
+  }
+
+  private MutableRoaringBitmap executeConjunctionSearch(String column, List<TextMatchClause> clauses,
+      RealtimeLuceneDocIdCollector docIdCollector)
+      throws Exception {
+    Query query = LuceneTextIndexUtils.createConjunctionQuery(clauses,
+        clause -> parseQuery(column, clause.searchQuery(), clause.optionsString()));
+    IndexSearcher indexSearcher = _searcherManager.acquire();
+    try {
+      indexSearcher.search(query, docIdCollector);
+      return getPinotDocIds(indexSearcher, docIdCollector.getDocIds());
+    } finally {
+      releaseSearcher(indexSearcher);
     }
   }
 
