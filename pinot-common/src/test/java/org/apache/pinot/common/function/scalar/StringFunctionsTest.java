@@ -698,4 +698,18 @@ public class StringFunctionsTest {
     // length clamped: cannot delete past end of string
     assertEquals(StringFunctions.overlay("abc", "Z", 2, 100), "aZ");
   }
+
+  @Test
+  public void testOverlayCharacterPositions() {
+    assertEquals(StringFunctions.overlay("😀bc", "X", 2, 1), "😀Xc");
+    assertEquals(StringFunctions.overlay("a😀c", "X", 2, 1), "aXc");
+    assertEquals(StringFunctions.overlay("abc", "😀", 2), "a😀c");
+    assertEquals(StringFunctions.overlay("a😀c", "X", 3, 0), "a😀Xc");
+  }
+
+  @Test
+  public void testOverlayClampsBeforeOffsetArithmetic() {
+    assertEquals(StringFunctions.overlay("abc", "X", 2, Integer.MAX_VALUE), "aX");
+    assertEquals(StringFunctions.overlay("abc", "X", Integer.MIN_VALUE, 1), "Xbc");
+  }
 }
