@@ -77,6 +77,26 @@ public class RexExpressionUtilsTest {
   }
 
   @Test
+  public void testDefaultScaleDecimalLiteralNormalization() {
+    RelDataTypeFactory typeFactory = _typeFactory;
+    var defaultDecimalType = typeFactory.createSqlType(SqlTypeName.DECIMAL);
+
+    for (String value : List.of("1.5", "1000")) {
+      BigDecimal padded = new BigDecimal(value).setScale(defaultDecimalType.getScale());
+      RexLiteral literal = _rexBuilder.makeExactLiteral(padded, defaultDecimalType);
+      RexExpression.Literal converted = RexExpressionUtils.fromRexLiteral(literal);
+
+      assertEquals(converted.getDataType(), ColumnDataType.BIG_DECIMAL);
+      assertEquals(converted.getValue(), new BigDecimal(value));
+    }
+
+    var explicitDecimalType = typeFactory.createSqlType(SqlTypeName.DECIMAL, 10, 2);
+    RexLiteral explicitLiteral = _rexBuilder.makeExactLiteral(new BigDecimal("1.50"), explicitDecimalType);
+    RexExpression.Literal explicitConverted = RexExpressionUtils.fromRexLiteral(explicitLiteral);
+    assertEquals(explicitConverted.getValue(), new BigDecimal("1.50"));
+  }
+
+  @Test
   public void testSqlKindFunctionNames() {
     // Plan nodes name most standard operators by SqlKind, e.g. DIVIDE for "/" and SUM0 for "$SUM0"
     RelBuilder relBuilder = RelBuilder.create(Frameworks.newConfigBuilder().build()).values(new String[]{"a"}, 1.0);

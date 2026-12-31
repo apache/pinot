@@ -63,6 +63,7 @@ import org.apache.pinot.common.function.TransformFunctionType;
 import org.apache.pinot.common.function.scalar.arithmetic.NegateScalarFunction;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.type.OpenStructSqlType;
+import org.apache.pinot.query.type.TypeSystem;
 import org.apache.pinot.spi.utils.BooleanUtils;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.UuidUtils;
@@ -265,8 +266,17 @@ public class RexExpressionUtils {
     if (rexLiteral.isNull()) {
       return new RexExpression.Literal(dataType, null);
     } else {
-      return fromRexLiteralValue(dataType, rexLiteral.getValue());
+      Comparable value = rexLiteral.getValue();
+      if (dataType == ColumnDataType.BIG_DECIMAL && rexLiteral.getType().getScale() == TypeSystem.MAX_DECIMAL_SCALE) {
+        value = normalizeDefaultScaleDecimal((BigDecimal) value);
+      }
+      return fromRexLiteralValue(dataType, value);
     }
+  }
+
+  private static BigDecimal normalizeDefaultScaleDecimal(BigDecimal value) {
+    BigDecimal normalized = value.stripTrailingZeros();
+    return normalized.scale() < 0 ? normalized.setScale(0) : normalized;
   }
 
   private static RexExpression.Literal fromRexLiteralValue(ColumnDataType dataType, Comparable value) {
