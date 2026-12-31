@@ -131,6 +131,21 @@ public class DataTypeConversionFunctionsTest {
   }
 
   @Test
+  public void testHexDecimalRoundTrip() {
+    for (long value : new long[]{Long.MIN_VALUE, -42L, -1L, 0L, Long.MAX_VALUE}) {
+      String hex = longToHexDecimal(value);
+      assertEquals(hexDecimalToLong(hex), value);
+      assertEquals(hexDecimalToLong("0x" + hex), value);
+    }
+    assertEquals(hexDecimalToLong("-2a"), -42L);
+    assertEquals(hexDecimalToLong("0x-2a"), -42L);
+    assertEquals(hexDecimalToLong("+2a"), 42L);
+    assertThrows(NumberFormatException.class, () -> hexDecimalToLong("+8000000000000000"));
+    assertThrows(NumberFormatException.class, () -> hexDecimalToLong("10000000000000000"));
+    assertThrows(NumberFormatException.class, () -> hexDecimalToLong("0x"));
+  }
+
+  @Test
   public void testLongToHexDecimal() {
     assertEquals(longToHexDecimal(0L), "0");
     assertEquals(longToHexDecimal(1L), "1");

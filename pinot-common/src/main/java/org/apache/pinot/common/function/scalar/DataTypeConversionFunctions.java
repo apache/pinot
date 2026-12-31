@@ -152,15 +152,16 @@ public class DataTypeConversionFunctions {
     return Base64.getDecoder().decode(input);
   }
 
-  /// Converts a hex string to the corresponded long value.
+  /// Decodes a hexadecimal bit pattern, including two's-complement output from [#longToHexDecimal(long)].
   /// @param input hex decimal string
   /// @return decoded long value
   @ScalarFunction
   public static long hexDecimalToLong(String input) {
-    if (input.startsWith("0x")) {
-      return Long.parseLong(input, 2, input.length(), 16);
+    int start = input.startsWith("0x") ? 2 : 0;
+    if (input.startsWith("-", start) || input.startsWith("+", start)) {
+      return Long.parseLong(input, start, input.length(), 16);
     }
-    return Long.parseLong(input, 16);
+    return Long.parseUnsignedLong(input, start, input.length(), 16);
   }
 
   /// Converts a long value to corresponded hex decimal string
