@@ -660,6 +660,15 @@ public class StringFunctionsTest {
     assertEquals(StringFunctions.translate("aaa", "aa", "XY"), "XXX");
   }
 
+  @Test
+  public void testTranslateSupplementaryCharacters() {
+    // The two faces have the same high surrogate. Only the second one is mapped.
+    assertEquals(StringFunctions.translate("😁😀", "😀", "X"), "😁X");
+    assertEquals(StringFunctions.translate("ab", "ab", "😀Z"), "😀Z");
+    assertEquals(StringFunctions.translate("😀xy", "😀xy", "AB"), "AB");
+    assertEquals(StringFunctions.translate("😀x", "😀😀x", "ABC"), "AC");
+  }
+
   // ==================== Tests for overlay ====================
 
   @Test
