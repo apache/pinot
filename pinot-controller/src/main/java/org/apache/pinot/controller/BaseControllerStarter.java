@@ -41,6 +41,10 @@ import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import javax.inject.Singleton;
 import javax.net.ssl.SSLContext;
+import javax.ws.rs.container.ContainerRequestContext;
+import javax.ws.rs.container.ContainerRequestFilter;
+import javax.ws.rs.container.PreMatching;
+import javax.ws.rs.core.Response;
 import nl.altindag.ssl.SSLFactory;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -536,7 +540,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     cleanup(failure, _helixParticipantManager, HelixManager::disconnect);
     cleanup(failure, _helixControllerManager, HelixManager::disconnect);
     cleanup(failure, _connectionManager, PoolingHttpClientConnectionManager::close);
-    cleanup(failure, _executorService, ExecutorService::shutdownNow);
+    cleanup(failure, _executorService, this::shutdownControllerExecutor);
     cleanup(failure, _rebalancerExecutorService, ExecutorService::shutdownNow);
     if (interrupted) {
       Thread.currentThread().interrupt();
@@ -571,6 +575,20 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     }
   }
 
+  private void shutdownControllerExecutor(ExecutorService executor) {
+    boolean draining;
+    synchronized (_ingestionGroovyPolicyLock) {
+      draining = _drainingAdminApp != null;
+    }
+    if (draining) {
+      // MultiHttpRequest waits for one completion per submitted task. Dropping queued tasks would strand the
+      // request and prevent the controller from releasing its Groovy policy.
+      executor.shutdown();
+    } else {
+      executor.shutdownNow();
+    }
+  }
+
   /// The service manager drops the starter after stop() returns. If the bounded wait timed out or was interrupted,
   /// keep the policy until the last request exits, independently of the controller's own executors.
   private void releasePolicyAfterRequests(ControllerAdminApiApplication adminApp) {
@@ -591,6 +609,20 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     });
   }
 
+  /// Grizzly opens its listeners before startup finishes. Reject requests until the controller can commit writes
+  /// without losing pending MV invalidations on rollback. The startup thread publishes readiness to Jersey workers.
+  @PreMatching
+  private static final class StartupFilter implements ContainerRequestFilter {
+    private volatile boolean _ready;
+
+    @Override
+    public void filter(ContainerRequestContext request) {
+      if (!_ready) {
+        request.abortWith(Response.status(Response.Status.SERVICE_UNAVAILABLE).build());
+      }
+    }
+  }
+
   private void startController()
       throws Exception {
     LOGGER.info("Starting Pinot controller in mode: {}. (Version: {})", _controllerMode.name(), PinotVersion.VERSION);
@@ -600,6 +632,11 @@ public abstract class BaseControllerStarter implements ServiceStartable {
 
     // Set up controller metrics
     initControllerMetrics();
+
+    StartupFilter startupFilter = new StartupFilter();
+    if (_adminApp != null) {
+      _adminApp.register(startupFilter);
+    }
 
     switch (_controllerMode) {
       case DUAL:
@@ -626,6 +663,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
         System.currentTimeMillis() - startTimeMs, TimeUnit.MILLISECONDS);
     ServiceStatus.setServiceStatusCallback(_helixParticipantInstanceId,
         new ServiceStatus.MultipleCallbackServiceStatusCallback(_serviceStatusCallbackList));
+    startupFilter._ready = true;
   }
 
   private void setUpHelixController() {
@@ -1410,7 +1448,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
       _connectionManager.close();
 
       LOGGER.info("Shutting down executor service");
-      _executorService.shutdownNow();
+      shutdownControllerExecutor(_executorService);
       _executorService.awaitTermination(10L, TimeUnit.SECONDS);
       _rebalancerExecutorService.shutdownNow();
       _rebalancerExecutorService.awaitTermination(10L, TimeUnit.SECONDS);

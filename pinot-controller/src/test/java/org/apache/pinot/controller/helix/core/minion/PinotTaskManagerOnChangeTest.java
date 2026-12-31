@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
+import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.task.TaskState;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMetrics;
@@ -34,6 +35,7 @@ import org.apache.pinot.controller.LeadControllerManager;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.validation.ResourceUtilizationManager;
 import org.apache.pinot.spi.metrics.NoopPinotMetricsRegistry;
+import org.quartz.Scheduler;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
@@ -274,6 +276,31 @@ public class PinotTaskManagerOnChangeTest {
 
     verify(_helixTaskResourceManager).setTaskExpireTimeMs(10000L);
     verify(_helixTaskResourceManager).setTerminalStateExpireTimeMs(20000L);
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testSchedulerCreatedOnceAtInit()
+      throws Exception {
+    ControllerConf conf = new ControllerConf();
+    conf.setProperty(ControllerConf.ControllerPeriodicTasksConf.PINOT_TASK_MANAGER_SCHEDULER_ENABLED, true);
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    when(resourceManager.getPropertyStore()).thenReturn(mock(ZkHelixPropertyStore.class));
+    PinotTaskManager manager = new PinotTaskManager(_helixTaskResourceManager, resourceManager,
+        mock(LeadControllerManager.class), conf, new ControllerMetrics(new NoopPinotMetricsRegistry()),
+        mock(TaskManagerStatusCache.class), mock(Executor.class), mock(PoolingHttpClientConnectionManager.class),
+        mock(ResourceUtilizationManager.class));
+    try {
+      // A plugin constructor can still fail after super() returns, before the controller owns the manager.
+      assertNull(manager.getScheduler());
+      manager.init();
+      Scheduler scheduler = manager.getScheduler();
+      assertTrue(scheduler.isStarted());
+      manager.init();
+      assertSame(manager.getScheduler(), scheduler);
+    } finally {
+      manager.stopScheduler();
+    }
   }
 
   @Test
