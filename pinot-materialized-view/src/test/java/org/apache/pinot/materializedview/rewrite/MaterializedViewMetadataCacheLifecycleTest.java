@@ -31,7 +31,13 @@ import org.apache.helix.zookeeper.zkclient.IZkChildListener;
 import org.apache.helix.zookeeper.zkclient.IZkDataListener;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadata;
+import org.apache.pinot.materializedview.metadata.MaterializedViewDefinitionMetadata.MaterializedViewSplitSpec;
 import org.apache.pinot.materializedview.metadata.MaterializedViewRuntimeMetadata;
+import org.apache.pinot.materializedview.metadata.PartitionFingerprint;
+import org.apache.pinot.materializedview.metadata.PartitionInfo;
+import org.apache.pinot.materializedview.metadata.PartitionState;
+import org.apache.pinot.materializedview.rewrite.strategy.ExactSubsumptionStrategy;
+import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.mockito.invocation.InvocationOnMock;
 import org.testng.annotations.Test;
 
@@ -63,6 +69,33 @@ public class MaterializedViewMetadataCacheLifecycleTest {
       ZKMetadataProvider.getPropertyStorePathForMaterializedViewRuntimePrefix();
   private static final String DEF_PATH = DEF_PARENT + "/" + MV_OFFLINE;
   private static final String RUNTIME_PATH = RUNTIME_PARENT + "/" + MV_OFFLINE;
+
+  @Test
+  public void testIntervalDefinitionWithLegacyWatermark() {
+    @SuppressWarnings("unchecked")
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
+    MaterializedViewDefinitionMetadata definition = new MaterializedViewDefinitionMetadata(MV_OFFLINE,
+        List.of("orders"), "SELECT ts FROM orders WHERE elapsedMs < INTERVAL '30' DAY", new HashMap<>(),
+        new MaterializedViewSplitSpec("ts", "1:MILLISECONDS:EPOCH", "ts", "1:MILLISECONDS:EPOCH", 86400000L));
+    PartitionInfo partition = PartitionInfo.forTesting(PartitionState.VALID, new PartitionFingerprint(1, 1L), 100L);
+    MaterializedViewRuntimeMetadata runtime =
+        new MaterializedViewRuntimeMetadata(MV_OFFLINE, 86400000L, Map.of(0L, partition));
+    stubPropertyStore(propertyStore, Map.of(DEF_PATH, definition.toZNRecord(), RUNTIME_PATH, runtime.toZNRecord()));
+    MaterializedViewMetadataCache cache = new MaterializedViewMetadataCache(propertyStore);
+    try {
+      MaterializedViewMetadataCache.MaterializedViewCacheEntry entry =
+          cache.getMaterializedViewEntriesForBaseTable("orders").get(0);
+      assertTrue(entry.getWatermarkMs() > 0);
+      assertTrue(entry.getPartitions().containsKey(0L));
+      MaterializedViewQueryRewriteEngine engine =
+          new MaterializedViewQueryRewriteEngine(cache, List.of(new ExactSubsumptionStrategy()));
+      assertNull(engine.tryRewrite(CalciteSqlParser.compileToPinotQuery(
+          "SELECT ts FROM orders WHERE elapsedMs < 2592000000"), "orders"));
+      assertNull(entry.getCompiledQuery());
+    } finally {
+      cache.close();
+    }
+  }
 
   @Test
   public void testBaseTableLifecycleRestoresMaterializedView() {

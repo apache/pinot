@@ -157,6 +157,10 @@ public class RequestUtilsTest {
   @DataProvider(name = "intervalMillisProvider")
   public Object[][] intervalMillisProvider() {
     return new Object[][]{
+        {"INTERVAL '306783378' WEEK", 306783378L * 604800000L},
+        {"INTERVAL '-306783378' WEEK", -306783378L * 604800000L},
+        {"INTERVAL '306783379' WEEK", 306783379L * 604800000L},
+        {"INTERVAL -'306783379' WEEK", -306783379L * 604800000L},
         {"INTERVAL '2' WEEK", 1_209_600_000L},
         {"INTERVAL '7' DAY", 604_800_000L},
         {"INTERVAL '5' HOUR", 18_000_000L},

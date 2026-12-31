@@ -362,7 +362,17 @@ public class RequestUtils {
   /// any other interval, e.g. 604800000 for `INTERVAL '7' DAY`.
   public static long getIntervalValue(SqlIntervalLiteral node) {
     try {
-      return node.getValueAs(Long.class);
+      long converted = node.getValueAs(Long.class);
+      // Keep Calcite's field and precision checks but avoid its int intermediate for days and months.
+      SqlIntervalLiteral.IntervalValue value = (SqlIntervalLiteral.IntervalValue) node.getValue();
+      switch (value.getIntervalQualifier().getStartUnit()) {
+        case WEEK:
+          return Math.multiplyExact(Long.parseLong(value.getIntervalLiteral().trim()), value.getSign() * 604_800_000L);
+        case QUARTER:
+          return Math.multiplyExact(Long.parseLong(value.getIntervalLiteral().trim()), value.getSign() * 3L);
+        default:
+          return converted;
+      }
     } catch (RuntimeException e) {
       // The SQL parser does not check the text of an interval, e.g. in INTERVAL '1 day' DAY
       throw new SqlCompilationException("Invalid interval literal: " + node, e);

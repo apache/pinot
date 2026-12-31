@@ -3710,6 +3710,21 @@ public class CalciteSqlCompilerTest {
     compileToPinotQuery("SELECT * FROM testTable WHERE column1 != null");
   }
 
+  @Test
+  public void testIntervalScalingAndConditionalCasts() {
+    String prefix = "SELECT ts FROM events WHERE elapsedMs = ";
+    for (String value : List.of("INTERVAL '1' DAY * 0.7", "0.7 * INTERVAL '1' DAY",
+        "INTERVAL '1' DAY * (0.1 + 0.6)", "INTERVAL '7' DAY / 10")) {
+      assertEquals(compileToPinotQuery(prefix + value),
+          compileToPinotQuery(prefix + "INTERVAL '16:48' HOUR TO MINUTE"));
+    }
+    for (String value : List.of("CASE WHEN true THEN INTERVAL '7' DAY ELSE INTERVAL '1' DAY END",
+        "COALESCE(NULL, INTERVAL '7' DAY)")) {
+      expectThrows(SqlCompilationException.class, () -> compileToExpression("CAST(" + value + " AS BIGINT)"));
+    }
+    compileToExpression("CAST(CASE WHEN active THEN ts + INTERVAL '7' DAY ELSE ts END AS BIGINT)");
+  }
+
   @DataProvider
   public Object[][] queriesWithInterval() {
     return new Object[][]{
@@ -3761,6 +3776,10 @@ public class CalciteSqlCompilerTest {
   @DataProvider
   public Object[][] monthArithmetic() {
     return new Object[][]{
+        {"ts + INTERVAL '715827882' QUARTER", "TIMESTAMPADD(MONTH, 2147483646, ts)"},
+        {"ts + INTERVAL '-715827882' QUARTER", "TIMESTAMPADD(MONTH, -2147483646, ts)"},
+        {"ts + INTERVAL '715827883' QUARTER", "TIMESTAMPADD(MONTH, 2147483649, ts)"},
+        {"ts + INTERVAL -'715827883' QUARTER", "TIMESTAMPADD(MONTH, -2147483649, ts)"},
         {"ts + INTERVAL '1' MONTH", "TIMESTAMPADD(MONTH, 1, ts)"},
         {"INTERVAL '1' MONTH + ts", "TIMESTAMPADD(MONTH, 1, ts)"},
         {"ts - INTERVAL '1' MONTH", "TIMESTAMPADD(MONTH, -1, ts)"},
@@ -3771,7 +3790,8 @@ public class CalciteSqlCompilerTest {
         {"ts - INTERVAL '1-2' YEAR TO MONTH", "TIMESTAMPADD(MONTH, -14, ts)"},
         {"MAX(ts) - INTERVAL '1' MONTH", "TIMESTAMPADD(MONTH, -1, MAX(ts))"},
         {"ts - INTERVAL '30' DAY - INTERVAL '1' MONTH", "TIMESTAMPADD(MONTH, -1, ts - 2592000000)"},
-        {"ts + INTERVAL '1' MONTH + INTERVAL '30' DAY", "TIMESTAMPADD(MONTH, 1, ts) + 2592000000"},
+        {"ts + INTERVAL '1' MONTH + INTERVAL '30' DAY",
+            "TIMESTAMPADD(MILLISECOND, 2592000000, TIMESTAMPADD(MONTH, 1, ts))"},
         {"ts + INTERVAL '1' MONTH + INTERVAL '1' YEAR", "TIMESTAMPADD(MONTH, 12, TIMESTAMPADD(MONTH, 1, ts))"}
     };
   }

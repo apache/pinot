@@ -41,6 +41,7 @@ import org.apache.pinot.core.query.aggregation.function.SumAggregationFunction;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
+import org.apache.pinot.sql.parsers.SqlCompilationException;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.*;
@@ -56,6 +57,8 @@ public class BrokerRequestToQueryContextConverterTest {
       QueryContext parent = QueryContextConverterUtils.getQueryContext(query, disableGroovy);
       parent.setEndTimeMs(12345L);
 
+      assertThrows(SqlCompilationException.class, () -> QueryContextConverterUtils.getSubqueryContext(
+          "SELECT IDSET(id) FROM events WHERE elapsedMs < INTERVAL '30' DAY", parent));
       QueryContext child = QueryContextConverterUtils.getSubqueryContext("SELECT idSet(col) FROM testTable", parent);
       assertEquals(child.isGroovyDisabled(), disableGroovy);
       assertEquals(child.getEndTimeMs(), parent.getEndTimeMs());

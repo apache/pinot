@@ -2721,7 +2721,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
     QueryThreadContext.checkTerminationAndSampleUsage("Partitioned subquery compilation");
     PinotQuery subquery;
     try {
-      subquery = CalciteSqlParser.compileToPinotQuery(sql.getStringValue());
+      subquery = CalciteSqlParser.compileWithoutIntervals(sql.getStringValue());
     } catch (RuntimeException e) {
       throw new BadQueryRequestException("Cannot compile partitioned subquery", e);
     }

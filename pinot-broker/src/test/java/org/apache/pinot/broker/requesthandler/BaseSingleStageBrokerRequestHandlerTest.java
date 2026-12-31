@@ -3130,6 +3130,11 @@ public class BaseSingleStageBrokerRequestHandlerTest {
         RequestUtils.getLiteralExpression("SELECT ID_SET(col) FROM tbl")));
     Assert.assertTrue(BaseSingleStageBrokerRequestHandler.extractLookupTableNames(query).isEmpty());
 
+    subquery.getFunctionCall().setOperands(List.of(column,
+        RequestUtils.getLiteralExpression("SELECT IDSET(id) FROM events WHERE elapsedMs < INTERVAL '30' DAY")));
+    expectThrows(BadQueryRequestException.class,
+        () -> BaseSingleStageBrokerRequestHandler.extractLookupTableNames(query));
+
     subquery.getFunctionCall().setOperands(List.of(column, column));
     expectThrows(BadQueryRequestException.class,
         () -> BaseSingleStageBrokerRequestHandler.extractLookupTableNames(query));

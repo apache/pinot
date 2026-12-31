@@ -19,6 +19,7 @@
 package org.apache.pinot.common.function.scalar;
 
 import com.google.common.base.Preconditions;
+import com.google.common.math.LongMath;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
@@ -1133,6 +1134,9 @@ public class DateTimeFunctions {
   @ScalarFunction(names = {"timestampAdd", "dateAdd"})
   public static long timestampAdd(String unit, long interval, long timestamp) {
     ISOChronology chronology = ISOChronology.getInstanceUTC();
+    if (unit.equalsIgnoreCase("MILLISECOND")) {
+      return LongMath.saturatedAdd(timestamp, interval);
+    }
     long millis = DateTimeUtils.getTimestampField(chronology, unit).add(timestamp, interval);
     // Joda-Time wraps around when months or quarters leave the LONG range. Without this, a month before Long.MIN_VALUE,
     // the value of a missing time when null handling is disabled, would be in the far future.
