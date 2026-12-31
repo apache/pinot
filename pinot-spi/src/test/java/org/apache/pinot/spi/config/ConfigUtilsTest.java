@@ -18,23 +18,43 @@
  */
 package org.apache.pinot.spi.config;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import org.apache.pinot.spi.config.table.IndexingConfig;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.stream.OffsetCriteria;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class ConfigUtilsTest {
+
+  @Test
+  public void testConversionFailureDoesNotIncludeResolvedConfigValues() {
+    String rejectedSecret = "resolved-secret-sentinel";
+    RuntimeException error = expectThrows(RuntimeException.class,
+        () -> ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(
+            Map.of("INVALID_NUMBER", rejectedSecret), new MalformedConfig()));
+    StringWriter stack = new StringWriter();
+    error.printStackTrace(new PrintWriter(stack));
+
+    assertNull(error.getCause());
+    assertFalse(stack.toString().contains(rejectedSecret), stack.toString());
+  }
 
   @Test
   public void testIndexing() {
@@ -42,6 +62,24 @@ public class ConfigUtilsTest {
         Map.of("LOAD_MODE", "MMAP", "AWS_ACCESS_KEY", "default_aws_access_key", "AWS_SECRET_KEY",
             "default_aws_secret_key");
     testIndexingWithConfig(environment);
+  }
+
+  private static final class MalformedConfig extends BaseJsonConfig {
+    private int _number;
+
+    @Override
+    public JsonNode toJsonNode() {
+      return JsonUtils.newObjectNode()
+          .put("number", "$" + "{INVALID_NUMBER}");
+    }
+
+    public int getNumber() {
+      return _number;
+    }
+
+    public void setNumber(int number) {
+      _number = number;
+    }
   }
 
   @Test
@@ -83,6 +121,33 @@ public class ConfigUtilsTest {
 
     assertEquals(resolvedConfig.getStreamConfigs().get("escaped"), "${file:fallback}");
     assertEquals(resolvedConfig.getStreamConfigs().get("unescaped"), "fallback");
+  }
+
+  @Test
+  public void testTemplateResolver() {
+    String key = "ConfigUtilsTest.templateResolver";
+    String template = "${" + key + ":fallback}";
+    Function<String, List<String>> resolver = ConfigUtils.newTemplateResolver();
+    try {
+      for (String literal : List.of("", "literal", "prefix" + template, template + "suffix", "$" + key)) {
+        assertEquals(resolver.apply(literal), List.of(literal));
+      }
+      assertEquals(resolver.apply("$" + template), List.of(template));
+
+      // Literals and escaped templates have not read the variables yet. The first template reads them once.
+      System.setProperty(key, "first");
+      assertEquals(resolver.apply(template), List.of("first", "fallback"));
+      System.setProperty(key, "second");
+      assertEquals(resolver.apply(template), List.of("first", "fallback"));
+      assertEquals(ConfigUtils.newTemplateResolver().apply(template), List.of("second", "fallback"));
+      assertEquals(ConfigUtils.newTemplateResolver().apply("${" + key + "}"), List.of("second"));
+    } finally {
+      System.clearProperty(key);
+    }
+    assertEquals(ConfigUtils.newTemplateResolver().apply(template), List.of("fallback"));
+    RuntimeException e = expectThrows(RuntimeException.class,
+        () -> ConfigUtils.newTemplateResolver().apply("${" + key + "}"));
+    assertEquals(e.getMessage(), "Missing environment Variable: " + key);
   }
 
   private void testIndexingWithConfig(Map<String, String> configOverride) {

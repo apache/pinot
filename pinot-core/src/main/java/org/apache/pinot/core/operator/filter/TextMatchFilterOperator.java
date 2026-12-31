@@ -41,8 +41,9 @@ import org.roaringbitmap.buffer.MutableRoaringBitmap;
 /// queries: WHERE TEXT_MATCH(column_name, query_string, options_string)
 ///
 /// A near-realtime index searches only the documents it held at its last refresh, so the documents added since are
-/// UNKNOWN to this filter: neither the predicate nor its negation matches them. The filter reads the number of
-/// searchable documents once, at construction, so that every view of it agrees on the same UNKNOWN documents.
+/// UNKNOWN to this filter: neither the predicate nor its negation matches them. The number of searchable documents is
+/// fixed at construction, so that every view of the filter agrees on the same UNKNOWN documents. Filters on the same
+/// index that are combined have to be given the same number, as the index can refresh between two reads of it.
 public class TextMatchFilterOperator extends BaseFilterOperator {
   private static final String EXPLAIN_NAME = "FILTER_TEXT_INDEX";
 
@@ -63,26 +64,31 @@ public class TextMatchFilterOperator extends BaseFilterOperator {
 
   public TextMatchFilterOperator(String column, TextIndexReader textIndexReader, TextMatchPredicate predicate,
       int numDocs, @Nullable QueryScopedCache queryScopedCache) {
+    this(column, textIndexReader, predicate, numDocs, getNumSearchableDocs(textIndexReader, numDocs), queryScopedCache);
+  }
+
+  /// Creates a filter that searches the first `numSearchableDocs` documents, a number read with
+  /// [#getNumSearchableDocs].
+  ///
+  /// @param column name of the column to query in a multi-column text index, `null` for a single-column index
+  public TextMatchFilterOperator(@Nullable String column, TextIndexReader textIndexReader, TextMatchPredicate predicate,
+      int numDocs, int numSearchableDocs, @Nullable QueryScopedCache queryScopedCache) {
     super(numDocs, false);
     _column = column;
     _textIndexReader = textIndexReader;
     _predicate = predicate;
     _queryScopedCache = queryScopedCache;
-    _numSearchableDocs = getSearchableDocCount(textIndexReader, numDocs);
+    _numSearchableDocs = numSearchableDocs;
   }
 
-  private static int getSearchableDocCount(TextIndexReader reader, int numDocs) {
-    int searchableDocCount = reader.getSearchableDocCount();
+  /// Returns the number of documents the given index searches at the time of the call, among the first `numDocs`.
+  public static int getNumSearchableDocs(TextIndexReader textIndexReader, int numDocs) {
+    int searchableDocCount = textIndexReader.getSearchableDocCount();
     return searchableDocCount >= 0 && searchableDocCount < numDocs ? searchableDocCount : numDocs;
   }
 
   public TextMatchFilterOperator(TextIndexReader textIndexReader, TextMatchPredicate predicate, int numDocs) {
     this(null, textIndexReader, predicate, numDocs, null);
-  }
-
-  public TextMatchFilterOperator(TextIndexReader textIndexReader, TextMatchPredicate predicate, int numDocs,
-      @Nullable QueryScopedCache queryScopedCache) {
-    this(null, textIndexReader, predicate, numDocs, queryScopedCache);
   }
 
   @Override

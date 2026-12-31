@@ -27,14 +27,11 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.MetricFieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.assertj.core.api.AbstractThrowableAssert;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// End-to-end compiler tests: SQL → CompiledDdl → Schema + TableConfig.
@@ -48,23 +45,23 @@ public class DdlCompilerTest {
   public void offlineMinimal() {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE events (id INT, name STRING) TABLE_TYPE = OFFLINE");
-    assertEquals(c.getTableConfig().getTableType(), TableType.OFFLINE);
+    assertThat(c.getTableConfig().getTableType()).isEqualTo(TableType.OFFLINE);
     // TableConfig auto-appends the type suffix; schema name retains the bare table name.
-    assertEquals(c.getTableConfig().getTableName(), "events_OFFLINE");
-    assertEquals(c.getSchema().getSchemaName(), "events");
-    assertEquals(c.getSchema().getDimensionNames().size(), 2);
+    assertThat(c.getTableConfig().getTableName()).isEqualTo("events_OFFLINE");
+    assertThat(c.getSchema().getSchemaName()).isEqualTo("events");
+    assertThat(c.getSchema().getDimensionNames()).hasSize(2);
     // Default replication is "1" from TableConfigBuilder.
-    assertEquals(c.getTableConfig().getValidationConfig().getReplication(), "1");
+    assertThat(c.getTableConfig().getValidationConfig().getReplication()).isEqualTo("1");
   }
 
   @Test
   public void databaseQualifiedNamePreservedInTableConfig() {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE analytics.events (id INT) TABLE_TYPE = OFFLINE");
-    assertEquals(c.getDatabaseName(), "analytics");
-    assertEquals(c.getTableConfig().getTableName(), "analytics.events_OFFLINE");
+    assertThat(c.getDatabaseName()).isEqualTo("analytics");
+    assertThat(c.getTableConfig().getTableName()).isEqualTo("analytics.events_OFFLINE");
     // Schema name is the bare raw name; database scoping is on the table side.
-    assertEquals(c.getSchema().getSchemaName(), "events");
+    assertThat(c.getSchema().getSchemaName()).isEqualTo("events");
   }
 
   @Test
@@ -77,32 +74,30 @@ public class DdlCompilerTest {
             + ") TABLE_TYPE = OFFLINE");
 
     Schema s = c.getSchema();
-    FieldSpec d1 = s.getFieldSpecFor("d1");
-    FieldSpec m1 = s.getFieldSpecFor("m1");
-    FieldSpec ts = s.getFieldSpecFor("ts");
-    assertTrue(d1 instanceof DimensionFieldSpec);
-    assertTrue(m1 instanceof MetricFieldSpec);
-    assertTrue(ts instanceof DateTimeFieldSpec);
-    // DateTimeFieldSpec normalizes the format string to "TIMESTAMP" when the column
-    // data type is TIMESTAMP, regardless of the user-supplied format. See
-    // DateTimeFieldSpec#setFormat — the format is implicit in the data type.
-    assertEquals(((DateTimeFieldSpec) ts).getFormat(), "TIMESTAMP");
-    assertEquals(((DateTimeFieldSpec) ts).getGranularity(), "1:MILLISECONDS");
+    assertThat(s.getFieldSpecFor("d1")).isInstanceOf(DimensionFieldSpec.class);
+    assertThat(s.getFieldSpecFor("m1")).isInstanceOf(MetricFieldSpec.class);
+    assertThat(s.getFieldSpecFor("ts")).isInstanceOfSatisfying(DateTimeFieldSpec.class, ts -> {
+      // DateTimeFieldSpec normalizes the format string to "TIMESTAMP" when the column
+      // data type is TIMESTAMP, regardless of the user-supplied format. See
+      // DateTimeFieldSpec#setFormat — the format is implicit in the data type.
+      assertThat(ts.getFormat()).isEqualTo("TIMESTAMP");
+      assertThat(ts.getGranularity()).isEqualTo("1:MILLISECONDS");
+    });
   }
 
   @Test
   public void unspecifiedRoleDefaultsToDimension() {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE t (id INT, name STRING) TABLE_TYPE = OFFLINE");
-    assertTrue(c.getSchema().getFieldSpecFor("id") instanceof DimensionFieldSpec);
-    assertTrue(c.getSchema().getFieldSpecFor("name") instanceof DimensionFieldSpec);
+    assertThat(c.getSchema().getFieldSpecFor("id")).isInstanceOf(DimensionFieldSpec.class);
+    assertThat(c.getSchema().getFieldSpecFor("name")).isInstanceOf(DimensionFieldSpec.class);
   }
 
   @Test
   public void notNullSetsFieldSpecFlag() {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE t (id INT NOT NULL) TABLE_TYPE = OFFLINE");
-    assertTrue(c.getSchema().getFieldSpecFor("id").isNotNull());
+    assertThat(c.getSchema().getFieldSpecFor("id").isNotNull()).isTrue();
   }
 
   @Test
@@ -122,17 +117,17 @@ public class DdlCompilerTest {
             + "  c_ts TIMESTAMP"
             + ") TABLE_TYPE = OFFLINE");
     Schema s = c.getSchema();
-    assertEquals(s.getFieldSpecFor("c_int").getDataType(), DataType.INT);
-    assertEquals(s.getFieldSpecFor("c_bigint").getDataType(), DataType.LONG);
-    assertEquals(s.getFieldSpecFor("c_long").getDataType(), DataType.LONG);
-    assertEquals(s.getFieldSpecFor("c_float").getDataType(), DataType.FLOAT);
-    assertEquals(s.getFieldSpecFor("c_double").getDataType(), DataType.DOUBLE);
-    assertEquals(s.getFieldSpecFor("c_decimal").getDataType(), DataType.BIG_DECIMAL);
-    assertEquals(s.getFieldSpecFor("c_bool").getDataType(), DataType.BOOLEAN);
-    assertEquals(s.getFieldSpecFor("c_str").getDataType(), DataType.STRING);
-    assertEquals(s.getFieldSpecFor("c_var").getDataType(), DataType.STRING);
-    assertEquals(s.getFieldSpecFor("c_bin").getDataType(), DataType.BYTES);
-    assertEquals(s.getFieldSpecFor("c_ts").getDataType(), DataType.TIMESTAMP);
+    assertThat(s.getFieldSpecFor("c_int").getDataType()).isEqualTo(DataType.INT);
+    assertThat(s.getFieldSpecFor("c_bigint").getDataType()).isEqualTo(DataType.LONG);
+    assertThat(s.getFieldSpecFor("c_long").getDataType()).isEqualTo(DataType.LONG);
+    assertThat(s.getFieldSpecFor("c_float").getDataType()).isEqualTo(DataType.FLOAT);
+    assertThat(s.getFieldSpecFor("c_double").getDataType()).isEqualTo(DataType.DOUBLE);
+    assertThat(s.getFieldSpecFor("c_decimal").getDataType()).isEqualTo(DataType.BIG_DECIMAL);
+    assertThat(s.getFieldSpecFor("c_bool").getDataType()).isEqualTo(DataType.BOOLEAN);
+    assertThat(s.getFieldSpecFor("c_str").getDataType()).isEqualTo(DataType.STRING);
+    assertThat(s.getFieldSpecFor("c_var").getDataType()).isEqualTo(DataType.STRING);
+    assertThat(s.getFieldSpecFor("c_bin").getDataType()).isEqualTo(DataType.BYTES);
+    assertThat(s.getFieldSpecFor("c_ts").getDataType()).isEqualTo(DataType.TIMESTAMP);
   }
 
   // -------------------------------------------------------------------------------------------
@@ -154,13 +149,13 @@ public class DdlCompilerTest {
             + "  'sortedColumn' = 'ts'"
             + ")");
     TableConfig cfg = c.getTableConfig();
-    assertEquals(cfg.getValidationConfig().getReplication(), "3");
-    assertEquals(cfg.getValidationConfig().getRetentionTimeUnit(), "DAYS");
-    assertEquals(cfg.getValidationConfig().getRetentionTimeValue(), "30");
-    assertEquals(cfg.getValidationConfig().getTimeColumnName(), "ts");
-    assertEquals(cfg.getTenantConfig().getBroker(), "tenantA");
-    assertEquals(cfg.getTenantConfig().getServer(), "tenantB");
-    assertEquals(cfg.getIndexingConfig().getSortedColumn().get(0), "ts");
+    assertThat(cfg.getValidationConfig().getReplication()).isEqualTo("3");
+    assertThat(cfg.getValidationConfig().getRetentionTimeUnit()).isEqualTo("DAYS");
+    assertThat(cfg.getValidationConfig().getRetentionTimeValue()).isEqualTo("30");
+    assertThat(cfg.getValidationConfig().getTimeColumnName()).isEqualTo("ts");
+    assertThat(cfg.getTenantConfig().getBroker()).isEqualTo("tenantA");
+    assertThat(cfg.getTenantConfig().getServer()).isEqualTo("tenantB");
+    assertThat(cfg.getIndexingConfig().getSortedColumn()).first().isEqualTo("ts");
   }
 
   @Test
@@ -176,21 +171,21 @@ public class DdlCompilerTest {
             + "  'realtime.segment.flush.threshold.rows' = '500000'"
             + ")");
     Map<String, String> stream = c.getTableConfig().getIndexingConfig().getStreamConfigs();
-    assertNotNull(stream);
     // "streamType", "stream.*", and "realtime.*" route to streamConfigs because that is where
     // Pinot actually reads them; routing elsewhere would make them silently inert.
-    assertEquals(stream.get("streamType"), "kafka");
-    assertFalse(stream.containsKey("streamtype"));
-    assertEquals(stream.get("stream.kafka.topic.name"), "orders");
-    assertEquals(stream.get("stream.kafka.consumer.factory.class.name"), "KafkaConsumerFactory");
-    assertEquals(stream.get("realtime.segment.flush.threshold.rows"), "500000");
+    assertThat(stream)
+        .containsEntry("streamType", "kafka")
+        .doesNotContainKey("streamtype")
+        .containsEntry("stream.kafka.topic.name", "orders")
+        .containsEntry("stream.kafka.consumer.factory.class.name", "KafkaConsumerFactory")
+        .containsEntry("realtime.segment.flush.threshold.rows", "500000");
   }
 
   @Test
   public void realtimePropertyOnOfflineTableRejected() {
-    expectThrows(DdlCompilationException.class, () -> compileCreate(
+    assertCreateRejected(
         "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ("
-            + "  'realtime.segment.flush.threshold.rows' = '500000')"));
+            + "  'realtime.segment.flush.threshold.rows' = '500000')");
   }
 
   @Test
@@ -201,7 +196,7 @@ public class DdlCompilerTest {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE t (s STRING DEFAULT 'unknown') TABLE_TYPE = OFFLINE");
     Object defaultValue = c.getSchema().getFieldSpecFor("s").getDefaultNullValue();
-    assertEquals(defaultValue, "unknown");
+    assertThat(defaultValue).isEqualTo("unknown");
   }
 
   /// TABLE_TYPE parsing is case-insensitive (parseTableType uses equalsIgnoreCase), but the
@@ -212,11 +207,11 @@ public class DdlCompilerTest {
   public void lowercaseTableTypeAcceptedAndCanonicalized() {
     CompiledCreateTable lowerCase = compileCreate(
         "CREATE TABLE t (id INT) TABLE_TYPE = offline");
-    assertEquals(lowerCase.getTableConfig().getTableType(), TableType.OFFLINE);
+    assertThat(lowerCase.getTableConfig().getTableType()).isEqualTo(TableType.OFFLINE);
 
     CompiledCreateTable mixedCase = compileCreate(
         "CREATE TABLE t (id INT) TABLE_TYPE = ReAlTiMe");
-    assertEquals(mixedCase.getTableConfig().getTableType(), TableType.REALTIME);
+    assertThat(mixedCase.getTableConfig().getTableType()).isEqualTo(TableType.REALTIME);
   }
 
   /// DEFAULT literals must be compatible with the column's declared data type. Non-numeric
@@ -224,12 +219,8 @@ public class DdlCompilerTest {
   /// than failing at first ingestion with a downstream-layer error.
   @Test
   public void defaultLiteralWrongTypeRejected() {
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT DEFAULT 'abc') TABLE_TYPE = OFFLINE"));
-    assertTrue(ex.getMessage() != null && ex.getMessage().contains("'abc'"),
-        "expected error to name the offending literal, got: " + ex.getMessage());
-    assertTrue(ex.getMessage().contains("id"),
-        "expected error to name the column, got: " + ex.getMessage());
+    assertCreateRejected("CREATE TABLE t (id INT DEFAULT 'abc') TABLE_TYPE = OFFLINE")
+        .hasMessageContainingAll("'abc'", "id");
   }
 
   /// SMALLINT and TINYINT are explicitly rejected to keep the type contract narrow: silently
@@ -237,14 +228,10 @@ public class DdlCompilerTest {
   /// INT8/INT16. Rejection at the boundary is reversible; silent promotion is not.
   @Test
   public void smallintTinyintRejectedExplicitly() {
-    DdlCompilationException ex1 = expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id SMALLINT) TABLE_TYPE = OFFLINE"));
-    assertTrue(ex1.getMessage() != null && ex1.getMessage().contains("SMALLINT"),
-        "expected error to name SMALLINT, got: " + ex1.getMessage());
-    DdlCompilationException ex2 = expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id TINYINT) TABLE_TYPE = OFFLINE"));
-    assertTrue(ex2.getMessage() != null && ex2.getMessage().contains("TINYINT"),
-        "expected error to name TINYINT, got: " + ex2.getMessage());
+    assertCreateRejected("CREATE TABLE t (id SMALLINT) TABLE_TYPE = OFFLINE")
+        .hasMessageContaining("SMALLINT");
+    assertCreateRejected("CREATE TABLE t (id TINYINT) TABLE_TYPE = OFFLINE")
+        .hasMessageContaining("TINYINT");
   }
 
   /// DEFAULT NULL is semantically meaningless for Pinot's "default null value" concept (the
@@ -253,10 +240,8 @@ public class DdlCompilerTest {
   /// clear error and corrects their DDL.
   @Test
   public void defaultNullRejectedExplicitly() {
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT DEFAULT NULL) TABLE_TYPE = OFFLINE"));
-    assertTrue(ex.getMessage() != null && ex.getMessage().contains("DEFAULT NULL"),
-        "expected error to name DEFAULT NULL, got: " + ex.getMessage());
+    assertCreateRejected("CREATE TABLE t (id INT DEFAULT NULL) TABLE_TYPE = OFFLINE")
+        .hasMessageContaining("DEFAULT NULL");
   }
 
   @Test
@@ -266,7 +251,7 @@ public class DdlCompilerTest {
     Object defaultValue = c.getSchema().getFieldSpecFor("m").getDefaultNullValue();
     // FieldSpec coerces the string into the column's data type; the resulting value should be
     // numerically zero however it is represented.
-    assertEquals(((Number) defaultValue).doubleValue(), 0.0);
+    assertThat(((Number) defaultValue).doubleValue()).isEqualTo(0.0);
   }
 
   @Test
@@ -278,10 +263,11 @@ public class DdlCompilerTest {
             + "  'task.SegmentRefreshTask.tableMaxNumTasks' = '5'"
             + ")");
     Map<String, Map<String, String>> tasks = c.getTableConfig().getTaskConfig().getTaskTypeConfigsMap();
-    assertEquals(tasks.size(), 2);
-    assertEquals(tasks.get("RealtimeToOfflineSegmentsTask").get("bucketTimePeriod"), "1d");
-    assertEquals(tasks.get("RealtimeToOfflineSegmentsTask").get("maxNumRecordsPerSegment"), "5000000");
-    assertEquals(tasks.get("SegmentRefreshTask").get("tableMaxNumTasks"), "5");
+    assertThat(tasks).containsOnlyKeys("RealtimeToOfflineSegmentsTask", "SegmentRefreshTask");
+    assertThat(tasks.get("RealtimeToOfflineSegmentsTask"))
+        .containsEntry("bucketTimePeriod", "1d")
+        .containsEntry("maxNumRecordsPerSegment", "5000000");
+    assertThat(tasks.get("SegmentRefreshTask")).containsEntry("tableMaxNumTasks", "5");
   }
 
   @Test
@@ -291,10 +277,9 @@ public class DdlCompilerTest {
             + "  'mySpecialKey' = 'someValue',"
             + "  'org.example.flag' = 'true'"
             + ")");
-    Map<String, String> custom = c.getTableConfig().getCustomConfig().getCustomConfigs();
-    assertNotNull(custom);
-    assertEquals(custom.get("mySpecialKey"), "someValue");
-    assertEquals(custom.get("org.example.flag"), "true");
+    assertThat(c.getTableConfig().getCustomConfig().getCustomConfigs())
+        .containsEntry("mySpecialKey", "someValue")
+        .containsEntry("org.example.flag", "true");
   }
 
   /// `isMaterializedView` is identity (decides which CREATE statement to use), not a
@@ -306,14 +291,11 @@ public class DdlCompilerTest {
   /// `TableConfig#isMaterializedView` flag introduced in PR #18564.
   @Test
   public void isMaterializedViewPropertyRejectedOnCreateTable() {
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class, () -> compileCreate(
+    assertCreateRejected(
         "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ("
             + "  'isMaterializedView' = 'true'"
-            + ")"));
-    assertTrue(ex.getMessage() != null && ex.getMessage().contains("isMaterializedView"),
-        "expected error to name the offending property, got: " + ex.getMessage());
-    assertTrue(ex.getMessage().contains("CREATE MATERIALIZED VIEW"),
-        "expected error to point at the dedicated MV DDL form, got: " + ex.getMessage());
+            + ")")
+        .hasMessageContainingAll("isMaterializedView", "CREATE MATERIALIZED VIEW");
   }
 
   /// Case-insensitive variant of the above — the property routing is case-insensitive
@@ -322,12 +304,11 @@ public class DdlCompilerTest {
   /// through the same handler but be matched at the switch level via `lowerKey`).
   @Test
   public void isMaterializedViewPropertyRejectedCaseInsensitive() {
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class, () -> compileCreate(
+    assertCreateRejected(
         "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ("
             + "  'ISMATERIALIZEDVIEW' = 'false'"
-            + ")"));
-    assertTrue(ex.getMessage() != null && ex.getMessage().contains("isMaterializedView"),
-        "expected error to canonicalise the key in its message, got: " + ex.getMessage());
+            + ")")
+        .hasMessageContaining("isMaterializedView");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -336,94 +317,87 @@ public class DdlCompilerTest {
 
   @Test
   public void timeColumnMustReferenceDatetimeField() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('timeColumnName' = 'id')"));
-    assertTrue(e.getMessage().contains("DATETIME"), e.getMessage());
+    assertCreateRejected("CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('timeColumnName' = 'id')")
+        .hasMessageContaining("DATETIME");
   }
 
   @Test
   public void timeColumnMustExist() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('timeColumnName' = 'missing')"));
-    assertTrue(e.getMessage().contains("missing"), e.getMessage());
+    assertCreateRejected("CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('timeColumnName' = 'missing')")
+        .hasMessageContaining("missing");
   }
 
   @Test
   public void duplicateColumnRejected() {
-    expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT, ID STRING) TABLE_TYPE = OFFLINE"));
+    assertCreateRejected("CREATE TABLE t (id INT, ID STRING) TABLE_TYPE = OFFLINE");
   }
 
   @Test
   public void duplicatePropertyRejected() {
-    expectThrows(DdlCompilationException.class, () -> compileCreate(
+    assertCreateRejected(
         "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ("
-            + "  'replication' = '3', 'replication' = '4')"));
+            + "  'replication' = '3', 'replication' = '4')");
   }
 
   @Test
   public void queryOptionsRejected() {
-    DdlCompilationException setOption = expectThrows(DdlCompilationException.class, () -> DdlCompiler.compile(
-        "SET timeoutMs = '1'; CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE"));
-    assertTrue(setOption.getMessage().contains("query options"), setOption.getMessage());
+    assertThatThrownBy(() -> DdlCompiler.compile(
+        "SET timeoutMs = '1'; CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE"))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining("query options");
 
-    DdlCompilationException legacyOption = expectThrows(DdlCompilationException.class, () -> DdlCompiler.compile(
-        "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE OPTION(timeoutMs = '1')"));
-    assertTrue(legacyOption.getMessage().contains("query options"), legacyOption.getMessage());
+    assertThatThrownBy(() -> DdlCompiler.compile(
+        "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE OPTION(timeoutMs = '1')"))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageContaining("query options");
   }
 
   @Test
   public void metricRoleRequiresMetricCompatibleType() {
-    DdlCompilationException e = expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (s STRING METRIC) TABLE_TYPE = OFFLINE"));
-    assertTrue(e.getMessage().contains("metric-compatible"), e.getMessage());
+    assertCreateRejected("CREATE TABLE t (s STRING METRIC) TABLE_TYPE = OFFLINE")
+        .hasMessageContaining("metric-compatible");
   }
 
   @Test
   public void bytesMetricRoleIsAccepted() {
     CompiledCreateTable c = compileCreate("CREATE TABLE t (digest BYTES METRIC) TABLE_TYPE = OFFLINE");
-    assertTrue(c.getSchema().getFieldSpecFor("digest") instanceof MetricFieldSpec);
-    assertEquals(c.getSchema().getFieldSpecFor("digest").getDataType(), DataType.BYTES);
+    assertThat(c.getSchema().getFieldSpecFor("digest"))
+        .isInstanceOf(MetricFieldSpec.class)
+        .returns(DataType.BYTES, FieldSpec::getDataType);
   }
 
   @Test
   public void reservedTableTypePropertyRejected() {
-    expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('tableType' = 'OFFLINE')"));
+    assertCreateRejected("CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('tableType' = 'OFFLINE')");
   }
 
   @Test
   public void streamPropertyOnOfflineTableRejected() {
-    expectThrows(DdlCompilationException.class, () -> compileCreate(
+    assertCreateRejected(
         "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ("
-            + "  'stream.kafka.topic.name' = 'orders')"));
+            + "  'stream.kafka.topic.name' = 'orders')");
   }
 
   @Test
   public void streamTypePropertyOnOfflineTableRejected() {
-    expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('streamType' = 'kafka')"));
+    assertCreateRejected("CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('streamType' = 'kafka')");
   }
 
   @Test
   public void invalidTaskPropertyShapeRejected() {
-    expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('task.foo' = 'bar')"));
+    assertCreateRejected("CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('task.foo' = 'bar')");
   }
 
   @Test
   public void replicationMustBeInteger() {
-    expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('replication' = 'abc')"));
+    assertCreateRejected("CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE PROPERTIES ('replication' = 'abc')");
   }
 
   @Test
   public void realtimeWithoutTimeColumnEmitsWarning() {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE t (id INT) TABLE_TYPE = REALTIME");
-    assertFalse(c.getWarnings().isEmpty());
-    assertTrue(c.getWarnings().stream().anyMatch(w -> w.contains("timeColumnName")),
-        "Expected timeColumnName warning, got: " + c.getWarnings());
+    assertThat(c.getWarnings()).anyMatch(w -> w.contains("timeColumnName"), "mentions timeColumnName");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -433,21 +407,21 @@ public class DdlCompilerTest {
   @Test
   public void compileDropMinimal() {
     CompiledDdl c = DdlCompiler.compile("DROP TABLE events");
-    assertEquals(c.getOperation(), DdlOperation.DROP_TABLE);
+    assertThat(c.getOperation()).isEqualTo(DdlOperation.DROP_TABLE);
     CompiledDropTable d = (CompiledDropTable) c;
-    assertEquals(d.getRawTableName(), "events");
-    assertFalse(d.isIfExists());
-    assertNull(d.getTableType());
+    assertThat(d.getRawTableName()).isEqualTo("events");
+    assertThat(d.isIfExists()).isFalse();
+    assertThat(d.getTableType()).isNull();
   }
 
   @Test
   public void compileDropIfExistsWithType() {
     CompiledDropTable d = (CompiledDropTable) DdlCompiler.compile(
         "DROP TABLE IF EXISTS analytics.events TYPE OFFLINE");
-    assertEquals(d.getDatabaseName(), "analytics");
-    assertEquals(d.getRawTableName(), "events");
-    assertTrue(d.isIfExists());
-    assertEquals(d.getTableType(), TableType.OFFLINE);
+    assertThat(d.getDatabaseName()).isEqualTo("analytics");
+    assertThat(d.getRawTableName()).isEqualTo("events");
+    assertThat(d.isIfExists()).isTrue();
+    assertThat(d.getTableType()).isEqualTo(TableType.OFFLINE);
   }
 
   // -------------------------------------------------------------------------------------------
@@ -458,31 +432,26 @@ public class DdlCompilerTest {
   public void primaryKeyClauseSetsSchemaField() {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE upsertTbl (id INT, val STRING) PRIMARY KEY (id) TABLE_TYPE = REALTIME");
-    assertNotNull(c.getSchema().getPrimaryKeyColumns());
-    assertEquals(c.getSchema().getPrimaryKeyColumns().size(), 1);
-    assertEquals(c.getSchema().getPrimaryKeyColumns().get(0), "id");
+    assertThat(c.getSchema().getPrimaryKeyColumns()).containsExactly("id");
   }
 
   @Test
   public void compositePrimaryKeyPreservesOrder() {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE t (a INT, b STRING, c LONG) PRIMARY KEY (b, a) TABLE_TYPE = OFFLINE");
-    assertEquals(c.getSchema().getPrimaryKeyColumns().size(), 2);
-    assertEquals(c.getSchema().getPrimaryKeyColumns().get(0), "b");
-    assertEquals(c.getSchema().getPrimaryKeyColumns().get(1), "a");
+    assertThat(c.getSchema().getPrimaryKeyColumns()).containsExactly("b", "a");
   }
 
   @Test
   public void noPrimaryKeyClauseLeavesPrimaryKeyColumnsNull() {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE t (id INT) TABLE_TYPE = OFFLINE");
-    assertNull(c.getSchema().getPrimaryKeyColumns());
+    assertThat(c.getSchema().getPrimaryKeyColumns()).isNull();
   }
 
   @Test
   public void primaryKeyReferencingUnknownColumnThrows() {
-    expectThrows(DdlCompilationException.class, () -> compileCreate(
-        "CREATE TABLE t (id INT) PRIMARY KEY (nonexistent) TABLE_TYPE = OFFLINE"));
+    assertCreateRejected("CREATE TABLE t (id INT) PRIMARY KEY (nonexistent) TABLE_TYPE = OFFLINE");
   }
 
   @Test
@@ -490,7 +459,7 @@ public class DdlCompilerTest {
     CompiledCreateTable c = compileCreate(
         "CREATE TABLE t (id INT) TABLE_TYPE = REALTIME PROPERTIES ("
             + "  'replicasPerPartition' = '3')");
-    assertEquals(c.getTableConfig().getValidationConfig().getReplicasPerPartition(), "3");
+    assertThat(c.getTableConfig().getValidationConfig().getReplicasPerPartition()).isEqualTo("3");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -500,13 +469,13 @@ public class DdlCompilerTest {
   @Test
   public void compileShowDefault() {
     CompiledShowTables s = (CompiledShowTables) DdlCompiler.compile("SHOW TABLES");
-    assertNull(s.getDatabaseName());
+    assertThat(s.getDatabaseName()).isNull();
   }
 
   @Test
   public void compileShowFromDatabase() {
     CompiledShowTables s = (CompiledShowTables) DdlCompiler.compile("SHOW TABLES FROM analytics");
-    assertEquals(s.getDatabaseName(), "analytics");
+    assertThat(s.getDatabaseName()).isEqualTo("analytics");
   }
 
   // -------------------------------------------------------------------------------------------
@@ -522,18 +491,19 @@ public class DdlCompilerTest {
   public void compileShowMaterializedViewsDefault() {
     CompiledShowMaterializedViews s = (CompiledShowMaterializedViews) DdlCompiler.compile(
         "SHOW MATERIALIZED VIEWS");
-    assertNull(s.getDatabaseName(),
-        "Database must remain null when omitted so the controller falls back to the Database "
-            + "header rather than substituting a default at compile time.");
-    assertEquals(s.getOperation(), DdlOperation.SHOW_MATERIALIZED_VIEWS);
+    assertThat(s.getDatabaseName())
+        .as("Database must remain null when omitted so the controller falls back to the Database "
+            + "header rather than substituting a default at compile time.")
+        .isNull();
+    assertThat(s.getOperation()).isEqualTo(DdlOperation.SHOW_MATERIALIZED_VIEWS);
   }
 
   @Test
   public void compileShowMaterializedViewsFromDatabase() {
     CompiledShowMaterializedViews s = (CompiledShowMaterializedViews) DdlCompiler.compile(
         "SHOW MATERIALIZED VIEWS FROM analytics");
-    assertEquals(s.getDatabaseName(), "analytics");
-    assertEquals(s.getOperation(), DdlOperation.SHOW_MATERIALIZED_VIEWS);
+    assertThat(s.getDatabaseName()).isEqualTo("analytics");
+    assertThat(s.getOperation()).isEqualTo(DdlOperation.SHOW_MATERIALIZED_VIEWS);
   }
 
   // -------------------------------------------------------------------------------------------
@@ -543,24 +513,26 @@ public class DdlCompilerTest {
   @Test
   public void decimalWithPrecisionScaleEmitsWarning() {
     CompiledCreateTable c = compileCreate("CREATE TABLE t (price DECIMAL(10,2)) TABLE_TYPE = OFFLINE");
-    assertTrue(c.getWarnings().stream().anyMatch(w -> w.contains("DECIMAL")),
-        "Expected DECIMAL precision warning, got: " + c.getWarnings());
+    assertThat(c.getWarnings()).anyMatch(w -> w.contains("DECIMAL"), "mentions DECIMAL");
   }
 
   @Test
   public void decimalWithoutPrecisionEmitsNoWarning() {
     CompiledCreateTable c = compileCreate("CREATE TABLE t (price DECIMAL) TABLE_TYPE = OFFLINE");
-    assertTrue(c.getWarnings().stream().noneMatch(w -> w.contains("DECIMAL")),
-        "Unexpected DECIMAL warning for bare DECIMAL: " + c.getWarnings());
+    assertThat(c.getWarnings()).noneMatch(w -> w.contains("DECIMAL"));
   }
 
   // -------------------------------------------------------------------------------------------
   // Helpers
   // -------------------------------------------------------------------------------------------
 
+  private static AbstractThrowableAssert<?, ?> assertCreateRejected(String sql) {
+    return assertThatThrownBy(() -> compileCreate(sql)).isInstanceOf(DdlCompilationException.class);
+  }
+
   private static CompiledCreateTable compileCreate(String sql) {
     CompiledDdl c = DdlCompiler.compile(sql);
-    assertEquals(c.getOperation(), DdlOperation.CREATE_TABLE);
+    assertThat(c.getOperation()).isEqualTo(DdlOperation.CREATE_TABLE);
     return (CompiledCreateTable) c;
   }
 }

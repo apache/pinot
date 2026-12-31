@@ -20,9 +20,8 @@ package org.apache.pinot.sql.ddl.compile;
 
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// End-to-end DDL-compiler tests for the inferred-column path of `CREATE MATERIALIZED
@@ -48,16 +47,15 @@ public class DdlCompilerMaterializedViewInferenceTest {
 
   @Test
   public void missingTableCacheProducesActionableError() {
-    DdlCompilationException ex = expectThrows(DdlCompilationException.class,
-        () -> compileMv(
-            "CREATE MATERIALIZED VIEW mv"
-                + " REFRESH EVERY 1 DAY"
-                + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
-                + " AS SELECT ts FROM src", DdlCompileContext.STATELESS));
     // The inferer's "no TableCache" path produces a guidance message that points users at
     // either the TableCache wiring (controller bug) or the explicit column list (user bug).
-    assertTrue(ex.getMessage().contains("TableCache")
-        || ex.getMessage().contains("explicit column list"), ex.getMessage());
+    assertThatThrownBy(() -> compileMv(
+        "CREATE MATERIALIZED VIEW mv"
+            + " REFRESH EVERY 1 DAY"
+            + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
+            + " AS SELECT ts FROM src", DdlCompileContext.STATELESS))
+        .isInstanceOf(DdlCompilationException.class)
+        .hasMessageFindingMatch("TableCache|explicit column list");
   }
 
   // --------------------------------------------------------------------------------------------
@@ -77,7 +75,7 @@ public class DdlCompilerMaterializedViewInferenceTest {
             + " REFRESH EVERY 1 DAY"
             + " PROPERTIES ('timeColumnName' = 'ts', 'bucketTimePeriod' = '1d')"
             + " AS SELECT ts, carrier FROM src", DdlCompileContext.STATELESS);
-    assertEquals(c.getSchema().size(), 2);
+    assertThat(c.getSchema().size()).isEqualTo(2);
   }
 
   // --------------------------------------------------------------------------------------------
@@ -86,7 +84,7 @@ public class DdlCompilerMaterializedViewInferenceTest {
 
   private static CompiledCreateMaterializedView compileMv(String sql, DdlCompileContext ctx) {
     CompiledDdl c = DdlCompiler.compile(sql, ctx);
-    assertEquals(c.getOperation(), DdlOperation.CREATE_MATERIALIZED_VIEW);
+    assertThat(c.getOperation()).isEqualTo(DdlOperation.CREATE_MATERIALIZED_VIEW);
     return (CompiledCreateMaterializedView) c;
   }
 }

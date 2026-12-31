@@ -80,7 +80,23 @@ public class SingleTableExecutionInfoTest {
 
     // Acquired segment data managers list still tracks the duo once (one reference to release)
     assertEquals(info.getSegmentDataManagers().size(), 2);
+    // The duo holds two copies of one segment, so it counts once
     assertEquals(info.getNumSegmentsAcquired(), 2);
+  }
+
+  /// A data manager that stands for several segments counts all of them, not once.
+  @Test
+  public void testGetNumSegmentsAcquiredCountsSegmentsOfEachManager()
+      throws TableNotFoundException {
+    SegmentDataManager single = mockImmutableSegmentDataManager("seg00");
+    SegmentDataManager multi = mockImmutableSegmentDataManager("multi");
+    when(multi.getNumReportableSegments()).thenReturn(5);
+    InstanceDataManager instanceDataManager = mockInstanceDataManager(List.of(single, multi), false);
+
+    SingleTableExecutionInfo info = SingleTableExecutionInfo.create(instanceDataManager, TABLE_NAME_WITH_TYPE,
+        List.of("seg00", "multi"), null, mock(QueryContext.class));
+
+    assertEquals(info.getNumSegmentsAcquired(), 6);
   }
 
   /// When a [DuoSegmentDataManager]'s secondary segment has been released (refCount=0),
@@ -172,6 +188,7 @@ public class SingleTableExecutionInfoTest {
     when(sdm.getSegmentName()).thenReturn(segmentName);
     when(sdm.getSegment()).thenReturn(segment);
     when(sdm.getReferenceCount()).thenReturn(1);
+    when(sdm.getNumReportableSegments()).thenReturn(1);
     return sdm;
   }
 
@@ -181,6 +198,7 @@ public class SingleTableExecutionInfoTest {
     when(sdm.getSegmentName()).thenReturn(segmentName);
     when(sdm.getSegment()).thenReturn(segment);
     when(sdm.getReferenceCount()).thenReturn(1);
+    when(sdm.getNumReportableSegments()).thenReturn(1);
     return sdm;
   }
 }

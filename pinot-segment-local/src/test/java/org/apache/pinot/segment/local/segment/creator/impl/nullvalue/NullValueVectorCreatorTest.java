@@ -20,48 +20,74 @@ package org.apache.pinot.segment.local.segment.creator.impl.nullvalue;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.roaringbitmap.RoaringBitmap;
-import org.testng.Assert;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.BeforeClass;
+import org.testng.annotations.AfterMethod;
+import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
 
 
 public class NullValueVectorCreatorTest {
-  private static final File TEMP_DIR = new File(FileUtils.getTempDirectory(), "NullValueVectorCreatorTest");
   private static final String COLUMN_NAME = "test";
   private static final String NULL_VALUE_FILE = "test.bitmap.nullvalue";
+  private File _tempDir;
+  private NullValueVectorCreator _creator;
 
-  @BeforeClass
+  @BeforeMethod
   public void setUp()
-      throws Exception {
-    if (TEMP_DIR.exists()) {
-      FileUtils.deleteQuietly(TEMP_DIR);
-    }
-    TEMP_DIR.mkdir();
+      throws IOException {
+    _tempDir = Files.createTempDirectory("NullValueVectorCreatorTest").toFile();
+    _creator = new NullValueVectorCreator(_tempDir, COLUMN_NAME);
   }
 
   @Test
   public void testNullValueVectorCreation()
       throws IOException {
-    NullValueVectorCreator creator = new NullValueVectorCreator(TEMP_DIR, COLUMN_NAME);
     for (int i = 0; i < 100; i++) {
-      creator.setNull(i);
+      _creator.setNull(i);
     }
-    RoaringBitmap nullBitmap = creator.getNullBitmap();
+    RoaringBitmap nullBitmap = _creator.getNullBitmap();
     for (int i = 0; i < 100; i++) {
-      Assert.assertTrue(nullBitmap.contains(i));
+      assertTrue(nullBitmap.contains(i));
     }
-    creator.seal();
+    _creator.seal();
 
-    Assert.assertEquals(TEMP_DIR.list().length, 1);
-    Assert.assertEquals(NULL_VALUE_FILE, TEMP_DIR.list()[0]);
+    assertEquals(_tempDir.list(), new String[]{NULL_VALUE_FILE});
   }
 
-  @AfterClass
+  @Test
+  public void testSealWithScatteredNulls()
+      throws IOException {
+    // Scattered IDs keep the bitmap large enough to span multiple buffer flushes.
+    RoaringBitmap expected = new RoaringBitmap();
+    for (int docId = 0; docId < 200_000; docId += 20) {
+      _creator.setNull(docId);
+      expected.add(docId);
+    }
+    _creator.seal();
+
+    byte[] bytes = Files.readAllBytes(_tempDir.toPath().resolve(NULL_VALUE_FILE));
+    assertEquals(RoaringBitmapUtils.deserialize(bytes), expected);
+  }
+
+  @Test
+  public void testSealWithoutNulls()
+      throws IOException {
+    _creator.seal();
+
+    assertFalse(new File(_tempDir, NULL_VALUE_FILE).exists());
+  }
+
+  @AfterMethod
   public void tearDown()
-      throws Exception {
-    FileUtils.deleteDirectory(TEMP_DIR);
+      throws IOException {
+    _creator.close();
+    FileUtils.deleteDirectory(_tempDir);
   }
 }

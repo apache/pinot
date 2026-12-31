@@ -189,6 +189,21 @@ public class AggregationFunctionUtils {
     return false;
   }
 
+  /// Returns whether any of the functions has a text filter argument that calls Groovy. Such filters require
+  /// `disableGroovy` to be `false` in the query config of the queried table.
+  public static boolean hasGroovyInTextFilters(@Nullable AggregationFunction[] aggregationFunctions) {
+    if (aggregationFunctions == null) {
+      return false;
+    }
+    for (AggregationFunction aggregationFunction : aggregationFunctions) {
+      if (aggregationFunction instanceof DistinctCountThetaSketchAggregationFunction thetaSketchFunction
+          && thetaSketchFunction.hasGroovyInTextFilters()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Creates a map from expression required by the [AggregationFunction] to [BlockValSet] fetched from the
   /// [ValueBlock].
   public static Map<ExpressionContext, BlockValSet> getBlockValSetMap(AggregationFunction aggregationFunction,
@@ -498,26 +513,24 @@ public class AggregationFunctionUtils {
   public static final class FilteredAggregationPlan {
     private final SegmentContext _segmentContext;
     private final QueryContext _queryContext;
-    private final PlannedFilter _mainFilter;
-    private final int _numDocs;
+    private final FilterPlanNode _mainFilterPlan;
+    private final BaseFilterOperator _mainFilter;
     @Nullable
     private Map<FilterContext, PlannedFilter> _filters;
 
     public FilteredAggregationPlan(SegmentContext segmentContext, QueryContext queryContext) {
       _segmentContext = segmentContext;
       _queryContext = queryContext;
-      FilterPlanNode main = new FilterPlanNode(segmentContext, queryContext);
-      _mainFilter = new PlannedFilter(main.run(), main.getPredicateEvaluators());
-      // A consuming segment can grow between filters. Use the count captured by the main filter for every FILTER.
-      _numDocs = main.getNumDocs();
+      _mainFilterPlan = new FilterPlanNode(segmentContext, queryContext);
+      _mainFilter = _mainFilterPlan.run();
     }
 
     public int getNumDocs() {
-      return _numDocs;
+      return _mainFilterPlan.getNumDocs();
     }
 
     public BaseFilterOperator getMainFilter() {
-      return _mainFilter.operator();
+      return _mainFilter;
     }
 
     public BaseFilterOperator getFilter(FilterContext filter) {
@@ -528,7 +541,8 @@ public class AggregationFunctionUtils {
     }
 
     private PlannedFilter planFilter(FilterContext filter) {
-      FilterPlanNode node = new FilterPlanNode(_segmentContext, _queryContext, filter, _numDocs);
+      // Share the segment count and each text index's searchable count across WHERE and all FILTER clauses.
+      FilterPlanNode node = new FilterPlanNode(_mainFilterPlan, filter);
       return new PlannedFilter(node.run(), node.getPredicateEvaluators());
     }
 
@@ -555,7 +569,7 @@ public class AggregationFunctionUtils {
     assert queryContext.getAggregationFunctions() != null && queryContext.getFilteredAggregationFunctions() != null;
 
     BaseFilterOperator mainFilterOperator = plan.getMainFilter();
-    List<Pair<Predicate, PredicateEvaluator>> mainPredicateEvaluators = plan._mainFilter.evaluators();
+    List<Pair<Predicate, PredicateEvaluator>> mainPredicateEvaluators = plan._mainFilterPlan.getPredicateEvaluators();
 
     // No need to process sub-filters when main filter has empty result
     if (mainFilterOperator.isResultEmpty()) {

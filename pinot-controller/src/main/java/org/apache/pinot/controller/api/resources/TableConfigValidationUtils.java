@@ -68,7 +68,8 @@ public final class TableConfigValidationUtils {
   public static final String VALIDATION_TYPES_TO_SKIP_DESCRIPTION =
       "Comma separated list of validation type(s) to skip. Supported types: "
           + "(ALL|TASK|UPSERT|DEDUP|INSTANCE_ASSIGNMENT|TENANT|MINION_INSTANCES). TENANT and MINION_INSTANCES apply "
-          + "only to validating and tuning table configs, as creating or updating a table always validates them";
+          + "only to validating and tuning table configs, as creating or updating a table always validates them. "
+          + "Disabled ingestion Groovy is always rejected";
 
   /// Parses the `validationTypesToSkip` request parameter, rejecting an unknown validation type as a bad request.
   /// Returns `null` when the parameter is not set or blank.
@@ -119,12 +120,22 @@ public final class TableConfigValidationUtils {
       @Nullable EnumSet<ValidationType> skipTypes, PinotHelixResourceManager resourceManager,
       ControllerConf controllerConf, @Nullable PinotTaskManager taskManager,
       @Nullable TableConfig existingTableConfig) {
+    validateTableConfig(tableConfig, schema, skipTypes, resourceManager, controllerConf, taskManager,
+        existingTableConfig, true);
+  }
+
+  static void validateTableConfig(TableConfig tableConfig, Schema schema,
+      @Nullable EnumSet<ValidationType> skipTypes, PinotHelixResourceManager resourceManager,
+      ControllerConf controllerConf, @Nullable PinotTaskManager taskManager,
+      @Nullable TableConfig existingTableConfig, boolean checkStoredHybridConfig) {
     validateEnvironmentVariables(tableConfig);
-    TableConfigUtils.validate(tableConfig, schema, skipTypes, existingTableConfig);
+    TableConfigUtils.validateUnresolved(tableConfig, schema, skipTypes, existingTableConfig);
     TableConfigUtils.validateTableName(tableConfig);
     TableConfigUtils.ensureMinReplicas(tableConfig, controllerConf.getDefaultTableMinReplicas());
     TableConfigUtils.ensureStorageQuotaConstraints(tableConfig, controllerConf.getDimTableMaxSize());
-    checkHybridTableConfig(resourceManager, tableConfig);
+    if (checkStoredHybridConfig) {
+      checkHybridTableConfig(resourceManager, tableConfig);
+    }
     TaskConfigUtils.validateTaskConfigs(tableConfig, schema, taskManager, skipTypes);
     if (!ValidationType.INSTANCE_ASSIGNMENT.isSkipped(skipTypes)) {
       validateInstanceAssignment(resourceManager, tableConfig);

@@ -29,7 +29,9 @@ import org.apache.pinot.common.request.context.predicate.IsNotNullPredicate;
 import org.apache.pinot.common.request.context.predicate.IsNullPredicate;
 import org.apache.pinot.common.request.context.predicate.Predicate;
 import org.apache.pinot.common.request.context.predicate.RegexpLikePredicate;
+import org.apache.pinot.common.request.context.predicate.TextMatchPredicate;
 import org.apache.pinot.common.request.context.predicate.VectorSimilarityPredicate;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.core.common.BlockDocIdIterator;
 import org.apache.pinot.core.common.BlockDocIdSet;
 import org.apache.pinot.core.common.Operator;
@@ -733,6 +735,73 @@ public class FilterPlanNodeTest {
     BaseFilterOperator isNotNull = planNullCheck(nullValueVector, true);
     assertFalse(isNotNull.isResultMatchingAll());
     assertEquals(getFilteredDocIds(isNotNull), bitmapOf(0, 2, 4));
+  }
+
+  /// A consuming segment can refresh a text index while the plan is built. The predicates on the index search the
+  /// documents the first of them found searchable.
+  @Test
+  public void testTextMatchPredicatesShareSearchableDocs() {
+    // Document 6 matches, document 7 does not
+    IndexSegment segment = segmentWithRefreshedTextIndex(0, 2, 6);
+    FilterContext textMatch =
+        FilterContext.forPredicate(new TextMatchPredicate(ExpressionContext.forIdentifier("title"), "usb"));
+    QueryContext queryContext = mock(QueryContext.class);
+    when(queryContext.getFilter()).thenReturn(FilterContext.forOr(List.of(textMatch, FilterContext.forNot(textMatch))));
+
+    BaseFilterOperator operator = new FilterPlanNode(new SegmentContext(segment), queryContext).run();
+    assertEquals(getFilteredDocIds(operator), bitmapOf(0, 1, 2, 3, 4, 5));
+  }
+
+  /// A consuming segment can also refresh a text index between two plans. The plan of a sub-filter searches the
+  /// documents that the plans before it found searchable.
+  @Test
+  public void testSubFilterPlansShareSearchableDocs() {
+    IndexSegment segment = segmentWithRefreshedTextIndex(0, 1, 2, 3, 4, 5, 6, 7);
+    FilterContext textMatch =
+        FilterContext.forPredicate(new TextMatchPredicate(ExpressionContext.forIdentifier("title"), "usb"));
+    FilterContext textMatchOrNot = FilterContext.forOr(List.of(textMatch, FilterContext.forNot(textMatch)));
+
+    FilterPlanNode mainFilterPlan = new FilterPlanNode(new SegmentContext(segment), mock(QueryContext.class));
+    assertEquals(getFilteredDocIds(mainFilterPlan.run()), bitmapOf(0, 1, 2, 3, 4, 5, 6, 7));
+    assertEquals(getFilteredDocIds(new FilterPlanNode(mainFilterPlan, textMatchOrNot).run()),
+        bitmapOf(0, 1, 2, 3, 4, 5));
+    assertEquals(getFilteredDocIds(new FilterPlanNode(mainFilterPlan, textMatch).run()), bitmapOf(0, 1, 2, 3, 4, 5));
+  }
+
+  /// Returns a segment of 8 documents with a text index on the column `title`, in which every search matches the given
+  /// documents. The index searches 6 documents when it is first read and 8 afterwards.
+  private static IndexSegment segmentWithRefreshedTextIndex(int... matchingDocIds) {
+    AtomicInteger searchableDocCount = new AtomicInteger(6);
+    TextIndexReader textIndexReader = new TextIndexReader() {
+      @Override
+      public ImmutableRoaringBitmap getDictIds(String searchQuery) {
+        throw new UnsupportedOperationException();
+      }
+
+      @Override
+      public MutableRoaringBitmap getDocIds(String searchQuery, int numDocs) {
+        MutableRoaringBitmap docIds = bitmapOf(matchingDocIds);
+        RoaringBitmapUtils.truncate(docIds, numDocs);
+        return docIds;
+      }
+
+      @Override
+      public int getSearchableDocCount() {
+        return searchableDocCount.getAndSet(8);
+      }
+
+      @Override
+      public void close() {
+      }
+    };
+    DataSource dataSource = mock(DataSource.class);
+    when(dataSource.getTextIndex()).thenReturn(textIndexReader);
+    IndexSegment segment = mock(IndexSegment.class);
+    SegmentMetadata metadata = mock(SegmentMetadata.class);
+    when(metadata.getTotalDocs()).thenReturn(8);
+    when(segment.getSegmentMetadata()).thenReturn(metadata);
+    when(segment.getDataSource("title", null)).thenReturn(dataSource);
+    return segment;
   }
 
   /// Plans `col IS NULL` or `col IS NOT NULL` on a segment of 5 documents.

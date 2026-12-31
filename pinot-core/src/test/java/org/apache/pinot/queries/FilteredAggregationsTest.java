@@ -416,6 +416,33 @@ public class FilteredAggregationsTest extends BaseQueriesTest {
   }
 
   @Test
+  public void testFilteredProjectionsShareSearchableDocCount() {
+    // WHERE includes doc 2 via INT_COL. A text index refresh before FILTER must not make doc 2 a text match.
+    for (boolean shared : List.of(true, false)) {
+      TextIndexReader reader = mock(TextIndexReader.class);
+      doReturn(2, 3).when(reader).getSearchableDocCount();
+      doReturn(MutableRoaringBitmap.bitmapOf(0)).when(reader).getDocIds(eq("blue"), any(), any(), anyInt());
+      doAnswer(invocation -> {
+        MutableRoaringBitmap hits = MutableRoaringBitmap.bitmapOf(0, 2);
+        RoaringBitmapUtils.truncate(hits, invocation.getArgument(3));
+        return hits;
+      }).when(reader).getDocIds(eq("red"), any(), any(), anyInt());
+      DataSource source = mock(DataSource.class, delegatesTo(_indexSegment.getDataSource(STRING_COL_NAME)));
+      doReturn(reader).when(source).getTextIndex();
+
+      String scan = shared ? "" : "DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE intDiv(NO_INDEX_COL, 2) = 1), ";
+      String sql = "SELECT DISTINCTCOUNT(RAW_LONG_COL), " + scan
+          + "DISTINCTCOUNT(RAW_LONG_COL) FILTER(WHERE TEXT_MATCH(STRING_COL, 'red')) FROM MyTable "
+          + "WHERE TEXT_MATCH(STRING_COL, 'blue') OR INT_COL = 2";
+      Operator<?> operator = planWithStringSource(sql, source);
+      assertEquals(operator instanceof SharedFilteredAggregationOperator, shared);
+      var result = (AggregationResultsBlock) operator.nextBlock();
+      assertEquals(result.getRows().getFirst(), shared ? new Object[]{2, 1} : new Object[]{2, 1, 1});
+      verify(reader).getSearchableDocCount();
+    }
+  }
+
+  @Test
   public void testEmptyWhereSkipsAggregateFilter() {
     TextIndexReader reader = mock(TextIndexReader.class);
     doReturn(-1).when(reader).getSearchableDocCount();

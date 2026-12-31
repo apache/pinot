@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.segment.creator.impl.nullvalue;
 
 import com.google.common.annotations.VisibleForTesting;
+import java.io.BufferedOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -84,7 +85,8 @@ public class NullValueVectorCreator implements IndexCreator {
       throws IOException {
     // Create null value vector file only if at least one doc was marked null
     if (_hasNulls) {
-      try (DataOutputStream outputStream = new DataOutputStream(new FileOutputStream(_nullValueVectorFile))) {
+      try (DataOutputStream outputStream = new DataOutputStream(
+          new BufferedOutputStream(new FileOutputStream(_nullValueVectorFile)))) {
         getNullBitmap().serialize(outputStream);
       }
     }

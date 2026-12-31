@@ -58,7 +58,17 @@ public class ArrowRecordReader implements RecordReader {
     _extractor.init(fieldsToRead, extractorConfig);
     _dataFile = dataFile;
     _allocator = ArrowAllocators.newRootAllocator(allocatorLimit);
-    openFile();
+    try {
+      openFile();
+    } catch (IOException | RuntimeException e) {
+      // A failed init returns no reader to close, so nothing else can release the file and the allocator.
+      try {
+        close();
+      } catch (IOException | RuntimeException closeFailure) {
+        e.addSuppressed(closeFailure);
+      }
+      throw e;
+    }
   }
 
   private void openFile()

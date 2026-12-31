@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.List;
 import java.util.Map;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.common.messages.SegmentReloadMessage;
 import org.apache.pinot.common.messages.TableDeletionMessage;
 import org.apache.pinot.common.metrics.ServerGauge;
 import org.apache.pinot.common.metrics.ServerMetrics;
@@ -184,5 +185,25 @@ public class SegmentMessageHandlerFactoryTest {
     runDeletion(instanceDataManager, mock(ServerMetrics.class));
 
     verify(instanceDataManager, times(1)).deleteTable(eq(TABLE), anyLong());
+  }
+
+  /// The handler passes the repair flag from the message to the server, for a segment list and for a whole table.
+  @Test
+  public void testReloadHandlerPassesRepair()
+      throws Exception {
+    InstanceDataManager instanceDataManager = mock(InstanceDataManager.class);
+    SegmentMessageHandlerFactory factory =
+        new SegmentMessageHandlerFactory(instanceDataManager, mock(ServerMetrics.class));
+
+    factory.createHandler(new SegmentReloadMessage(TABLE, List.of("seg_1"), false, false, true, "job"), null)
+        .handleMessage();
+    verify(instanceDataManager).reloadSegments(TABLE, List.of("seg_1"), false, false, true, "job");
+
+    factory.createHandler(new SegmentReloadMessage(TABLE, null, false, false, true, "job2"), null).handleMessage();
+    verify(instanceDataManager).reloadAllSegments(TABLE, false, false, true, "job2");
+
+    factory.createHandler(new SegmentReloadMessage(TABLE, List.of("seg_1"), false, true, "job3"), null)
+        .handleMessage();
+    verify(instanceDataManager).reloadSegments(TABLE, List.of("seg_1"), false, true, false, "job3");
   }
 }

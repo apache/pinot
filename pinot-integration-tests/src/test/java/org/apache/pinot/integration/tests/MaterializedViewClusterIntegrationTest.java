@@ -31,6 +31,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
+import org.apache.datasketches.theta.UpdatableThetaSketch;
+import org.apache.datasketches.theta.UpdatableThetaSketchBuilder;
 import org.apache.hc.core5.http.Header;
 import org.apache.helix.store.HelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
@@ -63,6 +65,7 @@ import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationD
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.accounting.ThreadAccountant;
+import org.apache.pinot.spi.config.table.QueryConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.TableType;
@@ -70,6 +73,7 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.CommonConstants.Broker;
 import org.apache.pinot.spi.utils.CommonConstants.MaterializedViewTask;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
@@ -141,6 +145,7 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
   private static final String MATERIALIZED_VIEW_SCAN_TABLE_NAME = "materializedViewScanTable";
   private static final String MATERIALIZED_VIEW_COST_TABLE_NAME = "materializedViewCostTable";
   private static final String MATERIALIZED_VIEW_SCALAR_TABLE_NAME = "materializedViewScalarTable";
+  private static final String MATERIALIZED_VIEW_SKETCH_TABLE_NAME = "materializedViewSketchTable";
 
   private static final String MATERIALIZED_VIEW_FULL_TABLE_OFFLINE = MATERIALIZED_VIEW_FULL_TABLE_NAME + "_OFFLINE";
   private static final String MATERIALIZED_VIEW_SPLIT_TABLE_OFFLINE = MATERIALIZED_VIEW_SPLIT_TABLE_NAME + "_OFFLINE";
@@ -149,6 +154,8 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
   private static final String MATERIALIZED_VIEW_COST_TABLE_OFFLINE = MATERIALIZED_VIEW_COST_TABLE_NAME + "_OFFLINE";
   private static final String MATERIALIZED_VIEW_SCALAR_TABLE_OFFLINE =
       MATERIALIZED_VIEW_SCALAR_TABLE_NAME + "_OFFLINE";
+
+  private static final String MATERIALIZED_VIEW_SKETCH_TABLE_OFFLINE = MATERIALIZED_VIEW_SKETCH_TABLE_NAME + "_OFFLINE";
 
   private static final String TIME_COLUMN = "DaysSinceEpoch";
 
@@ -315,6 +322,7 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
     setupScanMv();
     setupCostCompetitorMv();
     setupScalarGroupingMv();
+    setupSketchMv();
 
     /// Wait for the broker's MaterializedViewMetadataCache to register every newly-published MV
     /// by polling a sentinel query that should be served by the full-rewrite MV.  Polling on a
@@ -438,6 +446,7 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
     cleanupMaterializedViewMetadata(MATERIALIZED_VIEW_SCAN_TABLE_OFFLINE);
     cleanupMaterializedViewMetadata(MATERIALIZED_VIEW_COST_TABLE_OFFLINE);
     cleanupMaterializedViewMetadata(MATERIALIZED_VIEW_SCALAR_TABLE_OFFLINE);
+    cleanupMaterializedViewMetadata(MATERIALIZED_VIEW_SKETCH_TABLE_OFFLINE);
 
     /// Drop MV tables before the base table so the controller's referential-integrity check
     /// (introduced in pinot-controller to prevent orphaned MVs) does not block the base drop.
@@ -447,6 +456,7 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
     dropOfflineTable(MATERIALIZED_VIEW_SCAN_TABLE_NAME);
     dropOfflineTable(MATERIALIZED_VIEW_COST_TABLE_NAME);
     dropOfflineTable(MATERIALIZED_VIEW_SCALAR_TABLE_NAME);
+    dropOfflineTable(MATERIALIZED_VIEW_SKETCH_TABLE_NAME);
     dropOfflineTable(SOURCE_TABLE_NAME);
 
     stopServer();
@@ -528,6 +538,58 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
     int materializedViewRowCount = resultTable.get("rows").size();
     assertEquals(materializedViewRowCount, directRowCount,
         "Split MV query should return same number of groups as direct query");
+  }
+
+  /// Groovy in a text filter needs the opt-in of both the base table and the view to use the split. Otherwise the query
+  /// runs on the base table alone, under its setting.
+  @Test
+  public void testSplitRewriteWithGroovyInTextFilter()
+      throws Exception {
+    String query = "SELECT DISTINCT_COUNT_THETA_SKETCH(AirlineID, '', "
+        + "'GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'') = 42', '$1') FROM "
+        + SOURCE_TABLE_NAME;
+    try {
+      setDisableGroovy(SOURCE_TABLE_NAME, false);
+      setDisableGroovy(MATERIALIZED_VIEW_SKETCH_TABLE_NAME, false);
+      waitForMaterializedViewRegistered(MATERIALIZED_VIEW_SKETCH_TABLE_OFFLINE, query);
+      TestUtils.waitForCondition(() -> postQuery(query).get("exceptions").isEmpty(), 100L, 60_000L,
+          "Query failed although both tables allow Groovy in the text filter", null);
+      JsonNode splitRows = postQuery(query).get("resultTable").get("rows");
+      JsonNode baseRows =
+          postQuery("SET enableMaterializedViewRewrite=false; " + query).get("resultTable").get("rows");
+      assertNotEquals(splitRows.toString(), baseRows.toString(), "The view must contribute to the split result");
+
+      setDisableGroovy(MATERIALIZED_VIEW_SKETCH_TABLE_NAME, null);
+      TestUtils.waitForCondition(() -> {
+        JsonNode response = postQuery(query);
+        return response.get("exceptions").isEmpty() && getMaterializedViewQueried(response) == null
+            && response.get("resultTable").get("rows").toString().equals(baseRows.toString());
+      }, 100L, 60_000L, "Query did not fall back to the base table although only the base table allows Groovy", null);
+
+      setDisableGroovy(MATERIALIZED_VIEW_SKETCH_TABLE_NAME, false);
+      setDisableGroovy(SOURCE_TABLE_NAME, null);
+      TestUtils.waitForCondition(() -> {
+        // The gRPC client drops the rows of a response with an exception
+        JsonNode response = queryBrokerHttpEndpoint(query);
+        JsonNode exceptions = response.get("exceptions");
+        return exceptions.size() == 1
+            && exceptions.get(0).get("errorCode").asInt() == QueryErrorCode.QUERY_VALIDATION.getId()
+            && !response.has("resultTable") && getMaterializedViewQueried(response) == null;
+      }, 100L, 60_000L, "Query was not refused although the base table does not allow Groovy", null);
+    } finally {
+      try {
+        setDisableGroovy(SOURCE_TABLE_NAME, null);
+      } finally {
+        setDisableGroovy(MATERIALIZED_VIEW_SKETCH_TABLE_NAME, null);
+      }
+    }
+  }
+
+  private void setDisableGroovy(String tableName, @Nullable Boolean disableGroovy)
+      throws Exception {
+    TableConfig tableConfig = _helixResourceManager.getOfflineTableConfig(tableName);
+    tableConfig.setQueryConfig(new QueryConfig(null, disableGroovy, null, null, null, null));
+    updateTableConfig(tableConfig);
   }
 
   /// -----------------------------------------------------------------------
@@ -1219,6 +1281,46 @@ public class MaterializedViewClusterIntegrationTest extends BaseClusterIntegrati
     MaterializedViewRuntimeMetadata runtime = new MaterializedViewRuntimeMetadata(
         MATERIALIZED_VIEW_SPLIT_TABLE_OFFLINE, SPLIT_BOUNDARY_MS, new HashMap<>());
     MaterializedViewRuntimeMetadataUtils.persist(_propertyStore, runtime, -1);
+  }
+
+  /// Split-rewrite MV that stores a theta sketch per day. Its values are not in the source table, so results tell
+  /// whether the view was used.
+  private void setupSketchMv()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder()
+        .setSchemaName(MATERIALIZED_VIEW_SKETCH_TABLE_NAME)
+        .addDateTime(TIME_COLUMN, FieldSpec.DataType.INT, "1:DAYS:EPOCH", "1:DAYS")
+        .addMetric("airlines", FieldSpec.DataType.BYTES)
+        .build();
+    addSchema(schema);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE)
+        .setTableName(MATERIALIZED_VIEW_SKETCH_TABLE_NAME)
+        .setTimeColumnName(TIME_COLUMN)
+        .setNumReplicas(1)
+        .build();
+    addTableConfig(tableConfig);
+
+    List<GenericRow> rows = new ArrayList<>();
+    for (int day = 16071; day < 16086; day++) {
+      UpdatableThetaSketch sketch = new UpdatableThetaSketchBuilder().build();
+      sketch.update(-day);
+      GenericRow row = new GenericRow();
+      row.putValue(TIME_COLUMN, day);
+      row.putValue("airlines", sketch.compact().toByteArray());
+      rows.add(row);
+    }
+    buildAndUploadSegment(tableConfig, schema, rows, MATERIALIZED_VIEW_SKETCH_TABLE_NAME, "materializedViewSketchSeg");
+    waitForAnyDocLoaded(MATERIALIZED_VIEW_SKETCH_TABLE_NAME, 60_000L);
+
+    String definedSql = "SELECT " + TIME_COLUMN + ", DISTINCT_COUNT_RAW_THETA_SKETCH(AirlineID) AS airlines FROM "
+        + SOURCE_TABLE_NAME + " GROUP BY " + TIME_COLUMN;
+    MaterializedViewDefinitionMetadataUtils.persist(_propertyStore,
+        new MaterializedViewDefinitionMetadata(MATERIALIZED_VIEW_SKETCH_TABLE_OFFLINE, List.of(SOURCE_TABLE_NAME),
+            definedSql, Map.of(),
+            new MaterializedViewSplitSpec(TIME_COLUMN, "1:DAYS:EPOCH", TIME_COLUMN, "1:DAYS:EPOCH", 86_400_000L)), -1);
+    MaterializedViewRuntimeMetadataUtils.persist(_propertyStore,
+        new MaterializedViewRuntimeMetadata(MATERIALIZED_VIEW_SKETCH_TABLE_OFFLINE, SPLIT_BOUNDARY_MS,
+            new HashMap<>()), -1);
   }
 
   /// Cold-start MV: definition with split spec exists, but no APPEND has completed yet

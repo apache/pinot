@@ -71,7 +71,6 @@ public abstract class BaseLogicalTableIntegrationTest extends BaseClusterIntegra
   private static final String DEFAULT_LOGICAL_TABLE_NAME = "mytable";
   protected static final String DEFAULT_TABLE_NAME = "physicalTable";
   protected static final String EMPTY_OFFLINE_TABLE_NAME = "empty_o";
-  private static final String GROOVY_DISABLED_MESSAGE = "Groovy transform functions are disabled for queries";
   private static final long CONFIG_PROPAGATION_CHECK_INTERVAL_MS = 100L;
   private static final long CONFIG_PROPAGATION_TIMEOUT_MS = 60_000L;
   protected static BaseLogicalTableIntegrationTest _sharedClusterTestSuite = null;
@@ -570,19 +569,41 @@ public abstract class BaseLogicalTableIntegrationTest extends BaseClusterIntegra
         "Groovy query kept succeeding after the query config was removed");
   }
 
-  /// Returns whether `query` fails because groovy is disabled, rather than succeeding or failing for another reason.
-  ///
-  /// Returns instead of asserting so that [#applyQueryConfigAndAwait] can retry: an assertion failure is an
-  /// `AssertionError`, which the wait helper does not treat as a not-yet-satisfied condition.
-  private boolean failsWithGroovyDisabled(String query) {
+  @Test(dataProvider = "useBothQueryEngines")
+  public void testGroovyInTextFilterNeedsLogicalTableOptIn(boolean useMultiStageQueryEngine)
+      throws Exception {
+    setUseMultiStageQueryEngine(useMultiStageQueryEngine);
+    LogicalTableConfig logicalTableConfig = getLogicalTableConfig(getLogicalTableName());
+    String query = "SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum, '', "
+        + "'GROOVY(''{\"returnType\":\"INT\",\"isSingleValue\":true}'', ''6 * 7'') = 42', '$1') FROM "
+        + getLogicalTableName();
+    assertTrue(failsWithGroovyInTextFilter(query));
+
+    QueryConfig queryConfig = logicalTableConfig.getQueryConfig();
     try {
-      postQuery(query);
-      return false;
-    } catch (Exception e) {
-      // grpc and http throw different exceptions, so only check the error message.
-      String message = e.getMessage();
-      return message != null && message.contains(GROOVY_DISABLED_MESSAGE);
+      applyQueryConfigAndAwait(logicalTableConfig, new QueryConfig(null, false, null, null, null, null),
+          () -> succeeds(query), "Text filter with Groovy kept failing after the logical table allowed it");
+      assertEquals(postQuery(query).get("resultTable").get("rows"),
+          postQuery("SELECT DISTINCT_COUNT_THETA_SKETCH(FlightNum) FROM " + getLogicalTableName()).get("resultTable")
+              .get("rows"));
+    } finally {
+      logicalTableConfig.setQueryConfig(queryConfig);
+      updateLogicalTableConfig(logicalTableConfig);
     }
+    TestUtils.waitForCondition(() -> failsWithGroovyInTextFilter(query), CONFIG_PROPAGATION_CHECK_INTERVAL_MS,
+        CONFIG_PROPAGATION_TIMEOUT_MS, "Text filter with Groovy kept succeeding after the query config was restored",
+        Duration.ofMillis(CONFIG_PROPAGATION_TIMEOUT_MS / 4));
+  }
+
+  private boolean failsWithGroovyInTextFilter(String query)
+      throws Exception {
+    JsonNode exceptions = postQuery(query).get("exceptions");
+    for (JsonNode exception : exceptions) {
+      if (exception.get("errorCode").asInt() != QueryErrorCode.QUERY_VALIDATION.getId()) {
+        return false;
+      }
+    }
+    return exceptions.toString().contains("Groovy is not allowed in the text filters");
   }
 
   @Test

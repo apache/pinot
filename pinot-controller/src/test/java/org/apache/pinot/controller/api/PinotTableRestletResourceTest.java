@@ -21,7 +21,12 @@ package org.apache.pinot.controller.api;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.google.common.collect.Lists;
+import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -39,6 +44,7 @@ import org.apache.pinot.client.admin.TableAdminClient;
 import org.apache.pinot.client.admin.TaskAdminClient;
 import org.apache.pinot.client.admin.ZookeeperAdminClient;
 import org.apache.pinot.common.restlet.resources.RebalanceResult;
+import org.apache.pinot.controller.api.resources.CopyTablePayload;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.controller.helix.core.minion.ClusterInfoAccessor;
 import org.apache.pinot.controller.helix.core.minion.PinotHelixTaskResourceManager;
@@ -49,6 +55,7 @@ import org.apache.pinot.controller.helix.core.minion.generator.BaseTaskGenerator
 import org.apache.pinot.core.common.MinionConstants;
 import org.apache.pinot.core.minion.PinotTaskConfig;
 import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
+import org.apache.pinot.spi.config.TableConfigs;
 import org.apache.pinot.spi.config.table.QuotaConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableTaskConfig;
@@ -61,6 +68,7 @@ import org.apache.pinot.spi.config.table.assignment.InstanceTagPoolConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.TransformConfig;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.LogicalTableConfig;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.utils.CommonConstants;
@@ -473,12 +481,7 @@ public class PinotTableRestletResourceTest extends ControllerTest {
 
   private TableConfig getTableConfig(String tableName, String tableType)
       throws Exception {
-    String tableConfigString = tableClient().getTableConfig(tableName, tableType);
-    JsonNode tableConfigNode = JsonUtils.stringToJsonNode(tableConfigString);
-    if (tableConfigNode.has(tableType)) {
-      tableConfigNode = tableConfigNode.get(tableType);
-    }
-    return JsonUtils.jsonNodeToObject(tableConfigNode, TableConfig.class);
+    return tableClient().getTableConfigObject(tableName, tableType);
   }
 
   @Test
@@ -549,7 +552,9 @@ public class PinotTableRestletResourceTest extends ControllerTest {
     // Seed the config below the REST validation layer to model a table persisted before this validation existed.
     DEFAULT_INSTANCE.getHelixResourceManager().addTable(legacyTableConfig);
 
-    TableConfig update = getTableConfig(tableName, "REALTIME");
+    // Fetch the unresolved stored config because this test intentionally exercises the legacy bare-config update
+    // path. Redacted values must be submitted with the complete versioned response envelope instead.
+    TableConfig update = DEFAULT_INSTANCE.getHelixResourceManager().getRealtimeTableConfig(tableName, false, false);
     update.getValidationConfig().setRetentionTimeValue("10");
     JsonNode validationResponse = JsonUtils.stringToJsonNode(tableClient().validateTableConfig(update.toJsonString()));
     assertTrue(validationResponse.has("REALTIME"));
@@ -557,7 +562,7 @@ public class PinotTableRestletResourceTest extends ControllerTest {
     JsonNode response = JsonUtils.stringToJsonNode(updateTable(tableName, update.toJsonString()));
     assertTrue(response.has("status"));
 
-    TableConfig stored = getTableConfig(tableName, "REALTIME");
+    TableConfig stored = DEFAULT_INSTANCE.getHelixResourceManager().getRealtimeTableConfig(tableName, false, false);
     assertEquals(stored.getValidationConfig().getRetentionTimeValue(), "10");
     assertEquals(stored.getIngestionConfig().getTransformConfigs().get(0).getTransformFunction(), "now()");
 
@@ -571,14 +576,14 @@ public class PinotTableRestletResourceTest extends ControllerTest {
 
     IOException updateError = expectThrows(IOException.class, () -> updateTable(tableName, update.toJsonString()));
     assertHasStatus(updateError, 400);
-    assertTrue(updateError.getMessage().contains("Function 'now' has VOLATILE volatility"), updateError.getMessage());
+    assertTrue(updateError.getMessage().contains("Invalid table config: " + tableName), updateError.getMessage());
   }
 
   @Test
   public void testCreateTableRejectsNonDeterministicSchemaTransform()
       throws Exception {
     String tableName = "nonDeterministicSchemaTransform";
-    Schema schema = DEFAULT_INSTANCE.createDummySchema(tableName);
+    Schema schema = createDummySchema(tableName);
     schema.getFieldSpecFor("dimA").setTransformFunction("now()");
 
     // Seed below the schema REST validation layer to model a schema persisted before this validation existed.
@@ -1076,7 +1081,7 @@ public class PinotTableRestletResourceTest extends ControllerTest {
       updateTable(realtimeTableConfig.getTableName(), realtimeTableConfig.toJsonString());
       fail("Table update should fail due to invalid RG config");
     } catch (Exception e) {
-      assertTrue(e.getMessage().contains("Failed to calculate instance partitions for table: " + tableNameWithType));
+      assertHasStatus(e, 400);
     }
   }
 
@@ -1138,7 +1143,6 @@ public class PinotTableRestletResourceTest extends ControllerTest {
 
   /// Updating existing REALTIME table with invalid replication factor should throw exception.
   private void validateTableUpdateReplicationToInvalidValue(String rawTableName, TableType tableType) {
-    String tableNameWithType = TableNameBuilder.forType(tableType).tableNameWithType(rawTableName);
     TableConfig tableConfig = (tableType == TableType.REALTIME
         ? getRealtimeTableBuilder(rawTableName)
         : getOfflineTableBuilder(rawTableName))
@@ -1149,7 +1153,7 @@ public class PinotTableRestletResourceTest extends ControllerTest {
       updateTable(tableConfig.getTableName(), tableConfig.toJsonString());
       fail("Table update should fail due to invalid replication factor");
     } catch (Exception e) {
-      assertTrue(e.getMessage().contains("Failed to calculate instance partitions for table: " + tableNameWithType));
+      assertHasStatus(e, 400);
     }
   }
 
@@ -1462,6 +1466,105 @@ public class PinotTableRestletResourceTest extends ControllerTest {
     // Delete table - should succeed even with null task config
     String deleteResponse = deleteTable(tableName);
     assertEquals(deleteResponse, "{\"status\":\"Tables: [" + tableName + "_OFFLINE] deleted\"}");
+  }
+
+  @Test
+  public void testRecommenderHonorsGroovyPolicy()
+      throws Exception {
+    ObjectNode input;
+    try (InputStream inputStream = getClass().getClassLoader()
+        .getResourceAsStream("recommenderInput/BloomFilterInput.json")) {
+      input = (ObjectNode) JsonUtils.inputStreamToJsonNode(inputStream);
+    }
+    ((ObjectNode) input.get("schema").get("dimensionFieldSpecs").get(0)).put("transformFunction", "Groovy({6 * 7})");
+    String request = input.toString();
+    try {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+      PinotAdminException e =
+          expectThrows(PinotAdminException.class, () -> tableClient().recommendConfig(request));
+      assertTrue(e.getMessage().contains("Groovy ingestion compilation is disabled"), e.getMessage());
+    } finally {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+    }
+    tableClient().recommendConfig(request);
+  }
+
+  @Test
+  public void testGroovyInTemplateIsRejectedWhenDisabled()
+      throws Exception {
+    String tableName = "groovyTemplateTable";
+    Schema schema = createDummySchema(tableName);
+    DEFAULT_INSTANCE.addSchema(schema);
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setTransformConfigs(
+        List.of(new TransformConfig("metricA", "${unset.test.variable:Groovy({6 * 7})}")));
+    TableConfig offline = getOfflineTableBuilder(tableName).setIngestionConfig(ingestionConfig).build();
+    TableConfig realtime = getRealtimeTableBuilder(tableName).setIngestionConfig(ingestionConfig).build();
+    // The last request creates the table when Groovy is allowed.
+    List<Pair<String, String>> requests = List.of(
+        Pair.of("/tables/validate", offline.toJsonString()),
+        Pair.of("/tableConfigs/validate", new TableConfigs(tableName, schema, offline, null).toJsonString()),
+        Pair.of("/tableConfigs/validate", new TableConfigs(tableName, schema, null, realtime).toJsonString()),
+        Pair.of("/tables", offline.toJsonString()));
+    DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+    try {
+      assertTemplateRequests(requests, 400);
+    } finally {
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+    }
+    assertTemplateRequests(requests, 200);
+  }
+
+  private static void assertTemplateRequests(List<Pair<String, String>> requests, int expectedStatus)
+      throws IOException {
+    for (Pair<String, String> request : requests) {
+      Pair<Integer, String> response = ControllerTest.postRequestWithStatusCode(
+          DEFAULT_INSTANCE.getControllerBaseApiUrl() + request.getLeft() + "?validationTypesToSkip=ALL",
+          request.getRight());
+      assertEquals(response.getLeft(), Integer.valueOf(expectedStatus), request.getLeft() + ": " + response.getRight());
+    }
+  }
+
+  @Test
+  public void testCopyTableRejectsSchemaGroovyWhenDisabled()
+      throws Exception {
+    String tableName = "copyGroovySchemaTable";
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(tableName)
+        .addSingleValueDimension("answer", DataType.INT)
+        .addDateTime("timeColumn", DataType.INT, "1:DAYS:EPOCH", "1:DAYS")
+        .build();
+    schema.getFieldSpecFor("answer").setTransformFunction("Groovy({6 * 7})");
+    Map<String, String> sourceResponses = Map.of(
+        "/tables/" + tableName + "/schema", schema.toSingleLineJsonString(),
+        "/tables/" + tableName, JsonUtils.newObjectNode()
+            .set("REALTIME", getRealtimeTableBuilder(tableName).build().toJsonNode()).toString(),
+        "/tables/" + tableName + "/consumerWatermarks", "{\"watermarks\":[]}");
+    HttpServer sourceController = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+    sourceController.createContext("/", exchange -> {
+      byte[] body = sourceResponses.get(exchange.getRequestURI().getPath()).getBytes(StandardCharsets.UTF_8);
+      exchange.sendResponseHeaders(200, body.length);
+      exchange.getResponseBody().write(body);
+      exchange.close();
+    });
+    sourceController.start();
+    try {
+      String payload = JsonUtils.objectToString(
+          new CopyTablePayload("http://localhost:" + sourceController.getAddress().getPort(), null, "DefaultTenant",
+              "DefaultTenant", null));
+      String copyUrl = DEFAULT_INSTANCE.getControllerBaseApiUrl() + "/tables/" + tableName + "/copy";
+      assertTrue(ControllerTest.sendPostRequest(copyUrl + "?dryRun=true", payload).contains("Dry run"));
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig(null);
+      for (boolean dryRun : new boolean[]{true, false}) {
+        Pair<Integer, String> response =
+            ControllerTest.postRequestWithStatusCode(copyUrl + "?dryRun=" + dryRun, payload);
+        assertEquals(response.getLeft(), Integer.valueOf(400), response.getRight());
+        assertTrue(response.getRight().contains("Invalid copied table config"), response.getRight());
+      }
+      assertNull(DEFAULT_INSTANCE.getHelixResourceManager().getSchema(tableName));
+    } finally {
+      sourceController.stop(0);
+      DEFAULT_INSTANCE.setClusterIngestionGroovyConfig("false");
+    }
   }
 
   @AfterMethod

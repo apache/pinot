@@ -27,6 +27,8 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import org.apache.helix.task.TaskState;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ControllerMeter;
+import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsMetadataInfo;
 import org.apache.pinot.common.restlet.resources.ValidDocIdsType;
 import org.apache.pinot.common.utils.ServiceStatus;
@@ -381,7 +383,7 @@ public class UpsertCompactMergeTaskGeneratorTest {
 
     SegmentSelectionResult result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(
         RAW_TABLE_NAME + "_REALTIME", taskConfigs, candidateSegmentsMap,
-        validDocIdsMetadata, alreadyMergedSegments, Map.of(), MinionConstants.ValidDocIdsConsensusMode.UNSAFE, null);
+        validDocIdsMetadata, alreadyMergedSegments, Map.of(), null);
 
     Assert.assertNotNull(result);
     Assert.assertNotNull(result.getSegmentsForCompactMergeByPartition());
@@ -417,7 +419,7 @@ public class UpsertCompactMergeTaskGeneratorTest {
 
     SegmentSelectionResult result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(
         RAW_TABLE_NAME + "_REALTIME", taskConfigs, candidateSegmentsMap,
-        validDocIdsMetadata, alreadyMergedSegments, Map.of(), MinionConstants.ValidDocIdsConsensusMode.UNSAFE, null);
+        validDocIdsMetadata, alreadyMergedSegments, Map.of(), null);
 
     Assert.assertNotNull(result);
     Assert.assertEquals(result.getSegmentsForDeletion().size(), 1, "Should have one segment for deletion");
@@ -429,61 +431,67 @@ public class UpsertCompactMergeTaskGeneratorTest {
   @Test
   public void testProcessValidDocIdsMetadataConsensus() {
     Map<String, String> taskConfigs = new HashMap<>();
+    // A removed value must not relax the replica checks
+    taskConfigs.put("validDocIdsConsensusMode", "UNSAFE");
     String segmentName = _completedSegment.getSegmentName();
     long crc = _completedSegment.getCrc();
     Map<String, SegmentZKMetadata> candidateSegmentsMap = Map.of(segmentName, _completedSegment);
     Set<String> noMerged = Set.of();
     Map<String, Integer> twoReplicas = Map.of(segmentName, 2);
+    ControllerMetrics controllerMetrics = Mockito.mock(ControllerMetrics.class);
 
     Map<String, List<ValidDocIdsMetadataInfo>> agree = Map.of(segmentName, List.of(
         meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.GOOD, "server1"),
         meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.GOOD, "server2")));
     SegmentSelectionResult result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME,
-        taskConfigs, candidateSegmentsMap, agree, noMerged, twoReplicas,
-        MinionConstants.ValidDocIdsConsensusMode.EQUAL, null);
+        taskConfigs, candidateSegmentsMap, agree, noMerged, twoReplicas, controllerMetrics);
     Assert.assertTrue(result.getSegmentsForDeletion().contains(segmentName));
+    Mockito.verifyNoInteractions(controllerMetrics);
 
     Map<String, List<ValidDocIdsMetadataInfo>> disagree = Map.of(segmentName, List.of(
         meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.GOOD, "server1"),
         meta(segmentName, 1, 99, 100, crc, ServiceStatus.Status.GOOD, "server2")));
     result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
-        candidateSegmentsMap, disagree, noMerged, twoReplicas, MinionConstants.ValidDocIdsConsensusMode.EQUAL, null);
+        candidateSegmentsMap, disagree, noMerged, twoReplicas, controllerMetrics);
     Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
 
     Map<String, List<ValidDocIdsMetadataInfo>> crcMismatch = Map.of(segmentName, List.of(
         meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.GOOD, "server1"),
         meta(segmentName, 0, 100, 100, crc + 1, ServiceStatus.Status.GOOD, "server2")));
     result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
-        candidateSegmentsMap, crcMismatch, noMerged, twoReplicas, MinionConstants.ValidDocIdsConsensusMode.EQUAL,
-        null);
+        candidateSegmentsMap, crcMismatch, noMerged, twoReplicas, controllerMetrics);
     Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
 
     Map<String, List<ValidDocIdsMetadataInfo>> unhealthy = Map.of(segmentName, List.of(
         meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.GOOD, "server1"),
         meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.STARTING, "server2")));
     result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
-        candidateSegmentsMap, unhealthy, noMerged, twoReplicas, MinionConstants.ValidDocIdsConsensusMode.EQUAL, null);
-    Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
-
-    result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
-        candidateSegmentsMap, crcMismatch, noMerged, twoReplicas, MinionConstants.ValidDocIdsConsensusMode.UNSAFE,
-        null);
-    Assert.assertTrue(result.getSegmentsForDeletion().contains(segmentName));
-
-    Map<String, List<ValidDocIdsMetadataInfo>> mostValidDocs = Map.of(segmentName, List.of(
-        meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.GOOD, "server1"),
-        meta(segmentName, 100, 0, 100, crc, ServiceStatus.Status.GOOD, "server2")));
-    result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
-        candidateSegmentsMap, mostValidDocs, noMerged, twoReplicas,
-        MinionConstants.ValidDocIdsConsensusMode.MOST_VALID_DOCS, null);
+        candidateSegmentsMap, unhealthy, noMerged, twoReplicas, controllerMetrics);
     Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
 
     Map<String, List<ValidDocIdsMetadataInfo>> oneResponded = Map.of(segmentName, List.of(
         meta(segmentName, 0, 100, 100, crc, ServiceStatus.Status.GOOD, "server1")));
     result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
-        candidateSegmentsMap, oneResponded, noMerged, twoReplicas, MinionConstants.ValidDocIdsConsensusMode.EQUAL,
-        null);
+        candidateSegmentsMap, oneResponded, noMerged, twoReplicas, controllerMetrics);
     Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
+
+    // Each of the 4 skips above (disagreement, CRC mismatch, unhealthy server, missing response) is metered.
+    Mockito.verify(controllerMetrics, Mockito.times(4)).addMeteredTableValue(RAW_TABLE_NAME,
+        ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
+
+    // EXECUTOR_ONLY relaxes scheduling, but the disagreeing segment is still metered and not deleted.
+    ControllerMetrics executorOnlyMetrics = Mockito.mock(ControllerMetrics.class);
+    taskConfigs.put(MinionConstants.UpsertCompactionTask.VALID_DOC_IDS_VALIDATION_MODE_KEY, "EXECUTOR_ONLY");
+    result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
+        candidateSegmentsMap, disagree, noMerged, twoReplicas, executorOnlyMetrics);
+    Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
+
+    // A lone empty replica can be neither merged nor deleted, so the segment is skipped and metered.
+    result = UpsertCompactMergeTaskGenerator.processValidDocIdsMetadata(RAW_TABLE_NAME, taskConfigs,
+        candidateSegmentsMap, oneResponded, noMerged, twoReplicas, executorOnlyMetrics);
+    Assert.assertTrue(result.getSegmentsForDeletion().isEmpty());
+    Mockito.verify(executorOnlyMetrics, Mockito.times(2)).addMeteredTableValue(RAW_TABLE_NAME,
+        ControllerMeter.UPSERT_COMPACT_MERGE_SEGMENT_SKIPPED_CONSENSUS_FAILURE, 1L);
   }
 
   private static ValidDocIdsMetadataInfo meta(String segmentName, long validDocs, long invalidDocs, long totalDocs,
