@@ -442,12 +442,19 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
           numDateTruncOperands >= 3 ? getTimeUnit(dateTruncOperands.get(2)) : TimeUnit.MILLISECONDS;
       TimeUnit outputTimeUnit = numDateTruncOperands >= 5 ? getTimeUnit(dateTruncOperands.get(4)) : inputTimeUnit;
 
+      // DATE_TRUNC reads longs, but a range compares in the input type. Floating point can collapse adjacent
+      // bounds and string ordering is lexicographic. Leave unresolved expressions (e.g. COALESCE) alone as well.
+      Expression expression = dateTruncOperands.get(1);
+      DataType type = schema != null ? NumericalFilterOptimizer.getDataType(expression, schema) : null;
+      if (type != DataType.INT && type != DataType.LONG && type != DataType.TIMESTAMP) {
+        return;
+      }
       // Step 1: Convert the predicate to a range of output values: lowerOutput <= dateTrunc(col) < upperOutput
       Long lowerOutput = null;
       Long upperOutput = null;
       switch (filterKind) {
         case GREATER_THAN:
-          lowerOutput = Math.addExact(getLongValue(filterOperands.get(1)), 1);
+          lowerOutput = exclusiveUpper(getLongValue(filterOperands.get(1)));
           break;
         case GREATER_THAN_OR_EQUAL:
           lowerOutput = getLongValue(filterOperands.get(1));
@@ -456,23 +463,28 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
           upperOutput = getLongValue(filterOperands.get(1));
           break;
         case LESS_THAN_OR_EQUAL:
-          upperOutput = Math.addExact(getLongValue(filterOperands.get(1)), 1);
+          upperOutput = exclusiveUpper(getLongValue(filterOperands.get(1)));
           break;
         case BETWEEN:
           lowerOutput = getLongValue(filterOperands.get(1));
-          upperOutput = Math.addExact(getLongValue(filterOperands.get(2)), 1);
+          upperOutput = exclusiveUpper(getLongValue(filterOperands.get(2)));
           break;
         case EQUALS:
           lowerOutput = getLongValue(filterOperands.get(1));
-          upperOutput = Math.addExact(lowerOutput, 1);
+          upperOutput = exclusiveUpper(lowerOutput);
           break;
         default:
           throw new IllegalStateException();
       }
 
-      // A saturated output includes all earlier inputs. Converting MIN_VALUE back loses that open end.
-      if ((lowerOutput != null && lowerOutput == Long.MIN_VALUE)
+      // Avoid overflowing the server's exclusive endpoints. An empty range retains the input null bitmap.
+      if ((filterKind == FilterKind.GREATER_THAN && lowerOutput == null)
           || (upperOutput != null && upperOutput == Long.MIN_VALUE)) {
+        rewriteToRange(filterFunction, expression, new Range(0L, true, 0L, false).getRangeString());
+        return;
+      }
+      // A saturated output includes all earlier inputs. Converting MIN_VALUE back loses that open end.
+      if (lowerOutput != null && lowerOutput == Long.MIN_VALUE) {
         return;
       }
 
@@ -494,22 +506,21 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
       Long upperValue =
           upperOutput != null ? ceilToPeriodStart(field, upperOutput, outputTimeUnit, inputTimeUnit) : null;
 
-      // DATE_TRUNC reads longs, but a range compares in the input type. Floating point can collapse adjacent
-      // bounds and string ordering is lexicographic. Leave unresolved expressions (e.g. COALESCE) alone as well.
-      Expression expression = dateTruncOperands.get(1);
-      DataType type = schema != null ? NumericalFilterOptimizer.getDataType(expression, schema) : null;
-      if (type != DataType.INT && type != DataType.LONG && type != DataType.TIMESTAMP) {
-        return;
-      }
       // Keep the range index usable even when the forward index is disabled.
-      boolean includeUpper = type == DataType.INT && upperValue != null && upperValue == (long) Integer.MAX_VALUE + 1;
-      if (includeUpper) {
-        upperValue = (long) Integer.MAX_VALUE;
-      }
-      // The raw range evaluator subtracts one from an exclusive upper bound.
-      if (type == DataType.INT && (isOutOfIntRange(lowerValue) || isOutOfIntRange(upperValue)
-          || (upperValue != null && upperValue == Integer.MIN_VALUE))) {
-        return;
+      boolean includeUpper = false;
+      if (type == DataType.INT) {
+        if ((lowerValue != null && lowerValue > Integer.MAX_VALUE)
+            || (upperValue != null && upperValue <= Integer.MIN_VALUE)) {
+          rewriteToRange(filterFunction, expression, new Range(0L, true, 0L, false).getRangeString());
+          return;
+        }
+        if (lowerValue != null && lowerValue < Integer.MIN_VALUE) {
+          lowerValue = (long) Integer.MIN_VALUE;
+        }
+        if (upperValue != null && upperValue > Integer.MAX_VALUE) {
+          upperValue = (long) Integer.MAX_VALUE;
+          includeUpper = true;
+        }
       }
 
       // Step 3: Rewrite the filter function
@@ -541,8 +552,9 @@ public class TimePredicateFilterOptimizer implements FilterOptimizer {
     }
   }
 
-  private static boolean isOutOfIntRange(@Nullable Long value) {
-    return value != null && (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE);
+  @Nullable
+  private static Long exclusiveUpper(long value) {
+    return value == Long.MAX_VALUE ? null : value + 1;
   }
 
   private static TimeUnit getTimeUnit(Expression expression) {

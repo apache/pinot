@@ -190,6 +190,11 @@ public class ForwardIndexDisabledSingleValueQueriesTest extends BaseQueriesTest 
     String control = "SELECT COUNT(*) FROM testTable WHERE column6 >= 1700000000";
     assertEquals(getBrokerResponseForOptimizedQuery(query, SCHEMA).getResultTable().getRows().get(0)[0],
         getBrokerResponse(control).getResultTable().getRows().get(0)[0]);
+    query = "SELECT COUNT(*) FROM testTable WHERE dateTrunc('SECOND', column6, 'SECONDS', 'UTC', 'DAYS') "
+        + "BETWEEN 20000 AND 24855";
+    control = "SELECT COUNT(*) FROM testTable WHERE column6 >= 1728000000";
+    assertEquals(getBrokerResponseForOptimizedQuery(query, SCHEMA).getResultTable().getRows().get(0)[0],
+        getBrokerResponse(control).getResultTable().getRows().get(0)[0]);
   }
 
   @Test

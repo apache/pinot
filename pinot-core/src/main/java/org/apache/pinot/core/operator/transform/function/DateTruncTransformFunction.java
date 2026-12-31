@@ -19,6 +19,7 @@
 package org.apache.pinot.core.operator.transform.function;
 
 import com.google.common.base.Preconditions;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -115,10 +116,12 @@ public class DateTruncTransformFunction extends BaseTransformFunction {
       RoaringBitmap nulls = _mainTransformFunction.getNullBitmap(valueBlock);
       if (nulls != null && !nulls.isEmpty()) {
         // The default null placeholder ("null") cannot be parsed as a long.
+        // Column readers require integral strings. BaseTransformFunction uses BigDecimal for expressions.
+        boolean column = _mainTransformFunction instanceof IdentifierTransformFunction;
         String[] values = _mainTransformFunction.transformToStringValuesSV(valueBlock);
         RoaringBitmapUtils.forEachUnset(length, nulls.getIntIterator(), (from, to) -> {
           for (int i = from; i < to; i++) {
-            _longValuesSV[i] = truncate(Long.parseLong(values[i]));
+            _longValuesSV[i] = truncate(column ? Long.parseLong(values[i]) : new BigDecimal(values[i]).longValue());
           }
         });
         return _longValuesSV;

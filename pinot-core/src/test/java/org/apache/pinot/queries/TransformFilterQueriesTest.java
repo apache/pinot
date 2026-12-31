@@ -81,6 +81,8 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
     record.putValue(STRING_COLUMN, stringValue);
     record.putValue("ts", intValue == 1 ? "1700000000" : null);
 
+    record.putValue("valDouble", intValue == 1 ? 1.5 : null);
+    record.putValue("valLong", intValue == 1 ? 1L : null);
     return record;
   }
 
@@ -97,7 +99,9 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
 
     _schema = new Schema.SchemaBuilder().addSingleValueDimension(INT_COLUMN, FieldSpec.DataType.INT)
         .addSingleValueDimension(STRING_COLUMN, FieldSpec.DataType.STRING)
-        .addSingleValueDimension("ts", FieldSpec.DataType.STRING).build();
+        .addSingleValueDimension("ts", FieldSpec.DataType.STRING)
+        .addSingleValueDimension("valDouble", FieldSpec.DataType.DOUBLE)
+        .addSingleValueDimension("valLong", FieldSpec.DataType.LONG).build();
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
         .setNoDictionaryColumns(List.of(STRING_COLUMN, INT_COLUMN)).build();
     SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, _schema);
@@ -127,6 +131,22 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
     String query = "SELECT COUNT(*) FROM testTable WHERE dateTrunc('SECOND', ts, 'SECONDS') = 1700000000 "
         + "OPTION(enableNullHandling=true)";
     assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], 4L);
+    for (String condition : List.of("", "intColumn = 1 AND ")) {
+      query = "SELECT COUNT(*) FROM testTable WHERE " + condition
+          + "dateTrunc('SECOND', CAST(valDouble AS VARCHAR), 'SECONDS') = 1 OPTION(enableNullHandling=true)";
+      assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], 4L);
+    }
+  }
+
+  @Test
+  public void testDateTruncImpossibleRange() {
+    for (String comparison : List.of("< '-9223372036854775808'", "> 9223372036854775807")) {
+      String filter = "dateTrunc('DAY', valLong) " + comparison;
+      String query = "SELECT COUNT(*) FROM testTable WHERE " + filter + " OPTION(enableNullHandling=true)";
+      assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], 0L);
+      query = "SELECT COUNT(*) FROM testTable WHERE NOT (" + filter + ") OPTION(enableNullHandling=true)";
+      assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], 4L);
+    }
   }
 
   @Test

@@ -231,7 +231,8 @@ public class TimePredicateFilterOptimizerTest {
     // Invalid time
     testInvalidFilterOptimizer("datetrunc('DAY', col) > 1620777600000.5");
     // No day starts after this time
-    testInvalidFilterOptimizer("datetrunc('DAY', col) <= 9223372036854775807");
+    testDateTrunc("datetrunc('SECOND', col, 'NANOSECONDS') BETWEEN 1700000000000000000 AND 9223372036854775807",
+        new Range(1700000000000000000L, true, null, false));
     testInvalidFilterOptimizer("datetrunc('DAY', col, 'DAYS') > 9223372036854775806");
 
     // TODO: Currently time filter optimizers do not support 'literal = func()' syntax
@@ -283,8 +284,10 @@ public class TimePredicateFilterOptimizerTest {
         new Range(1620777600L, true, 1620950400L, false));
     // Bounds out of the INT range cannot be applied to an INT column
     testDateTrunc("datetrunc('DAY', col, 'SECONDS') < 4102444800", new Range(null, false, 4102444800L, false));
-    testInvalidFilterOptimizer("datetrunc('DAY', intCol, 'SECONDS') < 4102444800");
-    testInvalidFilterOptimizer("datetrunc('DAY', intCol, 'SECONDS') >= -4102444800");
+    testDateTrunc("datetrunc('DAY', intCol, 'SECONDS') < 4102444800",
+        new Range(null, false, 2147483647L, true));
+    testDateTrunc("datetrunc('DAY', intCol, 'SECONDS') >= -4102444800",
+        new Range(-2147483648L, true, null, false));
     testDateTrunc("datetrunc('DAY', intCol, 'DAYS') BETWEEN 18759 AND 2147483647",
         new Range(18759L, true, 2147483647L, true));
     // With a cast, the target type matters instead of the type of the column
@@ -292,7 +295,8 @@ public class TimePredicateFilterOptimizerTest {
         new Range(18759L, true, 2147483647L, true));
     testInvalidFilterOptimizer("datetrunc('DAY', CAST(intCol AS DOUBLE), 'SECONDS') < 4102444800");
     testInvalidFilterOptimizer("datetrunc('SECOND', COALESCE(intCol, intCol), 'SECONDS') = 2147483647");
-    testInvalidFilterOptimizer("datetrunc('SECOND', CAST(col AS INT), 'SECONDS') < -2147483648");
+    testDateTrunc("datetrunc('SECOND', CAST(col AS INT), 'SECONDS') < -2147483648",
+        new Range(0L, true, 0L, false));
   }
 
   @Test
