@@ -118,5 +118,21 @@ try (PinotAdminClient client =
 ## Notes for backfilling upsert table
  - To correctly partition the output segments by the primary key, the Flink job *must* also include the partitionCustom operator with the same stream partition logic before the Sink operator
  - The parallelism of the job *must* be set the same as the number of partitions of the Pinot table(same as upstream), so that the sink in each task executor can generate the segment of same partitions.
- - The segment naming strategy is crucial for upsert table backfill with right segment assignmets and only UploadedRealtimeSegmentNameGenerator will be used even if any other segment name type is specified in BatchConfig.
- - It’s important to plan the resource usage to avoid capacity issues such as out of memory. In particular, Pinot sink has an in-memory buffer of records, and it flushes when the threshold is reached. Currently, the threshold on the number of records is supported via the config of `segmentFlushMaxNumRecords`. In the future, we could add other types of threshold such as the memory usage of the buffer.
+ - The segment naming strategy is crucial for upsert table backfill with right segment assignments and only UploadedRealtimeSegmentNameGenerator will be used even if any other segment name type is specified in BatchConfig.
+ - It’s important to plan the resource usage to avoid capacity issues such as running out of local disk. Each sink subtask buffers records in a local file and builds a segment when `segmentFlushMaxNumRecords` is reached, so both the buffer and the built segment need room on the task manager's disk (see [How the sink writes segments](#how-the-sink-writes-segments)).
+
+## How the sink writes segments
+ - Each sink subtask appends incoming records to an Avro buffer file under `java.io.tmpdir`
+   (`segment_writer_staging_<table>_<subtask>_<timestamp>/buffer_dir/buffer_file`). Records are not held in memory.
+ - When `segmentFlushMaxNumRecords` records are buffered (default 500000), on every checkpoint, and at end of input,
+   the subtask builds a segment from the buffer, writes it as a `.tar.gz` and uploads it to the controller on a
+   background thread pool (`executorPoolSize` threads, default 5).
+ - The constructors that take a `controllerBaseUrl` set `push.controllerUri` to that URL and `outputDirURI` to
+   `/tmp/pinotoutput`, overriding any values in the table's batch config. Segment tar files are written to that local
+   directory before upload. With the constructors that don't take a `controllerBaseUrl`, both must already be set in
+   the table's batch config.
+ - Delivery is at-least-once. On a checkpoint the sink waits for all pending uploads, but if the job fails and restarts,
+   records after the last completed checkpoint are replayed and can end up in new segments. For non-upsert tables this
+   can mean duplicate rows; upsert tables deduplicate them by primary key.
+ - `PinotSinkFunction` is a deprecated alias kept for source compatibility. Flink 2.x removed the `SinkFunction` API, so
+   use `PinotSink` with `DataStream#sinkTo(Sink)`.
