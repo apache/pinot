@@ -37,6 +37,7 @@ import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
@@ -67,6 +68,7 @@ import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
 import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.segment.spi.index.TextIndexConfig;
 import org.apache.pinot.segment.spi.index.multicolumntext.MultiColumnTextMetadata;
 import org.apache.pinot.segment.spi.index.startree.AggregationFunctionColumnPair;
 import org.apache.pinot.spi.annotations.FunctionVolatility;
@@ -314,6 +316,7 @@ public final class TableConfigUtils {
     Map<String, FieldIndexConfigs> configs = FieldIndexConfigsUtil.createIndexConfigsByColName(tableConfig, schema);
     List<FieldConfig> migrated = new ArrayList<>(fields.size());
     for (FieldConfig field : fields) {
+      FieldIndexConfigs columnConfigs = configs.get(field.getName());
       Map<String, String> properties = field.getProperties() == null
           ? new HashMap<>() : new HashMap<>(field.getProperties());
       boolean legacyForward = field.hasFieldLevelEncodingType() || field.hasFieldLevelCompressionCodec()
@@ -327,8 +330,8 @@ public final class TableConfigUtils {
       // Keep templates in their original representation so ConfigUtils can resolve them when the config is read.
       // The legacy disabled path also ignores other forward settings, including invalid latent values.
       if (Boolean.parseBoolean(properties.get(FieldConfig.FORWARD_INDEX_DISABLED))
-          || properties.values().stream().anyMatch(value ->
-              value != null && value.endsWith("}") && (value.startsWith("${") || value.startsWith("$${")))
+          || properties.values().stream().anyMatch(TableConfigUtils::isTemplateLike)
+          || hasTemplateLikeLegacyTextValue(field, columnConfigs)
           || (!legacyForward && !legacyPropertyIndex)) {
         migrated.add(field);
         continue;
@@ -375,7 +378,7 @@ public final class TableConfigUtils {
       for (Map.Entry<FieldConfig.IndexType, IndexType<?, ?, ?>> entry : propertyIndexes.entrySet()) {
         if (indexTypes.contains(entry.getKey())) {
           IndexType<?, ?, ?> index = entry.getValue();
-          indexes.set(index.getPrettyName(), configs.get(field.getName()).getConfig(index).toJsonNode());
+          indexes.set(index.getPrettyName(), columnConfigs.getConfig(index).toJsonNode());
         }
       }
       indexTypes.removeAll(propertyIndexes.keySet());
@@ -389,6 +392,20 @@ public final class TableConfigUtils {
     }
     tableConfig.setFieldConfigList(migrated);
     return true;
+  }
+
+  private static boolean isTemplateLike(@Nullable String value) {
+    return value != null && value.endsWith("}") && (value.startsWith("${") || value.startsWith("$${"));
+  }
+
+  private static boolean hasTemplateLikeLegacyTextValue(FieldConfig field, FieldIndexConfigs columnConfigs) {
+    if (!field.getIndexTypes().contains(FieldConfig.IndexType.TEXT)) {
+      return false;
+    }
+    // Splitting legacy text options can expose literals that would be resolved as templates in JSON arrays.
+    TextIndexConfig text = columnConfigs.getConfig(StandardIndexes.text());
+    return Stream.of(text.getStopWordsInclude(), text.getStopWordsExclude(), text.getLuceneAnalyzerClassArgs(),
+        text.getLuceneAnalyzerClassArgTypes()).flatMap(List::stream).anyMatch(TableConfigUtils::isTemplateLike);
   }
 
   private static void validateEffectiveTableConfig(TableConfig tableConfig, Schema schema,
@@ -3179,10 +3196,12 @@ public final class TableConfigUtils {
     return relevantTenants.contains(tenantName);
   }
 
-  private static void validateGorillaCompressionCodecIfPresent(ForwardIndexConfig forwardIndexConfig,
+  private static void validateGorillaCompressionCodecIfPresent(@Nullable ForwardIndexConfig forwardIndexConfig,
       FieldSpec fieldSpec, String column) {
-    FieldConfig.CompressionCodec compressionCodec =
-        forwardIndexConfig != null ? forwardIndexConfig.getCompressionCodec() : null;
+    if (forwardIndexConfig == null || forwardIndexConfig.isDisabled()) {
+      return;
+    }
+    FieldConfig.CompressionCodec compressionCodec = forwardIndexConfig.getCompressionCodec();
     if (compressionCodec == null) {
       return;
     }

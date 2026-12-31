@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 import org.apache.pinot.common.tier.TierFactory;
+import org.apache.pinot.common.utils.config.TableConfigSerDeUtils;
 import org.apache.pinot.segment.local.utils.TableConfigUtils.ValidationType;
 import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.segment.spi.Constants;
@@ -42,6 +43,7 @@ import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
 import org.apache.pinot.segment.spi.index.IndexService;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
+import org.apache.pinot.segment.spi.index.TextIndexConfig;
 import org.apache.pinot.segment.spi.index.startree.AggregationFunctionColumnPair;
 import org.apache.pinot.spi.config.ConfigUtils;
 import org.apache.pinot.spi.config.table.BloomFilterConfig;
@@ -1518,7 +1520,8 @@ public class TableConfigUtilsTest {
         .addSingleValueDimension("geometry", DataType.BYTES)
         .addMultiValueDimension("vector", DataType.FLOAT)
         .addSingleValueDimension("partial", DataType.STRING)
-        .addSingleValueDimension("untouched", DataType.INT).build();
+        .addSingleValueDimension("untouched", DataType.INT)
+        .addSingleValueDimension("fineGeometry", DataType.BYTES).build();
     FieldConfig message = new FieldConfig.Builder("message").withEncodingType(FieldConfig.EncodingType.DICTIONARY)
         .withCompressionCodec(CompressionCodec.SNAPPY).withIndexTypes(List.of(FieldConfig.IndexType.TEXT))
         .withProperties(Map.of(FieldConfig.RAW_INDEX_WRITER_VERSION, "4",
@@ -1535,7 +1538,9 @@ public class TableConfigUtilsTest {
             .withIndexes(JsonUtils.stringToJsonNode("{\"forward\":{\"encodingType\":\"RAW\","
                 + "\"configs\":{\"future\":\"keep\"},\"futureProperty\":42}}"))
             .withProperties(Map.of(FieldConfig.RAW_INDEX_WRITER_VERSION, "2")).build(),
-        new FieldConfig.Builder("untouched").build());
+        new FieldConfig.Builder("untouched").build(),
+        new FieldConfig.Builder("fineGeometry").withIndexTypes(List.of(FieldConfig.IndexType.H3))
+            .withProperties(Map.of("resolutions", "15")).build());
     TableConfig table = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
         .setNoDictionaryColumns(List.of("message")).setFieldConfigList(originalFields).build();
     Map<String, FieldIndexConfigs> before = FieldIndexConfigsUtil.createIndexConfigsByColName(table, schema);
@@ -1546,6 +1551,9 @@ public class TableConfigUtilsTest {
         assertEquals(after.get(column).getConfig(index), before.get(column).getConfig(index), column + "/" + index);
       }
     }
+    TableConfig persisted = TableConfigSerDeUtils.fromZNRecord(TableConfigSerDeUtils.toZNRecord(table));
+    assertEquals(StandardIndexes.h3().getConfig(persisted, schema).get("fineGeometry").getResolution()
+        .getLowestResolution(), 15);
     FieldConfig migrated = table.getFieldConfigList().get(0);
     assertFalse(migrated.hasFieldLevelEncodingType());
     assertFalse(migrated.hasFieldLevelCompressionCodec());
@@ -1573,27 +1581,41 @@ public class TableConfigUtilsTest {
   @Test
   // Exercise properties from legacy configs that are resolved when read from storage.
   @SuppressWarnings("removal")
-  public void testMigrationPreservesLegacyPropertyTemplates() {
+  public void testMigrationPreservesLegacyPropertyTemplates()
+      throws IOException {
     Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
         .addSingleValueDimension("disabled", DataType.STRING).addSingleValueDimension("derive", DataType.STRING)
+        .addSingleValueDimension("includeWords", DataType.STRING)
+        .addSingleValueDimension("excludeWords", DataType.STRING)
         .build();
     FieldConfig disabled = new FieldConfig.Builder("disabled")
         .withProperties(Map.of(FieldConfig.FORWARD_INDEX_DISABLED, "${DISABLED:true}")).build();
     FieldConfig derive = new FieldConfig.Builder("derive").withEncodingType(FieldConfig.EncodingType.RAW)
         .withProperties(Map.of(FieldConfig.DERIVE_NUM_DOCS_PER_CHUNK_RAW_INDEX_KEY, "${DERIVE:true}")).build();
+    FieldConfig includeWords = new FieldConfig.Builder("includeWords")
+        .withIndexTypes(List.of(FieldConfig.IndexType.TEXT))
+        .withProperties(Map.of(FieldConfig.TEXT_INDEX_STOP_WORD_INCLUDE_KEY, "a,${STOP_WORD}")).build();
+    FieldConfig excludeWords = new FieldConfig.Builder("excludeWords")
+        .withIndexTypes(List.of(FieldConfig.IndexType.TEXT))
+        .withProperties(Map.of(FieldConfig.TEXT_INDEX_STOP_WORD_EXCLUDE_KEY, " $${STOP_WORD} ")).build();
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
-        .setFieldConfigList(List.of(disabled, derive)).build();
+        .setFieldConfigList(List.of(disabled, derive, includeWords, excludeWords)).build();
     TableConfig migrated = new TableConfig(tableConfig);
     TableConfigUtils.validateUnresolved(migrated, schema, null, null, true);
+    TableConfig persisted = TableConfigSerDeUtils.fromZNRecord(TableConfigSerDeUtils.toZNRecord(migrated));
     for (boolean enabled : List.of(true, false)) {
-      Map<String, String> overrides = enabled ? Map.of() : Map.of("DISABLED", "false", "DERIVE", "false");
+      Map<String, String> overrides = enabled ? Map.of()
+          : Map.of("DISABLED", "false", "DERIVE", "false", "STOP_WORD", "replacement");
       Map<String, ForwardIndexConfig> before = StandardIndexes.forward().getConfig(
           ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(overrides, tableConfig), schema);
-      Map<String, ForwardIndexConfig> after = StandardIndexes.forward().getConfig(
-          ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(overrides, migrated), schema);
+      TableConfig resolved = ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(overrides, persisted);
+      Map<String, ForwardIndexConfig> after = StandardIndexes.forward().getConfig(resolved, schema);
       assertEquals(after, before);
       assertEquals(after.get("disabled").isDisabled(), enabled);
       assertEquals(after.get("derive").isDeriveNumDocsPerChunk(), enabled);
+      Map<String, TextIndexConfig> textConfigs = StandardIndexes.text().getConfig(resolved, schema);
+      assertEquals(textConfigs.get("includeWords").getStopWordsInclude(), List.of("a", "${STOP_WORD}"));
+      assertEquals(textConfigs.get("excludeWords").getStopWordsExclude(), List.of("$${STOP_WORD}"));
     }
   }
 
@@ -1651,10 +1673,19 @@ public class TableConfigUtilsTest {
           .build();
       tableConfig.setFieldConfigList(Arrays.asList(fieldConfig));
       TableConfigUtils.validate(tableConfig, schema);
+      fail("Should reject DELTADELTA on a STRING forward index");
     } catch (Exception e) {
       assertEquals(e.getMessage(),
           "Compression codec DELTADELTA can only be used on INT/LONG data types, found STRING for column: myCol1");
     }
+
+    ObjectNode disabledForwardIndexes = JsonUtils.newObjectNode();
+    disabledForwardIndexes.putObject("forward").put("disabled", true).put("compressionCodec", "DELTA");
+    disabledForwardIndexes.putObject("inverted");
+    TableConfig disabledForward = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
+        .setFieldConfigList(List.of(new FieldConfig.Builder("myCol1").withIndexes(disabledForwardIndexes).build()))
+        .build();
+    TableConfigUtils.validateUnresolved(disabledForward, schema, null, null, false);
 
     try {
       FieldConfig fieldConfig = fieldConfigBuilderWithForwardEncoding("myCol2", FieldConfig.EncodingType.RAW)

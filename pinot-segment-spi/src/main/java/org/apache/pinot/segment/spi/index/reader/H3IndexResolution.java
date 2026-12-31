@@ -66,7 +66,7 @@ public class H3IndexResolution {
 
   public List<Integer> getResolutions() {
     List<Integer> res = new ArrayList<>();
-    for (int i = 0; i < 15; i++) {
+    for (int i = 0; i < Short.SIZE; i++) {
       if ((_resolutions & (1 << i)) != 0) {
         res.add(i);
       }

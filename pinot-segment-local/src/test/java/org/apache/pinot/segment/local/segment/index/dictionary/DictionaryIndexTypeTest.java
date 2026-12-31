@@ -26,6 +26,7 @@ import org.apache.pinot.segment.local.segment.index.AbstractSerdeIndexContract;
 import org.apache.pinot.segment.local.segment.index.forward.ForwardIndexType;
 import org.apache.pinot.segment.spi.index.DictionaryIndexConfig;
 import org.apache.pinot.segment.spi.index.FieldIndexConfigs;
+import org.apache.pinot.segment.spi.index.ForwardIndexConfig;
 import org.apache.pinot.segment.spi.index.IndexType;
 import org.apache.pinot.segment.spi.index.StandardIndexes;
 import org.apache.pinot.spi.config.table.FieldConfig;
@@ -469,7 +470,8 @@ public class DictionaryIndexTypeTest {
         throws IOException {
       addFieldIndexConfig("{"
           + "\"name\": \"dimInt\","
-          + "\"encodingType\": \"DICTIONARY\""
+          + "\"encodingType\": \"DICTIONARY\","
+          + "\"properties\": {\"rawIndexWriterVersion\": \"2\", \"deriveNumDocsPerChunkForRawIndex\": \"true\"}"
           + "}");
       _tableConfig.getIndexingConfig().setNoDictionaryColumns(
           JsonUtils.stringToObject("[\"dimInt\"]", _stringListTypeRef));
@@ -478,6 +480,9 @@ public class DictionaryIndexTypeTest {
 
       final FieldConfig fieldConfig = getFieldConfigByColumn("dimInt");
       assertForwardEncoding(fieldConfig, FieldConfig.EncodingType.RAW);
+      ForwardIndexConfig forwardConfig = getActualConfig("dimInt", StandardIndexes.forward());
+      Assert.assertEquals(forwardConfig.getRawIndexWriterVersion(), 2);
+      assertTrue(forwardConfig.isDeriveNumDocsPerChunk());
 
       final long count = _tableConfig.getFieldConfigList().stream()
           .filter(fc -> fc.getName().equals("dimInt"))

@@ -53,6 +53,7 @@ import javax.ws.rs.core.Context;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import javax.ws.rs.core.Response;
+import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.exception.SchemaBackwardIncompatibleException;
 import org.apache.pinot.common.exception.TableConfigBackwardIncompatibleException;
@@ -287,7 +288,8 @@ public class TableConfigsRestletResource {
       throw new ControllerApplicationException(LOGGER, "Permission denied", Response.Status.FORBIDDEN);
     }
 
-    validateConfig(tableConfigs, databaseName, skipTypes, httpHeaders);
+    ExistingTableConfigs existingTableConfigs =
+        validateConfig(tableConfigs, databaseName, skipTypes, httpHeaders, null, false);
     tableConfigs.setTableName(rawTableName);
 
     offlineTableConfig = tableConfigs.getOffline();
@@ -295,8 +297,8 @@ public class TableConfigsRestletResource {
     Schema schema = tableConfigs.getSchema();
 
     try {
+      tuneAndMigrate(tableConfigs, skipTypes, existingTableConfigs);
       if (offlineTableConfig != null) {
-        applyTuning(offlineTableConfig, schema);
         MaterializedViewSourceAuthorization.check(offlineTableConfig, httpHeaders, _pinotHelixResourceManager,
             _accessControlFactory);
         if (!ignoreActiveTasks) {
@@ -304,7 +306,6 @@ public class TableConfigsRestletResource {
         }
       }
       if (realtimeTableConfig != null) {
-        applyTuning(realtimeTableConfig, schema);
         MaterializedViewSourceAuthorization.check(realtimeTableConfig, httpHeaders, _pinotHelixResourceManager,
             _accessControlFactory);
         if (!ignoreActiveTasks) {
@@ -442,6 +443,7 @@ public class TableConfigsRestletResource {
     Pair<Schema, Integer> storedSchemaWithVersion;
     Map<TableType, TableConfig> storedTableConfigs = new LinkedHashMap<>();
     Map<TableType, Integer> expectedVersions = new LinkedHashMap<>();
+    ExistingTableConfigs existingTableConfigs;
     TableType typeToCreate = null;
     try {
       parsedUpdate = parseTableConfigsUpdate(tableConfigsStr);
@@ -484,8 +486,8 @@ public class TableConfigsRestletResource {
             TableConfigRedactionUtils.restoreRedactedValues(realtimeTableConfig, storedRealtimeTableConfig);
       }
       tableConfigs = new TableConfigs(tableName, tableConfigs.getSchema(), offlineTableConfig, realtimeTableConfig);
-      validateConfig(tableConfigs, databaseName, skipTypes, headers,
-          new ExistingTableConfigs(storedOfflineTableConfig, storedRealtimeTableConfig));
+      existingTableConfigs = new ExistingTableConfigs(storedOfflineTableConfig, storedRealtimeTableConfig);
+      validateConfig(tableConfigs, databaseName, skipTypes, headers, existingTableConfigs, false);
     } catch (IOException e) {
       throw new ControllerApplicationException(LOGGER, "Invalid TableConfigs JSON", Response.Status.BAD_REQUEST);
     } catch (UnresolvedCredentialException e) {
@@ -523,9 +525,7 @@ public class TableConfigsRestletResource {
       if (realtimeTableConfig != null) {
         submittedTableConfigs.put(TableType.REALTIME, realtimeTableConfig);
       }
-      for (TableConfig tableConfig : submittedTableConfigs.values()) {
-        applyTuning(tableConfig, schema);
-      }
+      tuneAndMigrate(tableConfigs, skipTypes, existingTableConfigs);
       for (TableConfig tableConfig : submittedTableConfigs.values()) {
         MaterializedViewSourceAuthorization.check(tableConfig, headers, _pinotHelixResourceManager,
             _accessControlFactory);
@@ -681,7 +681,7 @@ public class TableConfigsRestletResource {
       @QueryParam("validationTypesToSkip") @Nullable String typesToSkip, @Context HttpHeaders httpHeaders,
       @Context Request request) {
     Pair<TableConfigs, Map<String, Object>> tableConfigsAndUnrecognizedProps =
-        parseAndValidateTableConfigs(tableConfigsStr, typesToSkip, httpHeaders, request);
+        parseAndValidateTableConfigs(tableConfigsStr, typesToSkip, httpHeaders, request, false);
     TableConfigs tableConfigs = tableConfigsAndUnrecognizedProps.getLeft();
     ObjectNode response = JsonUtils.objectToJsonNode(tableConfigs).deepCopy();
     response.set("unrecognizedProperties", JsonUtils.objectToJsonNode(tableConfigsAndUnrecognizedProps.getRight()));
@@ -702,22 +702,15 @@ public class TableConfigsRestletResource {
       @QueryParam("validationTypesToSkip") @Nullable String typesToSkip, @Context HttpHeaders httpHeaders,
       @Context Request request) {
     Pair<TableConfigs, Map<String, Object>> tableConfigsAndUnrecognizedProps =
-        parseAndValidateTableConfigs(tableConfigsStr, typesToSkip, httpHeaders, request);
+        parseAndValidateTableConfigs(tableConfigsStr, typesToSkip, httpHeaders, request, true);
     TableConfigs tableConfigs = tableConfigsAndUnrecognizedProps.getLeft();
-    Schema schema = tableConfigs.getSchema();
-    if (tableConfigs.getOffline() != null) {
-      applyTuning(tableConfigs.getOffline(), schema);
-    }
-    if (tableConfigs.getRealtime() != null) {
-      applyTuning(tableConfigs.getRealtime(), schema);
-    }
     ObjectNode response = JsonUtils.objectToJsonNode(tableConfigs).deepCopy();
     response.set("unrecognizedProperties", JsonUtils.objectToJsonNode(tableConfigsAndUnrecognizedProps.getRight()));
     return response.toString();
   }
 
   private Pair<TableConfigs, Map<String, Object>> parseAndValidateTableConfigs(String tableConfigsStr,
-      @Nullable String typesToSkip, HttpHeaders httpHeaders, Request request) {
+      @Nullable String typesToSkip, HttpHeaders httpHeaders, Request request, boolean tune) {
     EnumSet<ValidationType> skipTypes = TableConfigValidationUtils.parseValidationTypesToSkip(typesToSkip);
     Pair<TableConfigs, Map<String, Object>> tableConfigsAndUnrecognizedProps;
     try {
@@ -738,7 +731,8 @@ public class TableConfigsRestletResource {
       throw new ControllerApplicationException(LOGGER, "Permission denied", Response.Status.FORBIDDEN);
     }
 
-    validateConfig(tableConfigs, databaseName, skipTypes, httpHeaders);
+    ExistingTableConfigs existingTableConfigs = validateConfig(tableConfigs, databaseName, skipTypes, httpHeaders,
+        null, !tune && _controllerConf.isAutoMigrateLegacyFieldConfigsEnabled());
     tableConfigs.setTableName(rawTableName);
 
     // Cluster-aware validations are exclusive to the validate/tune pre-flight endpoints so that users get fail-fast
@@ -762,6 +756,9 @@ public class TableConfigsRestletResource {
           Response.Status.BAD_REQUEST);
     }
 
+    if (tune) {
+      tuneAndMigrate(tableConfigs, skipTypes, existingTableConfigs);
+    }
     return tableConfigsAndUnrecognizedProps;
   }
 
@@ -780,15 +777,43 @@ public class TableConfigsRestletResource {
     TableConfigUtils.ensureStorageQuotaConstraints(tableConfig, _controllerConf.getDimTableMaxSize());
   }
 
-  /// Validates the provided TableConfigs. Hybrid table validation is performed only on the provided
-  /// configs and does not check for conflicts with existing tables in the cluster.
-  private void validateConfig(TableConfigs tableConfigs, String database,
-      @Nullable EnumSet<ValidationType> skipTypes, HttpHeaders headers) {
-    validateConfig(tableConfigs, database, skipTypes, headers, null);
+  private void tuneAndMigrate(TableConfigs tableConfigs, @Nullable EnumSet<ValidationType> skipTypes,
+      ExistingTableConfigs existingTableConfigs) {
+    Schema schema = tableConfigs.getSchema();
+    TableConfig offline = tableConfigs.getOffline();
+    TableConfig realtime = tableConfigs.getRealtime();
+    if (offline != null) {
+      applyTuning(offline, schema);
+    }
+    if (realtime != null) {
+      applyTuning(realtime, schema);
+    }
+    if (!_controllerConf.isAutoMigrateLegacyFieldConfigsEnabled()) {
+      return;
+    }
+    // Derive explicit encodings from the tuned config, which can disable dictionaries for additional columns.
+    try {
+      if (offline != null) {
+        validateTableConfig(offline, schema, skipTypes, existingTableConfigs._offline, true);
+      }
+      if (realtime != null) {
+        validateTableConfig(realtime, schema, skipTypes, existingTableConfigs._realtime, true);
+      }
+      if (offline != null && realtime != null) {
+        TableConfigUtils.verifyHybridTableConfigs(tableConfigs.getTableName(), offline, realtime);
+      }
+    } catch (Exception e) {
+      throw new ControllerApplicationException(LOGGER,
+          redactedTableConfigsError("Invalid TableConfigs: " + tableConfigs.getTableName(), e, tableConfigs),
+          Response.Status.BAD_REQUEST);
+    }
   }
 
-  private void validateConfig(TableConfigs tableConfigs, String database, @Nullable EnumSet<ValidationType> skipTypes,
-      HttpHeaders headers, @Nullable ExistingTableConfigs existingTableConfigs) {
+  /// Validates the provided TableConfigs. Hybrid table validation is performed only on the provided
+  /// configs and does not check for conflicts with existing tables in the cluster.
+  private ExistingTableConfigs validateConfig(TableConfigs tableConfigs, String database,
+      @Nullable EnumSet<ValidationType> skipTypes, HttpHeaders headers,
+      @Nullable ExistingTableConfigs existingTableConfigs, boolean previewMigration) {
     String rawTableName = DatabaseUtils.translateTableName(tableConfigs.getTableName(), database);
     TableConfig offlineTableConfig = tableConfigs.getOffline();
     TableConfig realtimeTableConfig = tableConfigs.getRealtime();
@@ -814,20 +839,20 @@ public class TableConfigsRestletResource {
       SchemaUtils.validate(schema);
       // Query names follow the cluster's case setting, as through the schema API
       schema.validateQueryNames(_pinotHelixResourceManager.getTableCache().isIgnoreCase());
+      // /validate preserves configs awaiting tuning. /tune previews their migration after applying the tuners.
+      TableConfig existingOfflineTableConfig = null;
+      TableConfig existingRealtimeTableConfig = null;
       if (offlineTableConfig != null) {
         String offlineRawTableName = DatabaseUtils.translateTableName(
             TableNameBuilder.extractRawTableName(offlineTableConfig.getTableName()), database);
         Preconditions.checkState(offlineRawTableName.equals(rawTableName),
             "Name in 'offline' table config: %s must be equal to 'tableName': %s", offlineRawTableName, rawTableName);
         TableConfigUtils.validateTableName(offlineTableConfig);
-        TableConfig existingOfflineTableConfig = existingTableConfigs != null
+        existingOfflineTableConfig = existingTableConfigs != null
             ? existingTableConfigs._offline : _pinotHelixResourceManager.getOfflineTableConfig(rawTableName, false,
                 false);
-        TableConfigUtils.validateUnresolved(offlineTableConfig, schema, skipTypes,
-            existingOfflineTableConfig,
-            _controllerConf.isAutoMigrateLegacyFieldConfigsEnabled());
-        TaskConfigUtils.validateTaskConfigs(tableConfigs.getOffline(), schema, _pinotTaskManager, skipTypes);
-        TableConfigValidatorRegistry.validate(offlineTableConfig, schema);
+        validateTableConfig(offlineTableConfig, schema, skipTypes, existingOfflineTableConfig,
+            previewMigration && CollectionUtils.isEmpty(offlineTableConfig.getTunerConfigsList()));
       }
       if (realtimeTableConfig != null) {
         String realtimeRawTableName = DatabaseUtils.translateTableName(
@@ -835,23 +860,29 @@ public class TableConfigsRestletResource {
         Preconditions.checkState(realtimeRawTableName.equals(rawTableName),
             "Name in 'realtime' table config: %s must be equal to 'tableName': %s", realtimeRawTableName, rawTableName);
         TableConfigUtils.validateTableName(realtimeTableConfig);
-        TableConfig existingRealtimeTableConfig = existingTableConfigs != null
+        existingRealtimeTableConfig = existingTableConfigs != null
             ? existingTableConfigs._realtime : _pinotHelixResourceManager.getRealtimeTableConfig(rawTableName, false,
                 false);
-        TableConfigUtils.validateUnresolved(realtimeTableConfig, schema, skipTypes,
-            existingRealtimeTableConfig,
-            _controllerConf.isAutoMigrateLegacyFieldConfigsEnabled());
-        TaskConfigUtils.validateTaskConfigs(tableConfigs.getRealtime(), schema, _pinotTaskManager, skipTypes);
-        TableConfigValidatorRegistry.validate(realtimeTableConfig, schema);
+        validateTableConfig(realtimeTableConfig, schema, skipTypes, existingRealtimeTableConfig,
+            previewMigration && CollectionUtils.isEmpty(realtimeTableConfig.getTunerConfigsList()));
       }
       if (offlineTableConfig != null && realtimeTableConfig != null) {
         TableConfigUtils.verifyHybridTableConfigs(rawTableName, offlineTableConfig, realtimeTableConfig);
       }
+      return new ExistingTableConfigs(existingOfflineTableConfig, existingRealtimeTableConfig);
     } catch (Exception e) {
       throw new ControllerApplicationException(LOGGER,
           redactedTableConfigsError("Invalid TableConfigs: " + rawTableName, e, tableConfigs),
           Response.Status.BAD_REQUEST);
     }
+  }
+
+  private void validateTableConfig(TableConfig tableConfig, Schema schema,
+      @Nullable EnumSet<ValidationType> skipTypes, @Nullable TableConfig existingTableConfig,
+      boolean migrateLegacyFields) {
+    TableConfigUtils.validateUnresolved(tableConfig, schema, skipTypes, existingTableConfig, migrateLegacyFields);
+    TaskConfigUtils.validateTaskConfigs(tableConfig, schema, _pinotTaskManager, skipTypes);
+    TableConfigValidatorRegistry.validate(tableConfig, schema);
   }
 
   private static final class ExistingTableConfigs {

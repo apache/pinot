@@ -25,6 +25,7 @@ import com.yscope.clp.compressorfrontend.EncodedMessage;
 import com.yscope.clp.compressorfrontend.MessageEncoder;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Set;
@@ -34,6 +35,7 @@ import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.FieldConfig.CompressionCodec;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.Utf8Utils;
 
 
@@ -77,9 +79,14 @@ public class StringColumnPreIndexStatsCollector extends AbstractColumnStatistics
     }
     JsonNode forward = fieldConfig.getIndexes().get("forward");
     JsonNode codec = forward != null ? forward.get("compressionCodec") : null;
-    return codec != null && !codec.isNull()
-        ? CompressionCodec.valueOf(codec.asText())
-        : fieldConfig.getCompressionCodec();
+    if (codec == null || codec.isNull()) {
+      return fieldConfig.getCompressionCodec();
+    }
+    try {
+      return JsonUtils.jsonNodeToObject(codec, CompressionCodec.class);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   @Override

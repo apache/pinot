@@ -1097,6 +1097,60 @@ public class TableConfigsRestletResourceTest extends ControllerTest {
   }
 
   @Test
+  public void testTuneBeforeMigratingLegacyForwardIndex()
+      throws Exception {
+    String tableName = "testTuneBeforeMigratingLegacyForwardIndex";
+    Schema schema = createDummySchema(tableName);
+    schema.addField(new MetricFieldSpec("count", FieldSpec.DataType.LONG, 0));
+    TableConfig offline = createOfflineTunerTableConfig(tableName);
+    offline.setFieldConfigList(List.of(JsonUtils.stringToObject(
+        "{\"name\":\"count\",\"properties\":{\"rawIndexWriterVersion\":\"4\"}}", FieldConfig.class)));
+    String configJson = new TableConfigs(tableName, schema, offline, null).toJsonString();
+    String tuneUrl = DEFAULT_INSTANCE.getControllerRequestURLBuilder().forTableConfigsTune();
+    PinotAdminClient adminClient = getOrCreateAdminClient();
+    ControllerConf controllerConf = DEFAULT_INSTANCE.getControllerConfig();
+    String migrationKey = ControllerConf.AUTO_MIGRATE_LEGACY_FIELD_CONFIGS_ENABLED;
+    Object originalMigrationConfig = controllerConf.getProperty(migrationKey);
+    controllerConf.setProperty(migrationKey, true);
+    try {
+      String validatedJson = adminClient.getTableClient().validateTableConfigs(configJson, null);
+      TableConfig validated = JsonUtils.stringToObject(validatedJson, TableConfigs.class).getOffline();
+      assertEquals(validated.getFieldConfigList(), offline.getFieldConfigList());
+
+      String tunedJson = sendPostRequest(tuneUrl, validatedJson);
+      assertTunedForwardIndex(JsonUtils.stringToObject(tunedJson, TableConfigs.class).getOffline());
+      adminClient.getTableClient().validateTableConfigs(tunedJson, null);
+
+      adminClient.getTableClient().createTableConfigs(configJson, null, null);
+      try {
+        TableConfigs stored = adminClient.getTableClient().getTableConfigsObject(tableName);
+        assertTunedForwardIndex(stored.getOffline());
+        adminClient.getTableClient().validateTableConfigs(stored.toJsonString(), null);
+
+        adminClient.getTableClient().updateTableConfigs(tableName, configJson, null, false, false);
+        stored = adminClient.getTableClient().getTableConfigsObject(tableName);
+        assertTunedForwardIndex(stored.getOffline());
+        adminClient.getTableClient().validateTableConfigs(stored.toJsonString(), null);
+      } finally {
+        adminClient.getTableClient().deleteTableConfigs(tableName, null);
+      }
+    } finally {
+      if (originalMigrationConfig != null) {
+        controllerConf.setProperty(migrationKey, originalMigrationConfig);
+      } else {
+        controllerConf.clearProperty(migrationKey);
+      }
+    }
+  }
+
+  private static void assertTunedForwardIndex(TableConfig tableConfig) {
+    assertTrue(tableConfig.getIndexingConfig().getNoDictionaryColumns().contains("count"));
+    JsonNode forward = tableConfig.getFieldConfigList().get(0).getIndexes().path("forward");
+    assertEquals(forward.path("encodingType").asText(), "RAW");
+    assertEquals(forward.path("rawIndexWriterVersion").asInt(), 4);
+  }
+
+  @Test
   public void testValidateConfigWithClusterValidationSkipTypes()
       throws Exception {
     PinotAdminClient adminClient = getOrCreateAdminClient();

@@ -541,12 +541,17 @@ public class DictionaryIndexType
       }
     }
 
-    // Update the canonical forward encoding to RAW on the selected field configs.
+    // Set forward encoding to RAW on the selected field configs.
     for (FieldConfig fieldConfig : configsToUpdate) {
-      // The cleanup rewrites legacy dictionary signals into the canonical forward block and clears the old field.
       FieldConfig.Builder builder = new FieldConfig.Builder(fieldConfig);
-      builder.withEncodingType(null).withIndexes(ForwardIndexType.withForwardEncoding(fieldConfig.getIndexes(),
-          FieldConfig.EncodingType.RAW));
+      JsonNode indexes = fieldConfig.getIndexes();
+      if (indexes.get(ForwardIndexType.INDEX_DISPLAY_NAME) == null) {
+        // Leave the legacy settings for forward index conversion to read before it creates the forward block.
+        builder.withEncodingType(FieldConfig.EncodingType.RAW);
+      } else {
+        builder.withEncodingType(null).withIndexes(ForwardIndexType.withForwardEncoding(indexes,
+            FieldConfig.EncodingType.RAW));
+      }
       fieldConfigList.remove(fieldConfig);
       fieldConfigList.add(builder.build());
     }

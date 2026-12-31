@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.segment.creator.impl.stats;
 
 import java.util.List;
+import org.apache.pinot.segment.local.utils.TableConfigUtils;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -66,6 +67,26 @@ public class SegmentPreIndexStatsCollectorImplTest {
     SegmentPreIndexStatsCollectorImpl impl = new SegmentPreIndexStatsCollectorImpl(newConfig(schema, tableConfig));
     impl.init();
     assertTrue(impl.getColumnProfileFor("c1") instanceof StringColumnPreIndexStatsCollector);
+  }
+
+  @Test
+  public void testCollectorAcceptsCodecWithWhitespace()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension("c", DataType.STRING).build();
+    for (boolean migrate : List.of(false, true)) {
+      FieldConfig fieldConfig = JsonUtils.stringToObject(
+          "{\"name\":\"c\",\"encodingType\":\"RAW\",\"indexes\":{\"forward\":{\"compressionCodec\":\" LZ4 \"}}}",
+          FieldConfig.class);
+      TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("t")
+          .setFieldConfigList(List.of(fieldConfig)).setOptimizeNoDictStatsCollection(false).build();
+      TableConfigUtils.validateUnresolved(tableConfig, schema, null, null, migrate);
+      assertEquals(tableConfig.getFieldConfigList().get(0).hasFieldLevelEncodingType(), !migrate);
+
+      SegmentPreIndexStatsCollectorImpl collector =
+          new SegmentPreIndexStatsCollectorImpl(newConfig(schema, tableConfig));
+      collector.init();
+      assertTrue(collector.getColumnProfileFor("c") instanceof StringColumnPreIndexStatsCollector);
+    }
   }
 
   @Test
