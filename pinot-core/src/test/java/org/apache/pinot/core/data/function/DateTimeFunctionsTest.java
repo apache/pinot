@@ -620,6 +620,12 @@ public class DateTimeFunctionsTest {
     testDateTimeConvert(5019675L/* 20170920T03:15:00 */, "5:MINUTES:EPOCH", "1:MILLISECONDS:EPOCH", "2:DAYS", "CET",
         1505772000000L/* 20170920T03:00:00 */);
 
+    // Test 2 hours buckets on the day when the clock moves from 02:00 to 03:00 in New York
+    testDateTimeConvert(1741505400000L/* 20250309T03:30:00 Eastern */, "1:MILLISECONDS:EPOCH", "1:MILLISECONDS:EPOCH",
+        "2:HOURS", "America/New_York", 1741503600000L/* 20250309T03:00:00 Eastern */);
+    testDateTimeConvert(1741505400000L/* 20250309T03:30:00 Eastern */, "1:MILLISECONDS:EPOCH",
+        "1:MINUTES:SIMPLE_DATE_FORMAT:yyyy-MM-dd HH:mm tz(America/New_York)", "2:HOURS", "2025-03-09 03:00");
+
     // EPOCH to SDF
     // Test conversion from millis since epoch to simple date format (UTC)
     testDateTimeConvert(1505985360000L/* 20170921T02:16:00 */, "1:MILLISECONDS:EPOCH",

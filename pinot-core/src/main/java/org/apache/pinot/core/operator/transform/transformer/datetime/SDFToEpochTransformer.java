@@ -36,7 +36,7 @@ public class SDFToEpochTransformer extends BaseDateTimeTransformer<String[], lon
   public void transform(String[] input, long[] output, int length) {
     if (useCustomBucketingTimeZone()) {
       for (int i = 0; i < length; i++) {
-        output[i] = truncateToMillis(toDateWithTZ(transformSDFToMillis(input[i])));
+        output[i] = transformMillisToEpoch(truncateToMillis(toDateWithTZ(transformSDFToMillis(input[i]))));
       }
     } else {
       for (int i = 0; i < length; i++) {

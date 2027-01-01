@@ -20,11 +20,13 @@ package org.apache.pinot.core.operator.transform.transformer.datetime;
 
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
+import org.apache.pinot.common.function.DateTimeUtils;
 import org.apache.pinot.core.operator.transform.transformer.DataTransformer;
 import org.apache.pinot.spi.data.DateTimeFormatSpec;
 import org.apache.pinot.spi.data.DateTimeFormatUnitSpec.DateTimeTransformUnit;
 import org.apache.pinot.spi.data.DateTimeGranularitySpec;
 import org.joda.time.Chronology;
+import org.joda.time.DateTimeFieldType;
 import org.joda.time.DateTimeZone;
 import org.joda.time.MutableDateTime;
 import org.joda.time.chrono.ISOChronology;
@@ -77,124 +79,41 @@ public abstract class BaseDateTimeTransformer<I, O> implements DataTransformer<I
     _dateTime = new MutableDateTime(0L, DateTimeZone.UTC);
     _printBuffer = new StringBuilder();
 
-    final int size = _outputGranularity.getSize();
-
     // setup date time truncating based on output granularity
-    // when size == 1, skip the needless set() calls
-    switch (_outputGranularity.getTimeUnit()) {
+    int size = _outputGranularity.getSize();
+    DateTimeFieldType fieldType = getFieldType(_outputGranularity.getTimeUnit());
+    if (fieldType == null || (fieldType == DateTimeFieldType.millisOfSecond() && size == 1)) {
+      // truncating to MICROSECONDS or NANOSECONDS doesn't do anything because timestamps are stored
+      // in milliseconds at most
+      _sdfDateTimeTruncate = this::print;
+      _millisDateTimeTruncate = MutableDateTime::getMillis;
+    } else {
+      _sdfDateTimeTruncate = (dateTime) -> {
+        DateTimeUtils.roundFloor(dateTime, fieldType, size);
+        return print(dateTime);
+      };
+      _millisDateTimeTruncate = (dateTime) -> {
+        DateTimeUtils.roundFloor(dateTime, fieldType, size);
+        return dateTime.getMillis();
+      };
+    }
+  }
+
+  @Nullable
+  private static DateTimeFieldType getFieldType(TimeUnit timeUnit) {
+    switch (timeUnit) {
       case MILLISECONDS:
-        if (size != 1) {
-          _sdfDateTimeTruncate = (dateTime) -> {
-            dateTime.setMillisOfSecond((dateTime.getMillisOfSecond() / size) * size);
-            return print(dateTime);
-          };
-          _millisDateTimeTruncate = (dateTime) -> {
-            dateTime.setMillisOfSecond((dateTime.getMillisOfSecond() / size) * size);
-            return dateTime.getMillis();
-          };
-        } else {
-          _sdfDateTimeTruncate = (dateTime) -> print(dateTime);
-          _millisDateTimeTruncate = (dateTime) -> dateTime.getMillis();
-        }
-        break;
+        return DateTimeFieldType.millisOfSecond();
       case SECONDS:
-        if (size != 1) {
-          _sdfDateTimeTruncate = (dateTime) -> {
-            dateTime.setSecondOfMinute((dateTime.getSecondOfMinute() / size) * size);
-            dateTime.secondOfMinute().roundFloor();
-            return print(dateTime);
-          };
-          _millisDateTimeTruncate = (dateTime) -> {
-            dateTime.setSecondOfMinute((dateTime.getSecondOfMinute() / size) * size);
-            dateTime.secondOfMinute().roundFloor();
-            return dateTime.getMillis();
-          };
-        } else {
-          _sdfDateTimeTruncate = (dateTime) -> {
-            dateTime.secondOfMinute().roundFloor();
-            return print(dateTime);
-          };
-          _millisDateTimeTruncate = (dateTime) -> {
-            dateTime.secondOfMinute().roundFloor();
-            return dateTime.getMillis();
-          };
-        }
-        break;
+        return DateTimeFieldType.secondOfMinute();
       case MINUTES:
-        if (size != 1) {
-          _sdfDateTimeTruncate = (dateTime) -> {
-            dateTime.setMinuteOfHour((dateTime.getMinuteOfHour() / size) * size);
-            dateTime.minuteOfHour().roundFloor();
-            return print(dateTime);
-          };
-          _millisDateTimeTruncate = (dateTime) -> {
-            dateTime.setMinuteOfHour((dateTime.getMinuteOfHour() / size) * size);
-            dateTime.minuteOfHour().roundFloor();
-            return dateTime.getMillis();
-          };
-        } else {
-          _sdfDateTimeTruncate = (dateTime) -> {
-            dateTime.minuteOfHour().roundFloor();
-            return print(dateTime);
-          };
-          _millisDateTimeTruncate = (dateTime) -> {
-            dateTime.minuteOfHour().roundFloor();
-            return dateTime.getMillis();
-          };
-        }
-        break;
+        return DateTimeFieldType.minuteOfHour();
       case HOURS:
-        if (size != 1) {
-          _sdfDateTimeTruncate = (dateTime) -> {
-            dateTime.setHourOfDay((dateTime.getHourOfDay() / size) * size);
-            dateTime.hourOfDay().roundFloor();
-            return print(dateTime);
-          };
-          _millisDateTimeTruncate = (dateTime) -> {
-            dateTime.setHourOfDay((dateTime.getHourOfDay() / size) * size);
-            dateTime.hourOfDay().roundFloor();
-            return dateTime.getMillis();
-          };
-        } else {
-          _sdfDateTimeTruncate = (dateTime) -> {
-            dateTime.hourOfDay().roundFloor();
-            return print(dateTime);
-          };
-          _millisDateTimeTruncate = (dateTime) -> {
-            dateTime.hourOfDay().roundFloor();
-            return dateTime.getMillis();
-          };
-        }
-        break;
+        return DateTimeFieldType.hourOfDay();
       case DAYS:
-        if (size != 1) {
-          _sdfDateTimeTruncate = (dateTime) -> {
-            dateTime.setDayOfMonth(((dateTime.getDayOfMonth() - 1) / size) * size + 1);
-            dateTime.dayOfMonth().roundFloor();
-            return print(dateTime);
-          };
-          _millisDateTimeTruncate = (dateTime) -> {
-            dateTime.setDayOfMonth(((dateTime.getDayOfMonth() - 1) / size) * size + 1);
-            dateTime.dayOfMonth().roundFloor();
-            return dateTime.getMillis();
-          };
-        } else {
-          _sdfDateTimeTruncate = (dateTime) -> {
-            dateTime.dayOfMonth().roundFloor();
-            return print(dateTime);
-          };
-          _millisDateTimeTruncate = (dateTime) -> {
-            dateTime.dayOfMonth().roundFloor();
-            return dateTime.getMillis();
-          };
-        }
-        break;
+        return DateTimeFieldType.dayOfMonth();
       default:
-        // truncating to MICROSECONDS or NANOSECONDS doesn't do anything because timestamps are stored
-        // in milliseconds at most
-        _sdfDateTimeTruncate = _outputDateTimeFormatter::print;
-        _millisDateTimeTruncate = (dateTime) -> dateTime.getMillis();
-        break;
+        return null;
     }
   }
 
