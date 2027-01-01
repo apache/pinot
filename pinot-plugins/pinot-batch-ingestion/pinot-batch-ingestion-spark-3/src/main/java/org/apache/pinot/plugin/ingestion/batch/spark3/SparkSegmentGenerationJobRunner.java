@@ -165,8 +165,17 @@ public class SparkSegmentGenerationJobRunner implements IngestionJobRunner, Seri
         throw new RuntimeException("The scheme of staging directory URI [" + stagingDirURI + "] and output directory "
             + "URI [" + outputDirURI + "] has to be same.");
       }
+      // Leftovers of an earlier run, such as a staging directory kept after a failed move, must not be moved to the
+      // output with this run's segments.
+      if (outputDirFS.exists(stagingDirURI)) {
+        LOGGER.info("Clearing out existing staging directory: [{}]", stagingDirURI);
+        if (!outputDirFS.delete(stagingDirURI, true) && outputDirFS.exists(stagingDirURI)) {
+          throw new IOException("Failed to clear existing staging directory: [" + stagingDirURI + "]");
+        }
+      }
       outputDirFS.mkdir(stagingDirURI);
     }
+    boolean retainStaging = false;
     try {
       JavaSparkContext sparkContext = JavaSparkContext.fromSparkContext(SparkContext.getOrCreate());
 
@@ -328,12 +337,24 @@ public class SparkSegmentGenerationJobRunner implements IngestionJobRunner, Seri
         }
       });
       if (stagingDirURI != null) {
-        LOGGER.info("Trying to move segment tars from staging directory: [{}] to output directory [{}]", stagingDirURI,
-            outputDirURI);
-        SegmentGenerationJobUtils.moveFiles(outputDirFS, stagingDirURI, outputDirURI, true);
+        int stagingCopyParallelism = SegmentGenerationJobUtils.getStagingCopyParallelism(
+            _spec.getExecutionFrameworkSpec().getExtraConfigs());
+        LOGGER.info("Trying to move segment tars from staging directory: [{}] to output directory [{}] "
+                + "with parallelism {}", stagingDirURI, outputDirURI, stagingCopyParallelism);
+        // An overwrite that fails may already have deleted the old output, leaving the staged segment as the only
+        // copy, so the staging directory is kept unless every move succeeded, whatever was thrown.
+        retainStaging = true;
+        SegmentGenerationJobUtils.moveFiles(outputDirFS, stagingDirURI, outputDirURI, _spec.isOverwriteOutput(),
+            stagingCopyParallelism);
+        retainStaging = false;
       }
     } finally {
-      if (stagingDirURI != null) {
+      if (retainStaging) {
+        LOGGER.error("Failed to move segment tars from staging directory [{}] to output directory [{}]. Keeping "
+            + "the staging directory: the segments that were not moved are still there. Move them to the output "
+            + "directory, or run the job again, which clears the staging directory first.", stagingDirURI,
+            outputDirURI);
+      } else if (stagingDirURI != null) {
         LOGGER.info("Trying to clean up staging directory: [{}]", stagingDirURI);
         outputDirFS.delete(stagingDirURI, true);
       }

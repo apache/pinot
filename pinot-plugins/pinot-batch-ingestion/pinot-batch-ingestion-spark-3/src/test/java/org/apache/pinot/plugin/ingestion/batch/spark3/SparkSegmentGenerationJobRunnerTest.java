@@ -20,13 +20,19 @@ package org.apache.pinot.plugin.ingestion.batch.spark3;
 
 import com.google.common.collect.Lists;
 import java.io.File;
+import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.plugin.ingestion.batch.common.SegmentGenerationJobUtils;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReader;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReaderConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -36,7 +42,10 @@ import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.Schema.SchemaBuilder;
+import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.filesystem.LocalPinotFS;
+import org.apache.pinot.spi.filesystem.PinotFSFactory;
+import org.apache.pinot.spi.ingestion.batch.spec.Constants;
 import org.apache.pinot.spi.ingestion.batch.spec.ExecutionFrameworkSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.PinotFSSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.RecordReaderSpec;
@@ -44,9 +53,16 @@ import org.apache.pinot.spi.ingestion.batch.spec.SegmentGenerationJobSpec;
 import org.apache.pinot.spi.ingestion.batch.spec.TableSpec;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.spark.SparkContext;
+import org.apache.spark.scheduler.SparkListener;
+import org.apache.spark.scheduler.SparkListenerJobStart;
 import org.testng.Assert;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class SparkSegmentGenerationJobRunnerTest {
@@ -168,83 +184,10 @@ public class SparkSegmentGenerationJobRunnerTest {
     return jobSpec;
   }
 
-  @Test
-  public void testSegmentGeneration()
+  /// Input files with the same name in the `2009` and `2010` sub-directories, written to matching output
+  /// sub-directories with overwriteOutput enabled.
+  private SegmentGenerationJobSpec setupNestedInputSpec(File testDir)
       throws Exception {
-    File testDir = Files.createTempDirectory("testSegmentGeneration-").toFile();
-    testDir.delete();
-    testDir.mkdirs();
-
-    SegmentGenerationJobSpec jobSpec = setupAppendTableSpec(testDir);
-
-    SparkSegmentGenerationJobRunner jobRunner = new SparkSegmentGenerationJobRunner(jobSpec);
-    jobRunner.run();
-
-    final String outputFilename = "myTable_OFFLINE_0.tar.gz";
-    final String existingFilename = "myTable_OFFLINE_100.tar.gz";
-    File outputDir = new File(testDir, "output");
-
-    File oldSegmentFile = new File(outputDir, existingFilename);
-    Assert.assertTrue(oldSegmentFile.exists());
-
-    // The output directory should have the original file in it (since we aren't overwriting)
-    File newSegmentFile = new File(outputDir, outputFilename);
-    Assert.assertTrue(newSegmentFile.exists());
-    Assert.assertTrue(newSegmentFile.isFile());
-    Assert.assertTrue(newSegmentFile.length() == 0);
-
-    // Now run again, but this time with overwriting of output files, and confirm we got a valid segment file.
-    jobSpec.setOverwriteOutput(true);
-    jobRunner = new SparkSegmentGenerationJobRunner(jobSpec);
-    jobRunner.run();
-
-    // The original file should still be there.
-    Assert.assertTrue(oldSegmentFile.exists());
-
-    Assert.assertTrue(newSegmentFile.exists());
-    Assert.assertTrue(newSegmentFile.isFile());
-    Assert.assertTrue(newSegmentFile.length() > 0);
-
-    // FUTURE - validate contents of file?
-  }
-
-  @Test
-  public void testSegmentGenerationWithConsistentPush()
-      throws Exception {
-    File testDir = Files.createTempDirectory("testSegmentGenerationWithConsistentPush-").toFile();
-    testDir.delete();
-    testDir.mkdirs();
-
-    SegmentGenerationJobSpec jobSpec = setupRefreshTableSpec(testDir);
-    SparkSegmentGenerationJobRunner jobRunner = new SparkSegmentGenerationJobRunner(jobSpec);
-    jobRunner.run();
-
-    // Assert that the segment name generator spec is present and has the correct value
-    Assert.assertNotNull(jobSpec.getSegmentNameGeneratorSpec());
-    Assert.assertEquals(jobSpec.getSegmentNameGeneratorSpec().getConfigs().keySet().size(), 1);
-    Assert.assertTrue(jobSpec.getSegmentNameGeneratorSpec().getConfigs().containsKey("segment.name.postfix"));
-    // Value should be the current time but we can't predict it, so just check that it's a number
-    Assert.assertTrue(jobSpec.getSegmentNameGeneratorSpec().getConfigs().get("segment.name.postfix").matches("\\d+"));
-    String segmentNamePostfix = jobSpec.getSegmentNameGeneratorSpec().getConfigs().get("segment.name.postfix");
-
-    String expectedSegmentName0 = "myTable_OFFLINE_" + segmentNamePostfix + "_0.tar.gz";
-    String expectedSegmentName1 = "myTable_OFFLINE_" + segmentNamePostfix + "_1.tar.gz";
-
-    // Get list of files in the output directory and assert segment name
-    File outputDir = new File(testDir, "output");
-    File[] files = outputDir.listFiles();
-    Set<String> fileNames = Arrays.stream(files).map(File::getName).collect(Collectors.toSet());
-    Set<String> expectedNames = Set.of(expectedSegmentName0, expectedSegmentName1);
-    Assert.assertEquals(fileNames, expectedNames);
-  }
-
-  @Test
-  public void testInputFilesWithSameNameInDifferentDirectories()
-      throws Exception {
-    File testDir = Files.createTempDirectory("testSegmentGeneration-").toFile();
-    testDir.delete();
-    testDir.mkdirs();
-
     File inputDir = new File(testDir, "input");
     File inputSubDir1 = new File(inputDir, "2009");
     File inputSubDir2 = new File(inputDir, "2010");
@@ -301,6 +244,158 @@ public class SparkSegmentGenerationJobRunnerTest {
     pfsSpec.setClassName(LocalPinotFS.class.getName());
     jobSpec.setPinotFSSpecs(List.of(pfsSpec));
 
+    return jobSpec;
+  }
+
+  @Test
+  public void testSegmentGeneration()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testSegmentGeneration-").toFile();
+    testDir.delete();
+    testDir.mkdirs();
+
+    SegmentGenerationJobSpec jobSpec = setupAppendTableSpec(testDir);
+
+    SparkSegmentGenerationJobRunner jobRunner = new SparkSegmentGenerationJobRunner(jobSpec);
+    jobRunner.run();
+
+    final String outputFilename = "myTable_OFFLINE_0.tar.gz";
+    final String existingFilename = "myTable_OFFLINE_100.tar.gz";
+    File outputDir = new File(testDir, "output");
+
+    File oldSegmentFile = new File(outputDir, existingFilename);
+    Assert.assertTrue(oldSegmentFile.exists());
+
+    // The output directory should have the original file in it (since we aren't overwriting)
+    File newSegmentFile = new File(outputDir, outputFilename);
+    Assert.assertTrue(newSegmentFile.exists());
+    Assert.assertTrue(newSegmentFile.isFile());
+    Assert.assertTrue(newSegmentFile.length() == 0);
+
+    // Now run again, but this time with overwriting of output files, and confirm we got a valid segment file.
+    jobSpec.setOverwriteOutput(true);
+    jobRunner = new SparkSegmentGenerationJobRunner(jobSpec);
+    jobRunner.run();
+
+    // The original file should still be there.
+    Assert.assertTrue(oldSegmentFile.exists());
+
+    Assert.assertTrue(newSegmentFile.exists());
+    Assert.assertTrue(newSegmentFile.isFile());
+    Assert.assertTrue(newSegmentFile.length() > 0);
+
+    // FUTURE - validate contents of file?
+  }
+
+  @Test
+  public void testStagingMoveHonorsOverwriteOutput()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testStagingMoveHonorsOverwriteOutput-").toFile();
+    SegmentGenerationJobSpec jobSpec = setupAppendTableSpec(testDir);
+    FileUtils.writeLines(new File(testDir, "input/input2.csv"),
+        Lists.newArrayList("col1,col2", "value3,3", "value4,4"));
+    File stagingDir = new File(testDir, "staging");
+    jobSpec.getExecutionFrameworkSpec().setExtraConfigs(new HashMap<>(
+        Map.of(SegmentGenerationJobUtils.STAGING_DIR, stagingDir.toURI().toString(),
+            SegmentGenerationJobUtils.STAGING_COPY_PARALLELISM, "2")));
+
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    File outputDir = new File(testDir, "output");
+    File existingSegmentFile = new File(outputDir, "myTable_OFFLINE_0.tar.gz");
+    File newSegmentFile = new File(outputDir, "myTable_OFFLINE_1.tar.gz");
+    File unrelatedSegmentFile = new File(outputDir, "myTable_OFFLINE_100.tar.gz");
+    // overwriteOutput=false has to hold for the final staging move too, not only for the executors' writes.
+    Assert.assertEquals(existingSegmentFile.length(), 0);
+    Assert.assertTrue(newSegmentFile.length() > 0);
+    Assert.assertEquals(unrelatedSegmentFile.length(), 0);
+    Assert.assertFalse(stagingDir.exists());
+
+    jobSpec.setOverwriteOutput(true);
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    Assert.assertTrue(existingSegmentFile.length() > 0);
+    Assert.assertTrue(newSegmentFile.length() > 0);
+    Assert.assertEquals(unrelatedSegmentFile.length(), 0);
+    Assert.assertFalse(stagingDir.exists());
+  }
+
+  @Test
+  public void testFailedStagingMoveKeepsStagingDirectory()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testFailedStagingMoveKeepsStagingDirectory-").toFile();
+    SegmentGenerationJobSpec jobSpec = setupAppendTableSpec(testDir);
+    jobSpec.setOverwriteOutput(true);
+    File stagingDir = new File(testDir, "staging");
+    jobSpec.getExecutionFrameworkSpec().setExtraConfigs(
+        new HashMap<>(Map.of(SegmentGenerationJobUtils.STAGING_DIR, stagingDir.toURI().toString())));
+    List<PinotFSSpec> localFSSpecs = jobSpec.getPinotFSSpecs();
+    PinotFSSpec failingFSSpec = new PinotFSSpec();
+    failingFSSpec.setScheme("file");
+    failingFSSpec.setClassName(FailingMoveLocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(failingFSSpec));
+    File outputSegmentFile = new File(testDir, "output/myTable_OFFLINE_0.tar.gz");
+
+    try {
+      Assert.expectThrows(LinkageError.class, () -> new SparkSegmentGenerationJobRunner(jobSpec).run());
+    } finally {
+      PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
+    }
+
+    // The overwrite deleted the old output before the move failed, so staging holds the only copy of the segment.
+    Assert.assertFalse(outputSegmentFile.exists());
+    Assert.assertTrue(new File(stagingDir, "myTable_OFFLINE_0.tar.gz").length() > 0);
+
+    // The next run starts from an empty staging directory, so a leftover file is not moved to the output.
+    FileUtils.touch(new File(stagingDir, "myTable_OFFLINE_7.tar.gz"));
+    jobSpec.setPinotFSSpecs(localFSSpecs);
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    Assert.assertTrue(outputSegmentFile.length() > 0);
+    Assert.assertFalse(new File(testDir, "output/myTable_OFFLINE_7.tar.gz").exists());
+    Assert.assertFalse(stagingDir.exists());
+  }
+
+  @Test
+  public void testSegmentGenerationWithConsistentPush()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testSegmentGenerationWithConsistentPush-").toFile();
+    testDir.delete();
+    testDir.mkdirs();
+
+    SegmentGenerationJobSpec jobSpec = setupRefreshTableSpec(testDir);
+    SparkSegmentGenerationJobRunner jobRunner = new SparkSegmentGenerationJobRunner(jobSpec);
+    jobRunner.run();
+
+    // Assert that the segment name generator spec is present and has the correct value
+    Assert.assertNotNull(jobSpec.getSegmentNameGeneratorSpec());
+    Assert.assertEquals(jobSpec.getSegmentNameGeneratorSpec().getConfigs().keySet().size(), 1);
+    Assert.assertTrue(jobSpec.getSegmentNameGeneratorSpec().getConfigs().containsKey("segment.name.postfix"));
+    // Value should be the current time but we can't predict it, so just check that it's a number
+    Assert.assertTrue(jobSpec.getSegmentNameGeneratorSpec().getConfigs().get("segment.name.postfix").matches("\\d+"));
+    String segmentNamePostfix = jobSpec.getSegmentNameGeneratorSpec().getConfigs().get("segment.name.postfix");
+
+    String expectedSegmentName0 = "myTable_OFFLINE_" + segmentNamePostfix + "_0.tar.gz";
+    String expectedSegmentName1 = "myTable_OFFLINE_" + segmentNamePostfix + "_1.tar.gz";
+
+    // Get list of files in the output directory and assert segment name
+    File outputDir = new File(testDir, "output");
+    File[] files = outputDir.listFiles();
+    Set<String> fileNames = Arrays.stream(files).map(File::getName).collect(Collectors.toSet());
+    Set<String> expectedNames = Set.of(expectedSegmentName0, expectedSegmentName1);
+    Assert.assertEquals(fileNames, expectedNames);
+  }
+
+  @Test
+  public void testInputFilesWithSameNameInDifferentDirectories()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testSegmentGeneration-").toFile();
+    testDir.delete();
+    testDir.mkdirs();
+
+    SegmentGenerationJobSpec jobSpec = setupNestedInputSpec(testDir);
+    File outputDir = new File(testDir, "output");
+
     SparkSegmentGenerationJobRunner jobRunner = new SparkSegmentGenerationJobRunner(jobSpec);
     jobRunner.run();
 
@@ -315,5 +410,119 @@ public class SparkSegmentGenerationJobRunnerTest {
     Assert.assertTrue(newSegmentFile2010.exists());
     Assert.assertTrue(newSegmentFile2010.isFile());
     Assert.assertTrue(newSegmentFile2010.length() > 0);
+  }
+
+  @Test
+  public void testRerunWithStagingReplacesRegeneratedPartitions()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testRerunWithStagingReplacesRegeneratedPartitions-").toFile();
+    SegmentGenerationJobSpec jobSpec = setupNestedInputSpec(testDir);
+    File stagingDir = new File(testDir, "staging");
+    jobSpec.getExecutionFrameworkSpec().setExtraConfigs(new HashMap<>(
+        Map.of(SegmentGenerationJobUtils.STAGING_DIR, stagingDir.toURI().toString(),
+            SegmentGenerationJobUtils.STAGING_COPY_PARALLELISM, "2")));
+    File outputDir = new File(testDir, "output");
+
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    for (String partition : List.of("2009", "2010")) {
+      Assert.assertEquals(Set.of(new File(outputDir, partition).list()), Set.of("myTable_OFFLINE_0.tar.gz"));
+    }
+
+    // Regenerate both partitions with another codec. The push job selects every segment archive under the output
+    // directory, so the gzip archives of the first run must not be left next to the new ones.
+    jobSpec.setSegmentTarCompressionCodec(Constants.SEGMENT_COMPRESSION_CODEC_ZSTD);
+    new SparkSegmentGenerationJobRunner(jobSpec).run();
+
+    for (String partition : List.of("2009", "2010")) {
+      Assert.assertEquals(Set.of(new File(outputDir, partition).list()), Set.of("myTable_OFFLINE_0.tar.zst"));
+    }
+    Assert.assertFalse(stagingDir.exists());
+  }
+
+  @Test
+  public void testFailedStagingCleanupAbortsBeforeSpark()
+      throws Exception {
+    File testDir = Files.createTempDirectory("testFailedStagingCleanupAbortsBeforeSpark-").toFile();
+    SegmentGenerationJobSpec jobSpec = setupAppendTableSpec(testDir);
+    jobSpec.setOverwriteOutput(true);
+    File outputDir = new File(testDir, "output");
+    FileUtils.deleteDirectory(outputDir);
+    File stagingDir = new File(testDir, "staging");
+    stagingDir.mkdirs();
+    File retainedSegment = new File(stagingDir, "myTable_OFFLINE_retained.tar.gz");
+    FileUtils.writeStringToFile(retainedSegment, "retained", StandardCharsets.UTF_8);
+    jobSpec.getExecutionFrameworkSpec().setExtraConfigs(
+        new HashMap<>(Map.of(SegmentGenerationJobUtils.STAGING_DIR, stagingDir.toURI().toString())));
+
+    PinotFSSpec failingDeleteFSSpec = new PinotFSSpec();
+    failingDeleteFSSpec.setScheme("file");
+    failingDeleteFSSpec.setClassName(FailingDeleteLocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(failingDeleteFSSpec));
+
+    AtomicBoolean sparkJobStarted = new AtomicBoolean();
+    SparkListener listener = new SparkListener() {
+      @Override
+      public void onJobStart(SparkListenerJobStart jobStart) {
+        sparkJobStarted.set(true);
+      }
+    };
+    _sparkContext.addSparkListener(listener);
+    IOException thrown;
+    try {
+      thrown = expectThrows(IOException.class, () -> new SparkSegmentGenerationJobRunner(jobSpec).run());
+    } finally {
+      _sparkContext.removeSparkListener(listener);
+      PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
+    }
+
+    assertTrue(thrown.getMessage().contains(stagingDir.toURI().toString()));
+    assertFalse(sparkJobStarted.get());
+    assertEquals(outputDir.list(), new String[0]);
+    assertEquals(Set.of(stagingDir.list()), Set.of("myTable_OFFLINE_retained.tar.gz"));
+
+    // If delete returns false because the staging directory is already gone, the run proceeds and only moves this
+    // run's segments to the output.
+    PinotFSSpec alreadyGoneFSSpec = new PinotFSSpec();
+    alreadyGoneFSSpec.setScheme("file");
+    alreadyGoneFSSpec.setClassName(DeleteAlreadyGoneLocalPinotFS.class.getName());
+    jobSpec.setPinotFSSpecs(List.of(alreadyGoneFSSpec));
+    try {
+      new SparkSegmentGenerationJobRunner(jobSpec).run();
+    } finally {
+      PinotFSFactory.register("file", LocalPinotFS.class.getName(), new PinotConfiguration());
+    }
+
+    assertEquals(Set.of(outputDir.list()), Set.of("myTable_OFFLINE_0.tar.gz"));
+    assertFalse(stagingDir.exists());
+  }
+
+  /// Fails every move with an [Error], like a deep store client that hits a class loading problem during the final
+  /// move from staging. The executors only copy files into staging, so only that final move is affected.
+  public static class FailingMoveLocalPinotFS extends LocalPinotFS {
+    @Override
+    public boolean doMove(URI srcUri, URI dstUri) {
+      throw new LinkageError("Injected failure moving " + srcUri);
+    }
+  }
+
+  /// Returns `false` from [#delete] without removing the path, simulating a filesystem whose cleanup fails without
+  /// throwing.
+  public static class FailingDeleteLocalPinotFS extends LocalPinotFS {
+    @Override
+    public boolean delete(URI segmentUri, boolean forceDelete) {
+      return false;
+    }
+  }
+
+  /// Removes the path and returns `false` from [#delete], simulating a staging directory that disappeared concurrently
+  /// between `exists` and `delete`.
+  public static class DeleteAlreadyGoneLocalPinotFS extends LocalPinotFS {
+    @Override
+    public boolean delete(URI segmentUri, boolean forceDelete)
+        throws IOException {
+      super.delete(segmentUri, forceDelete);
+      return false;
+    }
   }
 }
