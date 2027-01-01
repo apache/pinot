@@ -33,6 +33,7 @@ import javax.ws.rs.core.MultivaluedHashMap;
 import javax.ws.rs.core.UriInfo;
 import org.apache.hc.client5.http.io.HttpClientConnectionManager;
 import org.apache.helix.model.InstanceConfig;
+import org.apache.pinot.common.utils.helix.HelixHelper;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -54,6 +55,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -85,6 +88,24 @@ public class PinotTaskRestletResourceTest {
       throws URISyntaxException {
     MockitoAnnotations.openMocks(this);
     when(_uriInfo.getRequestUri()).thenReturn(new URI("http://localhost:9000"));
+  }
+
+  @Test
+  public void testProgressRoutesUseAdvertisedMinionTlsPort()
+      throws Exception {
+    InstanceConfig worker = createInstanceConfig("minion1", "minion1", "9514");
+    HelixHelper.updateTlsPort(worker, 9515);
+    when(_pinotHelixResourceManager.getAllMinionInstanceConfigs()).thenReturn(List.of(worker));
+    HttpHeaders headers = mock(HttpHeaders.class);
+    when(headers.getRequestHeaders()).thenReturn(new MultivaluedHashMap<>());
+    Map<String, String> endpoints = Map.of("minion1", "https://minion1:9515");
+
+    _pinotTaskRestletResource.getSubtaskProgress(headers, "task", null, mock(AsyncResponse.class));
+    verify(_pinotHelixTaskResourceManager).getSubtaskProgress(eq("task"), any(), any(), any(), eq(endpoints),
+        anyMap(), anyInt());
+    _pinotTaskRestletResource.getSubtaskOnWorkerProgress(headers, "IN_PROGRESS", null, mock(AsyncResponse.class));
+    verify(_pinotHelixTaskResourceManager).getSubtaskOnWorkerProgress(eq("IN_PROGRESS"), any(), any(), eq(endpoints),
+        anyMap(), anyInt());
   }
 
   @Test

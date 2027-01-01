@@ -83,6 +83,7 @@ public class PinotBrokerRestletResource {
   @Inject
   PinotHelixResourceManager _pinotHelixResourceManager;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/brokers")
@@ -97,6 +98,7 @@ public class PinotBrokerRestletResource {
     return resultMap;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/brokers/tenants")
@@ -110,6 +112,7 @@ public class PinotBrokerRestletResource {
     return resultMap;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/brokers/tenants/{tenantName}")
@@ -124,6 +127,7 @@ public class PinotBrokerRestletResource {
     return tenantBrokers;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/brokers/tables")
@@ -135,6 +139,7 @@ public class PinotBrokerRestletResource {
         .collect(Collectors.toMap(table -> table, table -> getBrokersForTable(table, null, state, headers)));
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/brokers/tables/{tableName}")
@@ -148,6 +153,7 @@ public class PinotBrokerRestletResource {
     return instanceInfoList.stream().map(InstanceInfo::getInstanceName).collect(Collectors.toList());
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/v2/brokers")
@@ -162,6 +168,7 @@ public class PinotBrokerRestletResource {
     return resultMap;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/v2/brokers/tenants")
@@ -175,6 +182,7 @@ public class PinotBrokerRestletResource {
     return resultMap;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/v2/brokers/tenants/{tenantName}")
@@ -197,6 +205,7 @@ public class PinotBrokerRestletResource {
     return List.copyOf(instanceInfoSet);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/v2/brokers/tables")
@@ -208,6 +217,7 @@ public class PinotBrokerRestletResource {
         .collect(Collectors.toMap(table -> table, table -> getBrokersForTableV2(table, null, state, headers)));
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/v2/brokers/tables/{tableName}")

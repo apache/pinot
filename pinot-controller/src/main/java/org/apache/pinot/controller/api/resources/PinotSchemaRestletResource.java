@@ -72,6 +72,7 @@ import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.ManualAuthorization;
+import org.apache.pinot.core.auth.PublicAccess;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.segment.local.utils.SchemaUtils;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -118,6 +119,7 @@ public class PinotSchemaRestletResource {
   @Inject
   ControllerConf _controllerConf;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/schemas")
@@ -127,6 +129,7 @@ public class PinotSchemaRestletResource {
     return _pinotHelixResourceManager.getSchemaNames(headers.getHeaderString(DATABASE));
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/schemas/info")
@@ -155,6 +158,7 @@ public class PinotSchemaRestletResource {
     return JsonUtils.objectToPrettyString(schemaInfoObjects);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/schemas/{schemaName}")
@@ -386,7 +390,7 @@ public class PinotSchemaRestletResource {
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/schemas/fieldSpec")
-  @ManualAuthorization // Always allow this API
+  @PublicAccess
   @ApiOperation(value = "Get fieldSpec metadata", notes = "Get fieldSpec metadata")
   public String getFieldSpecMetadata() {
     try {

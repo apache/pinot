@@ -42,6 +42,7 @@ import org.apache.pinot.common.utils.ServiceStatus;
 import org.apache.pinot.common.utils.ServiceStatus.Status;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
+import org.apache.pinot.core.auth.PublicAccess;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.minion.MinionAdminApiApplication;
 
@@ -65,6 +66,7 @@ public class HealthCheckResource {
 
   @GET
   @Path("/health")
+  @PublicAccess
   @Produces(MediaType.TEXT_PLAIN)
   @ApiOperation(value = "Checking minion health")
   @ApiResponses(value = {

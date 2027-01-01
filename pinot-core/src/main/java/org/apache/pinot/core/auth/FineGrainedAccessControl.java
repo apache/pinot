@@ -23,7 +23,8 @@ import org.apache.pinot.spi.auth.AuthorizationResult;
 import org.apache.pinot.spi.auth.BasicAuthorizationResultImpl;
 
 
-/// Interface for fine-grained access control.
+/// Interface for fine-grained access control. Server and Minion access controls can implement this interface
+/// to require action grants in addition to administrative or table-data permissions on REST requests.
 public interface FineGrainedAccessControl {
   /// Checks whether the user has access to perform action on the particular resource
   ///
@@ -65,8 +66,8 @@ public interface FineGrainedAccessControl {
     return new BasicAuthorizationResultImpl(hasAccess(httpHeaders, targetType, targetId, action));
   }
 
-  /// If an API is neither annotated with Authorize nor ManualAuthorization,
-  /// this method will be called to check the default authorization.
+  /// Checks the default policy for methods without a named action and for methods that retain it through
+  /// [Authorize#checkDefaultAccess()]. Public and manually authorized methods have separate policies.
   /// If the return is false, then API will be terminated by the filter.
   /// @return true to allow
   default boolean defaultAccess(HttpHeaders httpHeaders) {

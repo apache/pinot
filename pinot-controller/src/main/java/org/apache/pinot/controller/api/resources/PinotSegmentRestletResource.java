@@ -162,10 +162,11 @@ public class PinotSegmentRestletResource {
   @Inject
   HttpClientConnectionManager _connectionManager;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/segments/{tableName}")
-  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Cluster.GET_SEGMENT)
+  @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_SEGMENT)
   @ApiOperation(value = "List all segments. An optional 'excludeReplacedSegments' parameter is used to get the"
       + " list of segments which has not yet been replaced (determined by segment lineage entries) and can be queried"
       + " from the table. The value is false by default.",
@@ -193,6 +194,7 @@ public class PinotSegmentRestletResource {
         .collect(Collectors.toList());
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableName}/servers")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_SERVER_MAP)
@@ -264,6 +266,7 @@ public class PinotSegmentRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableName}/crc")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_SEGMENT_MAP)
@@ -280,6 +283,7 @@ public class PinotSegmentRestletResource {
     return _pinotHelixResourceManager.getSegmentsCrcForTable(offlineTableName);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableName}/{segmentName}/metadata")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
@@ -666,6 +670,7 @@ public class PinotSegmentRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableName}/metadata")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
@@ -716,6 +721,7 @@ public class PinotSegmentRestletResource {
     return segmentsMetadata;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableNameWithType}/isStale")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableNameWithType", action = Actions.Table.GET_METADATA)
@@ -741,6 +747,7 @@ public class PinotSegmentRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableName}/zkmetadata")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
@@ -766,6 +773,7 @@ public class PinotSegmentRestletResource {
     return segmentToMetadataMap;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableName}/invalidPartitionMetadata")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_METADATA)
@@ -824,6 +832,7 @@ public class PinotSegmentRestletResource {
     return partitions != null && partitions.size() == 1;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableName}/tiers")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_STORAGE_TIER)
@@ -843,6 +852,7 @@ public class PinotSegmentRestletResource {
     return getTableTierInternal(tableName, null, tableTypeStr);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableName}/{segmentName}/tiers")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_STORAGE_TIER)
@@ -887,6 +897,7 @@ public class PinotSegmentRestletResource {
     return tableTierDetails;
   }
 
+  @Authenticate(AccessType.READ)
   @Deprecated
   @GET
   @Path("segments/{tableName}/select")

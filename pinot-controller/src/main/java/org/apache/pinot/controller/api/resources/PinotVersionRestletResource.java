@@ -33,6 +33,8 @@ import javax.ws.rs.Produces;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.MediaType;
 import org.apache.pinot.common.Utils;
+import org.apache.pinot.controller.api.access.AccessType;
+import org.apache.pinot.controller.api.access.Authenticate;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
 import org.apache.pinot.core.auth.TargetType;
@@ -49,6 +51,7 @@ import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_K
 @Path("/version")
 public class PinotVersionRestletResource {
 
+  @Authenticate(AccessType.READ)
   @GET
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_VERSION)
   @Produces(MediaType.APPLICATION_JSON)

@@ -81,6 +81,7 @@ public class PinotClusterConfigs {
   @Inject
   PinotHelixResourceManager _pinotHelixResourceManager;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/cluster/info")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_CLUSTER_CONFIG)
@@ -96,6 +97,7 @@ public class PinotClusterConfigs {
     return ret.toString();
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/cluster/configs")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_CLUSTER_CONFIG)
@@ -177,6 +179,7 @@ public class PinotClusterConfigs {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/cluster/configs/groovy/staticAnalyzerConfig")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_GROOVY_STATIC_ANALYZER_CONFIG)
@@ -239,6 +242,7 @@ public class PinotClusterConfigs {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/cluster/configs/groovy/staticAnalyzerConfig/default")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_GROOVY_STATIC_ANALYZER_CONFIG)

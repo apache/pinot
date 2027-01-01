@@ -146,6 +146,7 @@ public class PinotControllerPeriodicTaskRestletResource {
         .build();
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/names")

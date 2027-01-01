@@ -67,6 +67,7 @@ import org.apache.pinot.minion.executor.PinotTaskExecutorFactory;
 import org.apache.pinot.minion.executor.TaskExecutorFactoryRegistry;
 import org.apache.pinot.minion.taskfactory.TaskFactoryRegistry;
 import org.apache.pinot.segment.local.utils.ClusterConfigForTable;
+import org.apache.pinot.server.access.AccessControlFactory;
 import org.apache.pinot.spi.crypt.PinotCrypterFactory;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
@@ -102,6 +103,7 @@ public abstract class BaseMinionStarter implements ServiceStartable {
   protected List<ListenerConfig> _listenerConfigs;
   protected ExecutorService _executorService;
   protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
+  private AccessControlFactory _adminAccessControlFactory;
   @Nullable
   private ContinuousJfrStarter _continuousJfrStarter;
 
@@ -138,6 +140,8 @@ public abstract class BaseMinionStarter implements ServiceStartable {
         new ClusterConfigForTable.ConfigChangeListener());
     LOGGER.info("Registered ClusterConfigForTable change listener");
     _helixManager = new ZKHelixManager(helixClusterName, _instanceId, InstanceType.PARTICIPANT, zkAddress);
+    // Validate the admin policy before joining Helix or accepting tasks.
+    _adminAccessControlFactory = MinionAdminApiApplication.createAccessControlFactory(_config, _helixManager);
     MinionTaskZkMetadataManager minionTaskZkMetadataManager = new MinionTaskZkMetadataManager(_helixManager);
     _taskExecutorFactoryRegistry = new TaskExecutorFactoryRegistry(minionTaskZkMetadataManager, _config);
     _eventObserverFactoryRegistry = new EventObserverFactoryRegistry(minionTaskZkMetadataManager,
@@ -384,8 +388,10 @@ public abstract class BaseMinionStarter implements ServiceStartable {
     } catch (IOException e) {
       LOGGER.warn("Caught exception closing PinotFS classes", e);
     }
-    LOGGER.info("Shutting down admin application");
-    _minionAdminApplication.stop();
+    if (_minionAdminApplication != null) {
+      LOGGER.info("Shutting down admin application");
+      _minionAdminApplication.stop();
+    }
 
     LOGGER.info("Stopping Pinot minion: {}", _instanceId);
     _helixManager.disconnect();
@@ -403,6 +409,6 @@ public abstract class BaseMinionStarter implements ServiceStartable {
   }
 
   protected MinionAdminApiApplication createMinionAdminApp() {
-    return new MinionAdminApiApplication(_instanceId, _config);
+    return new MinionAdminApiApplication(_instanceId, _config, _adminAccessControlFactory);
   }
 }

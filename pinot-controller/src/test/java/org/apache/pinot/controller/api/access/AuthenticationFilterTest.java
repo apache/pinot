@@ -26,12 +26,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Stream;
 import javax.ws.rs.BeanParam;
 import javax.ws.rs.DELETE;
 import javax.ws.rs.GET;
+import javax.ws.rs.HttpMethod;
+import javax.ws.rs.NotAuthorizedException;
 import javax.ws.rs.POST;
 import javax.ws.rs.PUT;
 import javax.ws.rs.PathParam;
@@ -47,17 +52,24 @@ import javax.ws.rs.core.UriInfo;
 import org.apache.pinot.common.auth.AuthProviderUtils;
 import org.apache.pinot.common.auth.BasicAuthTokenUtils;
 import org.apache.pinot.controller.api.resources.LLCSegmentCompletionHandlers;
+import org.apache.pinot.controller.api.resources.LandingPageHandler;
+import org.apache.pinot.controller.api.resources.PageCacheWarmupRestletResource;
 import org.apache.pinot.controller.api.resources.PinotBrokerRestletResource;
+import org.apache.pinot.controller.api.resources.PinotControllerAuthResource;
+import org.apache.pinot.controller.api.resources.PinotControllerHealthCheck;
 import org.apache.pinot.controller.api.resources.PinotControllerLogger;
 import org.apache.pinot.controller.api.resources.PinotControllerPeriodicTaskRestletResource;
 import org.apache.pinot.controller.api.resources.PinotInstanceRestletResource;
 import org.apache.pinot.controller.api.resources.PinotQueryResource;
+import org.apache.pinot.controller.api.resources.PinotSchemaRestletResource;
 import org.apache.pinot.controller.api.resources.PinotSegmentRestletResource;
 import org.apache.pinot.controller.api.resources.PinotTableRestletResource;
 import org.apache.pinot.controller.api.resources.PinotTaskRestletResource;
 import org.apache.pinot.controller.api.resources.ZookeeperResource;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
+import org.apache.pinot.core.auth.ManualAuthorization;
+import org.apache.pinot.core.auth.PublicAccess;
 import org.apache.pinot.core.auth.TargetType;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.glassfish.grizzly.http.server.Request;
@@ -65,6 +77,7 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.*;
@@ -349,6 +362,78 @@ public class AuthenticationFilterTest {
     }
   }
 
+  @Test
+  public void testControllerEndpointsDeclareAccessPolicy()
+      throws Exception {
+    Set<Method> publicEndpoints = new HashSet<>();
+    for (Class<?> resourceClass : controllerResourceClasses()) {
+      for (Method method : resourceClass.getDeclaredMethods()) {
+        List<String> verbs = Arrays.stream(method.getDeclaredAnnotations())
+            .map(annotation -> annotation.annotationType().getAnnotation(HttpMethod.class))
+            .filter(Objects::nonNull).map(HttpMethod::value).toList();
+        if (verbs.isEmpty()) {
+          continue;
+        }
+        if (method.isAnnotationPresent(PublicAccess.class)) {
+          assertEquals(verbs, List.of(HttpMethod.GET), method.toString());
+          assertFalse(method.isAnnotationPresent(Authenticate.class), method.toString());
+          assertFalse(method.isAnnotationPresent(ManualAuthorization.class), method.toString());
+          publicEndpoints.add(method);
+        } else if (!method.isAnnotationPresent(ManualAuthorization.class)) {
+          assertNotNull(method.getAnnotation(Authenticate.class), "Missing access policy on " + method);
+        }
+      }
+    }
+    assertEquals(publicEndpoints, Set.of(
+        LandingPageHandler.class.getMethod("getIndexPage"),
+        PinotControllerHealthCheck.class.getMethod("checkHealth"),
+        PinotControllerAuthResource.class.getMethod("info"),
+        PinotControllerAuthResource.class.getMethod("verify", String.class, AccessType.class, String.class),
+        PinotControllerAuthResource.class.getMethod("verifyV2", String.class, AccessType.class, String.class),
+        PinotSchemaRestletResource.class.getMethod("getFieldSpecMetadata")));
+  }
+
+  @Test
+  public void testPublicAccessFollowsMatchedResourceMethod()
+      throws Exception {
+    AuthenticationFilter filter = new AuthenticationFilter();
+    BasicAuthAccessControlFactory factory = new BasicAuthAccessControlFactory();
+    String prefix = "controller.admin.access.control.principals";
+    factory.init(new PinotConfiguration(Map.of(prefix, "user", prefix + ".user.password", "password")));
+    filter._accessControlFactory = factory;
+    filter._httpHeaders = mock(HttpHeaders.class);
+    filter._resourceInfo = mock(ResourceInfo.class);
+
+    // Keep the same synthetic request and vary only the method matched by Jersey.
+    Request request = mock(Request.class);
+    when(request.getRequestURI()).thenReturn("/test-route");
+    when(request.getContextPath()).thenReturn("");
+    filter._requestProvider = () -> request;
+    UriInfo uriInfo = mock(UriInfo.class);
+    when(uriInfo.getPath()).thenReturn("test-route");
+    when(uriInfo.getPathParameters()).thenReturn(new MultivaluedHashMap<>());
+    when(uriInfo.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+    ContainerRequestContext context = mock(ContainerRequestContext.class);
+    when(context.getUriInfo()).thenReturn(uriInfo);
+    when(context.getMethod()).thenReturn(HttpMethod.GET);
+
+    when(filter._resourceInfo.getResourceMethod())
+        .thenReturn(PinotControllerHealthCheck.class.getMethod("getUptime"));
+    expectThrows(NotAuthorizedException.class, () -> filter.filter(context));
+
+    AccessControl annotatedOnly = mock(AccessControl.class);
+    when(annotatedOnly.protectAnnotatedOnly()).thenReturn(true);
+    filter._accessControlFactory = () -> annotatedOnly;
+    WebApplicationException denial = expectThrows(WebApplicationException.class, () -> filter.filter(context));
+    assertEquals(denial.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verify(annotatedOnly).hasAccess(AccessType.READ, filter._httpHeaders, "/test-route");
+
+    filter._accessControlFactory = factory;
+    when(filter._resourceInfo.getResourceMethod())
+        .thenReturn(PinotControllerHealthCheck.class.getMethod("checkHealth"));
+    filter.filter(context);
+  }
+
   /// Guards the assumption stated on [org.apache.pinot.core.auth.FineGrainedAuthUtils#getDeclaredQueryParams]: a
   /// table target's parameter must be bound as a `@PathParam` or a method-level `@QueryParam`. An endpoint binding it
   /// via `@BeanParam` or field injection would resolve no table and hard-fail with 400 for every caller, admin
@@ -446,6 +531,47 @@ public class AuthenticationFilterTest {
       assertEquals(_authFilter.extractAccessType(method), AccessType.READ,
           resourceClass.getSimpleName() + "." + methodName);
     }
+  }
+
+  @DataProvider
+  public Object[][] warmupActions() {
+    return new Object[][]{
+        {"getWarmupQueries", AccessType.READ, Actions.Table.GET_PAGE_CACHE_WARMUP_QUERIES},
+        {"storeWarmupQueries", AccessType.CREATE, Actions.Table.STORE_PAGE_CACHE_WARMUP_QUERIES},
+        {"deleteWarmupQueries", AccessType.DELETE, Actions.Table.DELETE_PAGE_CACHE_WARMUP_QUERIES}
+    };
+  }
+
+  @Test(dataProvider = "warmupActions")
+  public void testWarmupActionWithoutDefaultAccess(String methodName, AccessType type, String action)
+      throws Exception {
+    AuthenticationFilter filter = new AuthenticationFilter();
+    AccessControl access = mock(AccessControl.class);
+    filter._accessControlFactory = () -> access;
+    HttpHeaders headers = mock(HttpHeaders.class);
+    filter._httpHeaders = headers;
+    filter._resourceInfo = mock(ResourceInfo.class);
+    Method method = Arrays.stream(PageCacheWarmupRestletResource.class.getDeclaredMethods())
+        .filter(candidate -> candidate.getName().equals(methodName)).findFirst().orElseThrow();
+    when(filter._resourceInfo.getResourceMethod()).thenReturn(method);
+    Request request = mock(Request.class);
+    String path = "/pagecache/queries/orders";
+    when(request.getRequestURI()).thenReturn(path);
+    when(request.getContextPath()).thenReturn("");
+    filter._requestProvider = () -> request;
+    UriInfo uri = mock(UriInfo.class);
+    when(uri.getPathParameters()).thenReturn(new MultivaluedHashMap<>(Map.of("tableName", "orders")));
+    when(uri.getQueryParameters()).thenReturn(new MultivaluedHashMap<>());
+    ContainerRequestContext context = mock(ContainerRequestContext.class);
+    when(context.getUriInfo()).thenReturn(uri);
+
+    when(access.defaultAccess(headers)).thenReturn(false);
+    when(access.hasAccess("orders", type, headers, path)).thenReturn(true);
+    when(access.hasAccess(headers, TargetType.TABLE, "orders", action)).thenReturn(true, false);
+    filter.filter(context);
+    WebApplicationException denied = expectThrows(WebApplicationException.class, () -> filter.filter(context));
+    assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
+    verify(access, never()).defaultAccess(headers);
   }
 
   @Test

@@ -88,6 +88,7 @@ public class PinotControllerLogger {
   @Inject
   PinotHelixResourceManager _pinotHelixResourceManager;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/loggers")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_LOGGER)
@@ -97,6 +98,7 @@ public class PinotControllerLogger {
     return LoggerUtils.getAllConfiguredLoggers();
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/loggers/{loggerName}")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_LOGGER)
@@ -111,6 +113,7 @@ public class PinotControllerLogger {
     return loggerInfo;
   }
 
+  @Authenticate(AccessType.UPDATE)
   @PUT
   @Path("/loggers/{loggerName}")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.UPDATE_LOGGER)
@@ -121,6 +124,7 @@ public class PinotControllerLogger {
     return LoggerUtils.setLoggerLevel(loggerName, level);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/loggers/files")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_LOG_FILE)
@@ -152,6 +156,7 @@ public class PinotControllerLogger {
     return _logFileServer.downloadLogFile(filePath);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/loggers/instances")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_LOG_FILE)
@@ -175,6 +180,7 @@ public class PinotControllerLogger {
     return instancesToLogFilesMap;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/loggers/instances/{instanceName}")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_LOG_FILE)

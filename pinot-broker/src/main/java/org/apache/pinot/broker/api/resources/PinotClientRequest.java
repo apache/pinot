@@ -256,7 +256,7 @@ public class PinotClientRequest {
       @ApiResponse(code = 400, message = "Bad Request"),
       @ApiResponse(code = 500, message = "Internal Server Error")
   })
-  @ManualAuthorization
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_QUERY_FINGERPRINT)
   public Response getQueryFingerprint(String query,
       @Context org.glassfish.grizzly.http.server.Request requestContext,
       @Context HttpHeaders httpHeaders) {
@@ -304,7 +304,7 @@ public class PinotClientRequest {
       @ApiResponse(code = 400, message = "Bad Request"),
       @ApiResponse(code = 500, message = "Internal Server Error")
   })
-  @ManualAuthorization
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.VALIDATE_SQL_SYNTAX)
   public Response validateSqlSyntax(String query,
       @Context org.glassfish.grizzly.http.server.Request requestContext,
       @Context HttpHeaders httpHeaders) {
@@ -505,7 +505,7 @@ public class PinotClientRequest {
   @Produces(MediaType.APPLICATION_JSON)
   @Path("timeseries/api/v1/query")
   @ApiOperation(value = "Prometheus Compatible API for Instant Queries")
-  @ManualAuthorization
+  @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.QUERY_TIME_SERIES)
   public void processTimeSeriesInstantQuery(@Suspended AsyncResponse asyncResponse,
       @Context org.glassfish.grizzly.http.server.Request requestCtx,
       @Context HttpHeaders httpHeaders) {

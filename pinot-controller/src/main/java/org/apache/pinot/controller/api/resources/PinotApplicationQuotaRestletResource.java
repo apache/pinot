@@ -72,6 +72,7 @@ public class PinotApplicationQuotaRestletResource {
   PinotHelixResourceManager _pinotHelixResourceManager;
 
   /// API to get application quota configs. Will return empty map if application quotas are not defined at all.
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/applicationQuotas")
@@ -87,6 +88,7 @@ public class PinotApplicationQuotaRestletResource {
   }
 
   /// API to get application quota config. Will return null if application quotas is not defined.
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/applicationQuotas/{appName}")

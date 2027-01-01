@@ -103,6 +103,7 @@ public class PinotAccessControlUserRestletResource {
     _pinotHelixResourceManager = pinotHelixResourceManager;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/users")
@@ -120,6 +121,7 @@ public class PinotAccessControlUserRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/users/{username}")

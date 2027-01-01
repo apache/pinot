@@ -42,6 +42,7 @@ import org.apache.pinot.controller.api.access.AccessControlFactory;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.core.auth.Actions;
 import org.apache.pinot.core.auth.Authorize;
+import org.apache.pinot.core.auth.PublicAccess;
 import org.apache.pinot.core.auth.TargetType;
 
 import static org.apache.pinot.spi.utils.CommonConstants.SWAGGER_AUTHORIZATION_KEY;
@@ -70,6 +71,7 @@ public class PinotControllerAuthResource {
   @Deprecated
   @GET
   @Path("auth/verify")
+  @PublicAccess
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_AUTH)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Check whether authentication is enabled")
@@ -98,6 +100,7 @@ public class PinotControllerAuthResource {
   /// @return `true` if authenticated and authorized, `false` otherwise
   @GET
   @Path("auth/verify/v2")
+  @PublicAccess
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_AUTH)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Check whether authentication is enabled")
@@ -118,6 +121,7 @@ public class PinotControllerAuthResource {
   /// @return auth workflow info/configuration
   @GET
   @Path("auth/info")
+  @PublicAccess
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_AUTH)
   @Produces(MediaType.APPLICATION_JSON)
   @ApiOperation(value = "Retrieve auth workflow info")

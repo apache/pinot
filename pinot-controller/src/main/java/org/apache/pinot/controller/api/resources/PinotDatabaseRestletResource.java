@@ -79,6 +79,7 @@ public class PinotDatabaseRestletResource {
   @Inject
   PinotHelixResourceManager _pinotHelixResourceManager;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/databases")
@@ -163,6 +164,7 @@ public class PinotDatabaseRestletResource {
 
   /// API to get database quota configs.
   /// Will return null if database config is not defined or database quotas are not defined
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/databases/{databaseName}/quotas")

@@ -167,6 +167,7 @@ public class PinotTableReloadResource {
         instanceToSegmentsMapInJson, startTimestampStr, endTimestampStr, excludeOverlapping, headers);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/segmentReloadStatus/{jobId}")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_SEGMENT_RELOAD_STATUS)
@@ -183,6 +184,7 @@ public class PinotTableReloadResource {
     return _statusReporter.getReloadJobStatus(reloadJobId);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("segments/{tableNameWithType}/needReload")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableNameWithType", action = Actions.Table.GET_METADATA)

@@ -70,6 +70,7 @@ import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.minion.BaseTaskGeneratorInfo;
 import org.apache.pinot.common.minion.TaskManagerStatusCache;
 import org.apache.pinot.common.utils.DatabaseUtils;
+import org.apache.pinot.common.utils.config.InstanceUtils;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.access.AccessType;
 import org.apache.pinot.controller.api.access.Authenticate;
@@ -173,6 +174,7 @@ public class PinotTaskRestletResource {
   @Context
   private UriInfo _uriInfo;
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/tasktypes")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -188,6 +190,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/summary")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -208,6 +211,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/state")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -225,6 +229,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/tasks")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -244,6 +249,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/tasks/count")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK_COUNT)
@@ -260,6 +266,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/{tableNameWithType}/state")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK, tableScopeParam = "tableNameWithType")
@@ -280,6 +287,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/{tableNameWithType}/metadata")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK, tableScopeParam = "tableNameWithType")
@@ -317,6 +325,7 @@ public class PinotTaskRestletResource {
             tableNameWithType));
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/taskcounts")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -368,6 +377,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/debug")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.DEBUG_TASK)
@@ -391,6 +401,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/{tableNameWithType}/debug")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.DEBUG_TASK,
@@ -418,6 +429,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Produces(MediaType.APPLICATION_JSON)
   @Path("/tasks/generator/{tableNameWithType}/{taskType}/debug")
@@ -484,6 +496,7 @@ public class PinotTaskRestletResource {
     return JsonUtils.objectToString(result);
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/task/{taskName}/debug")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.DEBUG_TASK)
@@ -513,6 +526,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/{taskType}/taskstates")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -530,6 +544,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/task/{taskName}/state")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -547,6 +562,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/subtask/{taskName}/state")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -564,6 +580,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/task/{taskName}/config")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -584,6 +601,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/task/{taskName}/runtime/config")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -601,6 +619,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/subtask/{taskName}/config")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -622,6 +641,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/subtask/{taskName}/progress")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -644,13 +664,10 @@ public class PinotTaskRestletResource {
   private String getSubtaskProgressSync(HttpHeaders httpHeaders, String taskName,
       @Nullable String subtaskNames)
       throws Exception {
-    // Relying on original schema that was used to query the controller
-    String scheme = _uriInfo.getRequestUri().getScheme();
     List<InstanceConfig> workers = _pinotHelixResourceManager.getAllMinionInstanceConfigs();
     Map<String, String> workerEndpoints = new HashMap<>();
     for (InstanceConfig worker : workers) {
-      workerEndpoints.put(worker.getId(),
-          String.format("%s://%s:%d", scheme, worker.getHostName(), Integer.parseInt(worker.getPort())));
+      workerEndpoints.put(worker.getId(), InstanceUtils.getInstanceBaseUri(worker));
     }
     Map<String, String> requestHeaders = new HashMap<>();
     httpHeaders.getRequestHeaders().keySet().forEach(header -> {
@@ -671,6 +688,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/subtask/workers/progress")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_TASK)
@@ -702,14 +720,11 @@ public class PinotTaskRestletResource {
       selectedMinionWorkers.addAll(
           Arrays.stream(StringUtils.split(minionWorkerIds, ',')).map(String::trim).collect(Collectors.toList()));
     }
-    // Relying on original schema that was used to query the controller
-    String scheme = _uriInfo.getRequestUri().getScheme();
     List<InstanceConfig> allMinionWorkerInstanceConfigs = _pinotHelixResourceManager.getAllMinionInstanceConfigs();
     Map<String, String> selectedMinionWorkerEndpoints = new HashMap<>();
     for (InstanceConfig worker : allMinionWorkerInstanceConfigs) {
       if (selectedMinionWorkers.isEmpty() || selectedMinionWorkers.contains(worker.getId())) {
-        selectedMinionWorkerEndpoints.put(worker.getId(),
-            String.format("%s://%s:%d", scheme, worker.getHostName(), Integer.parseInt(worker.getPort())));
+        selectedMinionWorkerEndpoints.put(worker.getId(), InstanceUtils.getInstanceBaseUri(worker));
       }
     }
     Map<String, String> requestHeaders = new HashMap<>();
@@ -728,6 +743,7 @@ public class PinotTaskRestletResource {
     }
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/scheduler/information")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_SCHEDULER_INFO)
@@ -767,6 +783,7 @@ public class PinotTaskRestletResource {
     return schedulerMetaData;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/scheduler/jobKeys")
   @Authorize(targetType = TargetType.CLUSTER, action = Actions.Cluster.GET_SCHEDULER_INFO)
@@ -785,6 +802,7 @@ public class PinotTaskRestletResource {
     return jobKeys;
   }
 
+  @Authenticate(AccessType.READ)
   @GET
   @Path("/tasks/scheduler/jobDetails")
   @Authorize(targetType = TargetType.TABLE, paramName = "tableName", action = Actions.Table.GET_SCHEDULER_JOB_DETAILS)

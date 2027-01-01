@@ -43,12 +43,14 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.glassfish.grizzly.http.server.Request;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.mockito.Spy;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -150,20 +152,49 @@ public class ResponseStoreResourceTest {
     verify(_responseStore).deleteExpiredResponses(longThat(ts -> Math.abs(ts - System.currentTimeMillis()) < 5000));
   }
 
+  @DataProvider
+  public Object[][] deniedQueryTables() {
+    return new Object[][]{{"analytics.events"}, {"analytics.categories_OFFLINE"}};
+  }
+
+  @Test(dataProvider = "deniedQueryTables")
+  public void testCursorRequiresQueryActionOnEveryTable(String deniedTable)
+      throws Exception {
+    Set<String> tables = Set.of("analytics.events", "analytics.categories_OFFLINE");
+    CursorResponseNative response = mockStoredCursor();
+    response.setAuthorizedQueryTables(tables);
+    response.setAuthorizedLookupTables(Set.of());
+    when(_accessControl.authorize(any(), eq(tables))).thenReturn(TableAuthorizationResult.success());
+    for (String table : tables) {
+      when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, table, Actions.Table.QUERY)).thenReturn(true);
+      when(_accessControl.authorize(_httpHeaders, TargetType.TABLE, table, Actions.Table.QUERY)).thenCallRealMethod();
+    }
+    when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, deniedTable, Actions.Table.QUERY)).thenReturn(false);
+    assertCursorReadDenied();
+
+    when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, deniedTable, Actions.Table.QUERY)).thenReturn(true);
+    assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
+    when(_responseStore.handleCursorRequest("cursor", 0, 10)).thenReturn(response);
+    _resource.getSqlQueryResult("cursor", 0, 10, _request, _httpHeaders, _asyncResponse);
+    ArgumentCaptor<Response> page = ArgumentCaptor.forClass(Response.class);
+    verify(_asyncResponse).resume(page.capture());
+    assertEquals(page.getValue().getStatus(), Response.Status.OK.getStatusCode());
+  }
+
   @Test
   public void testCursorRequiresStoredLookupPermissions()
       throws Exception {
     CursorResponseNative response = mockStoredCursor();
     Set<String> lookupTables = Set.of("analytics.categories_OFFLINE");
     response.setAuthorizedLookupTables(lookupTables);
+    when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, "analytics.categories_OFFLINE", Actions.Table.QUERY))
+        .thenReturn(true);
     when(_accessControl.authorizeLookupTables(any(), eq(lookupTables)))
         .thenReturn(new TableAuthorizationResult(lookupTables));
 
     assertCursorReadDenied();
 
     when(_accessControl.authorizeLookupTables(any(), eq(lookupTables))).thenReturn(TableAuthorizationResult.success());
-    when(_accessControl.hasAccess(_httpHeaders, TargetType.TABLE, "analytics.categories_OFFLINE", Actions.Table.QUERY))
-        .thenReturn(true);
     assertSame(_resource.getSqlQueryMetadata("cursor", _request, _httpHeaders), response);
     assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedLookupTables"));
     assertFalse(JsonUtils.objectToJsonNode(response).has("authorizedQueryTables"));
@@ -326,7 +357,9 @@ public class ResponseStoreResourceTest {
         () -> _resource.getSqlQueryMetadata("cursor", _request, _httpHeaders));
     assertEquals(denied.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
     _resource.getSqlQueryResult("cursor", 0, 10, _request, _httpHeaders, _asyncResponse);
-    verify(_asyncResponse).resume(any(WebApplicationException.class));
+    ArgumentCaptor<WebApplicationException> error = ArgumentCaptor.forClass(WebApplicationException.class);
+    verify(_asyncResponse).resume(error.capture());
+    assertEquals(error.getValue().getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
     verify(_responseStore, never()).handleCursorRequest("cursor", 0, 10);
   }
 
