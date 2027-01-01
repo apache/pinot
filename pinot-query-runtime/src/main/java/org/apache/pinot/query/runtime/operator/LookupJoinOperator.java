@@ -113,7 +113,7 @@ public class LookupJoinOperator extends MultiStageOperator {
     Preconditions.checkState(rightInput instanceof LeafOperator, "Right input must be leaf operator");
     _rightInput = (LeafOperator) rightInput;
     _joinType = node.getJoinType();
-    Preconditions.checkState(SUPPORTED_JOIN_TYPES.contains(_joinType), "Join type: % is not supported for lookup join",
+    Preconditions.checkState(SUPPORTED_JOIN_TYPES.contains(_joinType), "Join type: %s is not supported for lookup join",
         _joinType);
 
     List<ServerQueryRequest> leafStageRequests = _rightInput.getRequests();
