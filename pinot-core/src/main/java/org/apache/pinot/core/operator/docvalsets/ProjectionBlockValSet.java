@@ -19,6 +19,8 @@
 package org.apache.pinot.core.operator.docvalsets;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.util.function.ObjIntConsumer;
 import javax.annotation.Nullable;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.common.DataBlockCache;
@@ -171,6 +173,19 @@ public class ProjectionBlockValSet implements BlockValSet {
   }
 
   @Override
+  public boolean isBytesBufferEnabled() {
+    return _dataBlockCache.isBytesBufferEnabled();
+  }
+
+  @Override
+  public void forEachBytesValueSV(int from, int to, ObjIntConsumer<ByteBuffer> consumer) {
+    try (InvocationScope scope = Tracing.getTracer().createScope(ProjectionBlockValSet.class)) {
+      recordReadValues(scope, DataType.BYTES, true, to - from);
+      _dataBlockCache.forEachBytesValueSV(_column, from, to, consumer);
+    }
+  }
+
+  @Override
   public byte[][] getBytesValuesSV() {
     try (InvocationScope scope = Tracing.getTracer().createScope(ProjectionBlockValSet.class)) {
       recordReadValues(scope, DataType.BYTES, true);
@@ -272,8 +287,11 @@ public class ProjectionBlockValSet implements BlockValSet {
   }
 
   private void recordReadValues(InvocationRecording recording, DataType dataType, boolean singleValue) {
+    recordReadValues(recording, dataType, singleValue, _dataBlockCache.getNumDocs());
+  }
+
+  private void recordReadValues(InvocationRecording recording, DataType dataType, boolean singleValue, int numDocs) {
     if (recording.isEnabled()) {
-      int numDocs = _dataBlockCache.getNumDocs();
       recording.setNumDocsScanned(numDocs);
       recording.setColumnName(_column);
       recording.setOutputDataType(dataType, singleValue);
