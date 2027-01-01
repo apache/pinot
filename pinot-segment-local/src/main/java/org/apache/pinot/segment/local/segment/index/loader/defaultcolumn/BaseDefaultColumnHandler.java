@@ -27,6 +27,7 @@ import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -94,6 +95,7 @@ import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.function.FunctionEvaluator;
+import org.apache.pinot.spi.utils.MapUtils;
 import org.apache.pinot.spi.utils.PinotDataType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -542,6 +544,10 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
   private void createDefaultValueColumnV1Indices(String column)
       throws Exception {
     FieldSpec fieldSpec = _schema.getFieldSpecFor(column);
+    if (fieldSpec.getDataType().getStoredType() == DataType.MAP) {
+      createDefaultValueMapColumnV1Indices(column, fieldSpec);
+      return;
+    }
 
     // Generate column index creation information.
     int totalDocs = _segmentMetadata.getTotalDocs();
@@ -593,18 +599,7 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
       }
     }
 
-    if (isNullable(fieldSpec)) {
-      if (!_segmentWriter.hasIndexFor(column, StandardIndexes.nullValueVector())) {
-        try (NullValueVectorCreator nullValueVectorCreator =
-            new NullValueVectorCreator(_indexDir, fieldSpec.getName())) {
-          for (int docId = 0; docId < totalDocs; docId++) {
-            nullValueVectorCreator.setNull(docId);
-          }
-
-          nullValueVectorCreator.seal();
-        }
-      }
-    }
+    createAllNullValueVector(column, fieldSpec, totalDocs);
 
     // Add the column metadata information to the metadata properties.
     BaseSegmentCreator.addColumnMetadataInfo(_segmentProperties, column, columnStatistics, totalDocs, fieldSpec, true,
@@ -613,6 +608,77 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
     long uncompressedValueSizeInBytes = (long) columnStatistics.getTotalNumberOfEntries()
         * (storedType.isFixedWidth() ? storedType.size() : dictionaryElementSize);
     putDictionaryCompressionStats(column, uncompressedValueSizeInBytes);
+  }
+
+  /// Helper method to create the V1 indices for a MAP column with default values. A MAP column is stored without a
+  /// dictionary, so it cannot take the dictionary-based path of [#createDefaultValueColumnV1Indices(String)]; it is
+  /// built the way [#createDerivedColumnV1Indices] builds a derived MAP column, with the default map on every document.
+  ///
+  /// The map is collected and serialized once, however many documents hold it, and the forward index creator gets the
+  /// serialized frame, which [ForwardIndexCreator#add(Object, int)] takes for a MAP value. The creator still writes the
+  /// frame for every document, as segment creation does, so the time grows with the documents times the frame size:
+  /// about 0.05 seconds per million documents for the empty map, and 0.5 seconds per million for a 4 KB map.
+  private void createDefaultValueMapColumnV1Indices(String column, FieldSpec fieldSpec)
+      throws Exception {
+    int totalDocs = _segmentMetadata.getTotalDocs();
+    //noinspection unchecked
+    Map<String, Object> defaultValue = (Map<String, Object>) fieldSpec.getDefaultNullValue();
+    ConstantMapStatsCollector statsCollector =
+        new ConstantMapStatsCollector(column, new StatsCollectorConfig(_tableConfig, _schema, null), defaultValue,
+            totalDocs);
+    createDerivedColumnForwardIndexWithoutDictionary(column, fieldSpec,
+        Collections.nCopies(totalDocs, MapUtils.serializeMap(defaultValue)), statsCollector);
+    createAllNullValueVector(column, fieldSpec, totalDocs);
+  }
+
+  /// Statistics of a MAP column whose every document holds the same map, as if the map had been collected once per
+  /// document. The map is collected once: what that would count per document, the documents, the entries and how often
+  /// each key appears, is the number of documents. The rest, the lengths, the keys and the statistics of each key's
+  /// values, does not depend on how many documents hold the map.
+  @VisibleForTesting
+  static final class ConstantMapStatsCollector extends MapColumnPreIndexStatsCollector {
+    private final int _numDocs;
+    private final Map<String, Integer> _keyFrequencies;
+
+    ConstantMapStatsCollector(String column, StatsCollectorConfig statsCollectorConfig, Map<String, Object> value,
+        int numDocs) {
+      super(column, statsCollectorConfig);
+      _numDocs = numDocs;
+      collect(value);
+      seal();
+      Map<String, Integer> keyFrequencies = new HashMap<>(super.getAllKeyFrequencies());
+      keyFrequencies.replaceAll((key, frequency) -> numDocs);
+      _keyFrequencies = keyFrequencies;
+    }
+
+    @Override
+    public int getTotalDocs() {
+      return _numDocs;
+    }
+
+    @Override
+    public int getTotalNumberOfEntries() {
+      return _numDocs;
+    }
+
+    @Override
+    public Map<String, Integer> getAllKeyFrequencies() {
+      return _keyFrequencies;
+    }
+  }
+
+  /// Marks every document null for a default-value column that is nullable and has no null value vector yet.
+  private void createAllNullValueVector(String column, FieldSpec fieldSpec, int totalDocs)
+      throws IOException {
+    if (!isNullable(fieldSpec) || _segmentWriter.hasIndexFor(column, StandardIndexes.nullValueVector())) {
+      return;
+    }
+    try (NullValueVectorCreator nullValueVectorCreator = new NullValueVectorCreator(_indexDir, fieldSpec.getName())) {
+      for (int docId = 0; docId < totalDocs; docId++) {
+        nullValueVectorCreator.setNull(docId);
+      }
+      nullValueVectorCreator.seal();
+    }
   }
 
   private boolean isNullable(FieldSpec fieldSpec) {
@@ -876,7 +942,8 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
         createDerivedColumnForwardIndexWithDictionary(column, fieldSpec, outputValues, statsCollector,
             useVarLengthDictionary);
       } else {
-        createDerivedColumnForwardIndexWithoutDictionary(column, fieldSpec, outputValues, statsCollector);
+        createDerivedColumnForwardIndexWithoutDictionary(column, fieldSpec, Arrays.asList(outputValues),
+            statsCollector);
       }
       // Only once the column exists: a column that failed to be created must not feed the rest of the chain.
       if (expressionValues != null) {
@@ -1219,11 +1286,11 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
 
   /// Helper method to create a forward index for a raw encoded column with derived values.
   private void createDerivedColumnForwardIndexWithoutDictionary(String column, FieldSpec fieldSpec,
-      Object[] outputValues, ColumnStatistics columnStatistics)
+      List<?> outputValues, ColumnStatistics columnStatistics)
       throws Exception {
 
     // Create forward index
-    int numDocs = outputValues.length;
+    int numDocs = outputValues.size();
     boolean isSingleValue = fieldSpec.isSingleValueField();
 
     CompressionStatsMetadata compressionMetadata;
@@ -1324,6 +1391,13 @@ public abstract class BaseDefaultColumnHandler implements DefaultColumnHandler {
     if (forwardIndexConfig == null) {
       forwardIndexConfig = ForwardIndexConfig.getDefault(
           hasDictionary ? FieldConfig.EncodingType.DICTIONARY : FieldConfig.EncodingType.RAW);
+    } else if (forwardIndexConfig.getEncodingType() == FieldConfig.EncodingType.DICTIONARY
+        && _schema.getFieldSpecFor(column).getDataType().getStoredType() == DataType.MAP) {
+      // A MAP column never has a dictionary, but resolves to the default DICTIONARY encoding when the table config does
+      // not set one. Its forward index must be RAW, as segment creation reconciles in BaseSegmentCreator#adaptConfig.
+      // Other types get here only with a config that table validation refuses. Building those RAW would fail the
+      // segment load, because ForwardIndexHandler then asks for the missing dictionary, so they are left alone.
+      forwardIndexConfig = new ForwardIndexConfig.Builder(forwardIndexConfig, FieldConfig.EncodingType.RAW).build();
     }
     return forwardIndexConfig;
   }

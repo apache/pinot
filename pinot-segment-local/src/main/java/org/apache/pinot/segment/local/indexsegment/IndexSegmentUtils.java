@@ -19,11 +19,13 @@
 package org.apache.pinot.segment.local.indexsegment;
 
 import org.apache.pinot.segment.local.segment.index.column.DefaultNullValueVirtualColumnProvider;
+import org.apache.pinot.segment.local.segment.virtualcolumn.DefaultNullValueMapVirtualColumnProvider;
 import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnContext;
 import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnProvider;
 import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnProviderFactory;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 
 
 public class IndexSegmentUtils {
@@ -36,6 +38,8 @@ public class IndexSegmentUtils {
     VirtualColumnProvider virtualColumnProvider;
     if (fieldSpec.getVirtualColumnProvider() != null) {
       virtualColumnProvider = VirtualColumnProviderFactory.buildProvider(context);
+    } else if (fieldSpec.getDataType() == DataType.MAP) {
+      virtualColumnProvider = new DefaultNullValueMapVirtualColumnProvider();
     } else {
       virtualColumnProvider = new DefaultNullValueVirtualColumnProvider();
     }

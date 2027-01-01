@@ -84,6 +84,14 @@ public abstract class BaseQueriesTest {
     return List.of(getIndexSegments());
   }
 
+  /// The table schema the server passes with each query, as a server passes its table's schema. Override it to query a
+  /// column the schema has but a segment does not hold, which the server then reads as the column's default value.
+  /// `null` (the default) passes none.
+  @Nullable
+  protected Schema getSchema() {
+    return null;
+  }
+
   /// Run query on single index segment.
   ///
   /// Use this to test a single operator.
@@ -92,6 +100,7 @@ public abstract class BaseQueriesTest {
     PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
     PinotQuery serverPinotQuery = GapfillUtils.stripGapfill(pinotQuery);
     QueryContext queryContext = QueryContextConverterUtils.getQueryContext(serverPinotQuery);
+    queryContext.setSchema(getSchema());
     return (T) PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(getIndexSegment()), queryContext).run();
   }
 
@@ -206,6 +215,7 @@ public abstract class BaseQueriesTest {
     QueryContext serverQueryContext =
         serverPinotQuery == pinotQuery ? queryContext : QueryContextConverterUtils.getQueryContext(serverPinotQuery);
     serverQueryContext.setEndTimeMs(System.currentTimeMillis() + Server.DEFAULT_QUERY_EXECUTOR_TIMEOUT_MS);
+    serverQueryContext.setSchema(getSchema());
     byte[] serializedResponse;
     try (QueryThreadContext ignore = QueryThreadContext.openForSseTest()) {
       Plan plan =
@@ -287,6 +297,7 @@ public abstract class BaseQueriesTest {
     QueryContext serverQueryContext =
         serverPinotQuery == pinotQuery ? queryContext : QueryContextConverterUtils.getQueryContext(serverPinotQuery);
     serverQueryContext.setEndTimeMs(System.currentTimeMillis() + Server.DEFAULT_QUERY_EXECUTOR_TIMEOUT_MS);
+    serverQueryContext.setSchema(getSchema());
     List<List<IndexSegment>> instances = getDistinctInstances();
     assert instances.size() == 2;
     byte[][] serializedResponses = new byte[2][];

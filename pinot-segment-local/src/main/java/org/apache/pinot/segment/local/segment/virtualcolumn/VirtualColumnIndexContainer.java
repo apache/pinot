@@ -33,12 +33,15 @@ import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 /// Column index container for virtual columns.
 public class VirtualColumnIndexContainer implements ColumnIndexContainer {
   private final ForwardIndexReader<?> _forwardIndex;
+  @Nullable
   private final InvertedIndexReader<?> _invertedIndex;
+  @Nullable
   private final Dictionary _dictionary;
+  @Nullable
   private final NullValueVectorReader _nullValueVector;
 
-  public VirtualColumnIndexContainer(ForwardIndexReader<?> forwardIndex, InvertedIndexReader<?> invertedIndex,
-      Dictionary dictionary) {
+  public VirtualColumnIndexContainer(ForwardIndexReader<?> forwardIndex, @Nullable InvertedIndexReader<?> invertedIndex,
+      @Nullable Dictionary dictionary) {
     this(forwardIndex, invertedIndex, dictionary, null);
   }
 
@@ -46,8 +49,8 @@ public class VirtualColumnIndexContainer implements ColumnIndexContainer {
   ///                        null value. A virtual column whose value is genuinely unavailable (e.g. the time range of
   ///                        a CONSUMING segment) must supply one, otherwise the engine treats the placeholder value
   ///                        stored in the forward index as a real value.
-  public VirtualColumnIndexContainer(ForwardIndexReader<?> forwardIndex, InvertedIndexReader<?> invertedIndex,
-      Dictionary dictionary, @Nullable NullValueVectorReader nullValueVector) {
+  public VirtualColumnIndexContainer(ForwardIndexReader<?> forwardIndex, @Nullable InvertedIndexReader<?> invertedIndex,
+      @Nullable Dictionary dictionary, @Nullable NullValueVectorReader nullValueVector) {
     _forwardIndex = forwardIndex;
     _invertedIndex = invertedIndex;
     _dictionary = dictionary;

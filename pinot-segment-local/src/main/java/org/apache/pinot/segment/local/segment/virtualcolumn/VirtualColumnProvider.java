@@ -35,8 +35,12 @@ public interface VirtualColumnProvider {
 
   ForwardIndexReader<?> buildForwardIndex(VirtualColumnContext context);
 
+  /// Returns the dictionary of the virtual column, or `null` when the column has none, such as a MAP column.
+  @Nullable
   Dictionary buildDictionary(VirtualColumnContext context);
 
+  /// Returns the inverted index of the virtual column, or `null` when the column has none, such as a MAP column.
+  @Nullable
   InvertedIndexReader<?> buildInvertedIndex(VirtualColumnContext context);
 
   ColumnMetadata buildMetadata(VirtualColumnContext context);
