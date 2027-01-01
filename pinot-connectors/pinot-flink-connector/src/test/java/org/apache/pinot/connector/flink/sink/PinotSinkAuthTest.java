@@ -26,6 +26,7 @@ import org.apache.flink.api.java.typeutils.RowTypeInfo;
 import org.apache.pinot.connector.flink.common.FlinkRowGenericRowConverter;
 import org.apache.pinot.spi.auth.AuthProvider;
 import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableConfigRedactionUtils;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.ingestion.BatchIngestionConfig;
 import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
@@ -39,6 +40,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class PinotSinkAuthTest {
@@ -66,6 +68,25 @@ public class PinotSinkAuthTest {
 
     assertAuthHeader(PinotSink.createAuthProvider(tableConfig, null), AUTH_TOKEN);
     assertAuthHeader(PinotSink.createAuthProvider(tableConfig, "  "), AUTH_TOKEN);
+  }
+
+  @Test
+  public void testCreateAuthProviderRejectsRedactedBatchConfigToken() {
+    TableConfig tableConfig = tableConfigWithBatchConfig(
+        Map.of(BatchConfigProperties.AUTH_TOKEN, TableConfigRedactionUtils.REDACTION_MARKER));
+
+    IllegalArgumentException e =
+        expectThrows(IllegalArgumentException.class, () -> PinotSink.createAuthProvider(tableConfig, null));
+    assertTrue(e.getMessage().contains("redacted"), e.getMessage());
+    expectThrows(IllegalArgumentException.class, () -> PinotSink.createAuthProvider(tableConfig, "  "));
+  }
+
+  @Test
+  public void testExplicitTokenOverridesRedactedBatchConfigToken() {
+    TableConfig tableConfig = tableConfigWithBatchConfig(
+        Map.of(BatchConfigProperties.AUTH_TOKEN, TableConfigRedactionUtils.REDACTION_MARKER));
+
+    assertAuthHeader(PinotSink.createAuthProvider(tableConfig, AUTH_TOKEN), AUTH_TOKEN);
   }
 
   @Test

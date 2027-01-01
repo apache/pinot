@@ -114,6 +114,9 @@ try (PinotAdminClient client =
    segment naming settings.
  - Like any credential passed to a Flink job, the token is part of the serialized job graph sent to the task managers.
  - Only static tokens are supported for segment upload.
+ - Table configs read from the controller have credentials redacted (`*****`), so a token stored in the table's batch
+   config can't be used by the sink. Pass the token to the `PinotSink` constructor; the sink fails with a clear error if
+   it finds a redacted token.
 
 ## Notes for backfilling upsert table
  - To correctly partition the output segments by the primary key, the Flink job *must* also include the partitionCustom operator with the same stream partition logic before the Sink operator
