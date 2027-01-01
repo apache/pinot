@@ -22,6 +22,7 @@ import com.google.common.annotations.VisibleForTesting;
 import java.io.UnsupportedEncodingException;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.UUID;
 import java.util.regex.Matcher;
@@ -434,22 +435,27 @@ public class StringFunctions {
   }
 
   /// @param input an input string for prefix strings generations.
-  /// @param maxlength the max length of the prefix strings for the string.
-  /// @return generate an array of prefix strings of the string that are shorter than the specified length.
+  /// @param maxlength the maximum number of Unicode code points in each prefix.
+  /// @return the non-empty prefixes up to the specified length, shortest first.
   @ScalarFunction
   public static String[] prefixes(String input, int maxlength) {
-    int arrLength = Math.min(maxlength, input.length());
-    String[] prefixArr = new String[arrLength];
-    for (int prefixIdx = 1; prefixIdx <= arrLength; prefixIdx++) {
-      prefixArr[prefixIdx - 1] = input.substring(0, prefixIdx);
+    // Use the UTF-16 length as an upper bound so a short limit does not require scanning the entire input.
+    String[] prefixes = new String[Math.min(maxlength, input.length())];
+    int boundary = 0;
+    for (int i = 0; i < prefixes.length; i++) {
+      if (boundary == input.length()) {
+        return Arrays.copyOf(prefixes, i);
+      }
+      boundary = input.offsetByCodePoints(boundary, 1);
+      prefixes[i] = input.substring(0, boundary);
     }
-    return prefixArr;
+    return prefixes;
   }
 
   /// @param input an input string for prefix strings generations.
-  /// @param maxlength the max length of the prefix strings for the string.
+  /// @param maxlength the maximum number of Unicode code points in each prefix.
   /// @param prefix the prefix to be prepended to prefix strings generated. e.g. '^' for regex matching
-  /// @return generate an array of prefix matchers of the string that are shorter than the specified length, or `null`
+  /// @return the prefix matchers up to the specified length, shortest first, or `null`
   ///         if the input is `null`.
   @Nullable
   @ScalarFunction(nullableParameters = true)
@@ -457,34 +463,37 @@ public class StringFunctions {
     if (input == null) {
       return null;
     }
-    if (prefix == null) {
-      return prefixes(input, maxlength);
+    String[] prefixes = prefixes(input, maxlength);
+    if (prefix != null) {
+      for (int i = 0; i < prefixes.length; i++) {
+        prefixes[i] = prefix + prefixes[i];
+      }
     }
-    int arrLength = Math.min(maxlength, input.length());
-    String[] prefixArr = new String[arrLength];
-    for (int prefixIdx = 1; prefixIdx <= arrLength; prefixIdx++) {
-      prefixArr[prefixIdx - 1] = prefix + input.substring(0, prefixIdx);
-    }
-    return prefixArr;
+    return prefixes;
   }
 
   /// @param input an input string for suffix strings generations.
-  /// @param maxlength the max length of the suffix strings for the string.
-  /// @return generate an array of suffix strings of the string that are shorter than the specified length.
+  /// @param maxlength the maximum number of Unicode code points in each suffix.
+  /// @return the non-empty suffixes up to the specified length, shortest first.
   @ScalarFunction
   public static String[] suffixes(String input, int maxlength) {
-    int arrLength = Math.min(maxlength, input.length());
-    String[] suffixArr = new String[arrLength];
-    for (int suffixIdx = 1; suffixIdx <= arrLength; suffixIdx++) {
-      suffixArr[suffixIdx - 1] = input.substring(input.length() - suffixIdx);
+    // Use the UTF-16 length as an upper bound so a short limit does not require scanning the entire input.
+    String[] suffixes = new String[Math.min(maxlength, input.length())];
+    int boundary = input.length();
+    for (int i = 0; i < suffixes.length; i++) {
+      if (boundary == 0) {
+        return Arrays.copyOf(suffixes, i);
+      }
+      boundary = input.offsetByCodePoints(boundary, -1);
+      suffixes[i] = input.substring(boundary);
     }
-    return suffixArr;
+    return suffixes;
   }
 
   /// @param input an input string for suffix strings generations.
-  /// @param maxlength the max length of the suffix strings for the string.
+  /// @param maxlength the maximum number of Unicode code points in each suffix.
   /// @param suffix the suffix string to be appended for suffix strings generated. e.g. '$' for regex matching.
-  /// @return generate an array of suffix matchers of the string that are shorter than the specified length, or `null`
+  /// @return the suffix matchers up to the specified length, shortest first, or `null`
   ///         if the input is `null`.
   @Nullable
   @ScalarFunction(nullableParameters = true)
@@ -492,15 +501,13 @@ public class StringFunctions {
     if (input == null) {
       return null;
     }
-    if (suffix == null) {
-      return suffixes(input, maxlength);
+    String[] suffixes = suffixes(input, maxlength);
+    if (suffix != null) {
+      for (int i = 0; i < suffixes.length; i++) {
+        suffixes[i] = suffixes[i] + suffix;
+      }
     }
-    int arrLength = Math.min(maxlength, input.length());
-    String[] suffixArr = new String[arrLength];
-    for (int suffixIdx = 1; suffixIdx <= arrLength; suffixIdx++) {
-      suffixArr[suffixIdx - 1] = input.substring(input.length() - suffixIdx) + suffix;
-    }
-    return suffixArr;
+    return suffixes;
   }
 
   /// Empty fields from leading, consecutive, and trailing delimiters are discarded.
