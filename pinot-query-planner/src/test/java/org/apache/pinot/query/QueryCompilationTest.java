@@ -19,6 +19,7 @@
 package org.apache.pinot.query;
 
 import com.google.common.base.Throwables;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -37,6 +38,7 @@ import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.QueryEnvironment.CompiledQuery;
 import org.apache.pinot.query.planner.PlannerUtils;
 import org.apache.pinot.query.planner.logical.RelToPlanNodeConverter;
+import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.physical.DispatchablePlanFragment;
 import org.apache.pinot.query.planner.physical.DispatchableSubPlan;
 import org.apache.pinot.query.planner.plannode.AggregateNode;
@@ -1196,13 +1198,25 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
             + "FROM a";
     _queryEnvironment.planQuery(queryWithValidBounds);
 
-    // Custom RANGE window frame is not currently supported by Pinot
-    String sumQueryWithCustomRangeWindow =
+    // Value-based RANGE window frames with a numeric ORDER BY key are supported.
+    String sumQueryWithRangeOffsetUnboundedPrecedingAndFollowing =
         "SELECT col1, col2, SUM(col3) OVER (PARTITION BY col1 ORDER BY col3 RANGE BETWEEN UNBOUNDED PRECEDING AND 1 "
             + "FOLLOWING) FROM a";
-    e = expectThrows(RuntimeException.class, () -> _queryEnvironment.planQuery(sumQueryWithCustomRangeWindow));
+    _queryEnvironment.planQuery(sumQueryWithRangeOffsetUnboundedPrecedingAndFollowing);
+
+    String sumQueryWithRangeOffsetPrecedingAndFollowing =
+        "SELECT col1, col2, SUM(col3) OVER (PARTITION BY col1 ORDER BY col3 RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING) "
+            + "FROM a";
+    _queryEnvironment.planQuery(sumQueryWithRangeOffsetPrecedingAndFollowing);
+
+    // Value-based RANGE offset frames are only supported for numeric ORDER BY keys. A temporal ORDER BY key with an
+    // INTERVAL offset is accepted by Calcite but rejected by Pinot for now.
+    String rangeOffsetWithTimestampOrderKey =
+        "SELECT col1, SUM(col3) OVER (ORDER BY ts_timestamp RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW) "
+            + "FROM a";
+    e = expectThrows(RuntimeException.class, () -> _queryEnvironment.planQuery(rangeOffsetWithTimestampOrderKey));
     assertTrue(e.getCause().getMessage()
-        .contains("RANGE window frame with offset PRECEDING / FOLLOWING is not supported"));
+        .contains("RANGE window frame with offset PRECEDING / FOLLOWING is only supported for numeric ORDER BY keys"));
 
     // RANK, DENSE_RANK, ROW_NUMBER, NTILE, LAG, LEAD with custom window frame are invalid
     String rankQuery =
@@ -1537,9 +1551,90 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
         "Sort exchange should also auto-detect pre-partitioning when the table is partitioned by the window key");
   }
 
-  /// Finds the [MailboxSendNode] that feeds the (single) WINDOW stage's input exchange, i.e. the sender side of
-  /// the exchange inserted directly below the window. The `prePartitioned` flag lives on this send node.
-  private MailboxSendNode findWindowInputSendNode(DispatchableSubPlan dispatchableSubPlan) {
+  /// The offset of a RANGE frame bound keeps its exact value in the plan: an integer in the long range is a LONG, any
+  /// other exact number is a BIG_DECIMAL, and an approximate number is a DOUBLE.
+  @Test(dataProvider = "rangeFrameOffsets")
+  public void testRangeFrameOffsetKeepsExactValue(String offset, ColumnDataType expectedType, Object expectedValue) {
+    String query = "SELECT col1, SUM(col3) OVER (PARTITION BY col1 ORDER BY col3 RANGE BETWEEN " + offset
+        + " PRECEDING AND " + offset + " FOLLOWING) FROM a";
+    WindowNode window = findWindowNode(_queryEnvironment.planQuery(query));
+    assertEquals(window.getWindowFrameType(), WindowNode.WindowFrameType.RANGE);
+    // The int bounds only give the direction of the offsets
+    assertEquals(window.getLowerBound(), -1);
+    assertEquals(window.getUpperBound(), 1);
+    for (RexExpression.Literal literal : List.of(window.getLowerBoundOffset(), window.getUpperBoundOffset())) {
+      assertEquals(literal.getDataType(), expectedType);
+      assertEquals(literal.getValue(), expectedValue);
+    }
+  }
+
+  @DataProvider(name = "rangeFrameOffsets")
+  private Object[][] rangeFrameOffsets() {
+    return new Object[][]{
+        {"0", ColumnDataType.LONG, 0L},
+        {"5", ColumnDataType.LONG, 5L},
+        {"(2 + 3)", ColumnDataType.LONG, 5L},
+        {"5.00", ColumnDataType.LONG, 5L},
+        {"3000000000", ColumnDataType.LONG, 3000000000L},
+        {"9223372036854775807", ColumnDataType.LONG, Long.MAX_VALUE},
+        // Out of the long range: the value must not wrap around
+        {"9223372036854775808", ColumnDataType.BIG_DECIMAL, new BigDecimal("9223372036854775808")},
+        {"100000000000000000000", ColumnDataType.BIG_DECIMAL, new BigDecimal("100000000000000000000")},
+        // A fraction must not be rounded
+        {"1.5", ColumnDataType.BIG_DECIMAL, new BigDecimal("1.5")},
+        {
+            "0.12345678901234567890123456789012345", ColumnDataType.BIG_DECIMAL,
+            new BigDecimal("0.12345678901234567890123456789012345")
+        },
+        {"1.5e0", ColumnDataType.DOUBLE, 1.5},
+    };
+  }
+
+  @Test
+  public void testRangeFrameBoundsWithoutOffset() {
+    String query = "SELECT col1, SUM(col3) OVER (PARTITION BY col1 ORDER BY col3 RANGE BETWEEN CURRENT ROW AND 2 "
+        + "FOLLOWING) FROM a";
+    WindowNode window = findWindowNode(_queryEnvironment.planQuery(query));
+    assertEquals(window.getLowerBound(), 0);
+    assertNull(window.getLowerBoundOffset());
+    assertEquals(window.getUpperBound(), 1);
+    assertEquals(window.getUpperBoundOffset(), new RexExpression.Literal(ColumnDataType.LONG, 2L));
+
+    query = "SELECT col1, SUM(col3) OVER (PARTITION BY col1 ORDER BY col3 RANGE BETWEEN UNBOUNDED PRECEDING AND 2 "
+        + "PRECEDING) FROM a";
+    window = findWindowNode(_queryEnvironment.planQuery(query));
+    assertEquals(window.getLowerBound(), Integer.MIN_VALUE);
+    assertNull(window.getLowerBoundOffset());
+    assertEquals(window.getUpperBound(), -1);
+    assertEquals(window.getUpperBoundOffset(), new RexExpression.Literal(ColumnDataType.LONG, 2L));
+  }
+
+  /// The offset of a RANGE frame bound is a distance, so a negative one is an error in standard SQL. Calcite accepts
+  /// it, and Pinot must reject it.
+  @Test(dataProvider = "invalidRangeFrameOffsets")
+  public void testRangeFrameRejectsInvalidOffset(String frame) {
+    String query = "SELECT col1, SUM(col3) OVER (PARTITION BY col1 ORDER BY col3 RANGE BETWEEN " + frame + ") FROM a";
+    RuntimeException e = expectThrows(RuntimeException.class, () -> _queryEnvironment.planQuery(query));
+    assertTrue(
+        e.getMessage().contains("RANGE window frame offset must be a finite number that is not negative, got: "),
+        e.getMessage());
+  }
+
+  @DataProvider(name = "invalidRangeFrameOffsets")
+  private Object[][] invalidRangeFrameOffsets() {
+    return new Object[][]{
+        {"-5 PRECEDING AND CURRENT ROW"},
+        {"5 PRECEDING AND -5 FOLLOWING"},
+        {"UNBOUNDED PRECEDING AND -5 PRECEDING"},
+        {"CURRENT ROW AND -0.5 FOLLOWING"},
+        {"-1e0 PRECEDING AND CURRENT ROW"},
+        {"-100000000000000000000 PRECEDING AND CURRENT ROW"},
+        {"CAST('Infinity' AS DOUBLE) PRECEDING AND CURRENT ROW"},
+        {"CAST('NaN' AS DOUBLE) PRECEDING AND CURRENT ROW"},
+    };
+  }
+
+  private WindowNode findWindowNode(DispatchableSubPlan dispatchableSubPlan) {
     WindowNode window = null;
     for (DispatchablePlanFragment fragment : dispatchableSubPlan.getQueryStages()) {
       window = findNodeOfType(fragment.getPlanFragment().getFragmentRoot(), WindowNode.class);
@@ -1548,6 +1643,13 @@ public class QueryCompilationTest extends QueryEnvironmentTestBase {
       }
     }
     assertNotNull(window, "Expected a WINDOW node in the plan");
+    return window;
+  }
+
+  /// Finds the [MailboxSendNode] that feeds the (single) WINDOW stage's input exchange, i.e. the sender side of
+  /// the exchange inserted directly below the window. The `prePartitioned` flag lives on this send node.
+  private MailboxSendNode findWindowInputSendNode(DispatchableSubPlan dispatchableSubPlan) {
+    WindowNode window = findWindowNode(dispatchableSubPlan);
     MailboxReceiveNode receiveNode = findNodeOfType(window, MailboxReceiveNode.class);
     assertNotNull(receiveNode, "Expected the WINDOW input to be a mailbox exchange");
     PlanNode senderRoot =
