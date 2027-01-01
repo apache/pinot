@@ -143,6 +143,23 @@ public class SegmentValidationUtilsTest {
   }
 
   @Test
+  public void testRemoteMetadataStagingWithLiteralPercent() {
+    for (String scheme : List.of("s3", "gs")) {
+      URI dataDir = URI.create(scheme + "://deep-store/segments");
+      String staging = scheme + "://deep-store/staging%25/";
+      SegmentUploadSourcePolicy policy = new SegmentUploadSourcePolicy(dataDir, List.of(staging));
+      URI managed = URI.create(dataDir + "/" + RAW_TABLE_NAME + "/part%25.tar.gz");
+      URI staged = URI.create(staging + "part%25.tar.gz");
+      for (Mode mode : List.of(Mode.METADATA_COPY, Mode.METADATA_REFERENCE)) {
+        assertEquals(policy.validate(managed, RAW_TABLE_NAME, mode), managed);
+        assertEquals(policy.validate(staged, RAW_TABLE_NAME, mode), staged);
+        assertThrows(IllegalArgumentException.class,
+            () -> policy.validate(URI.create(staging + "part%2520.tar.gz"), RAW_TABLE_NAME, mode));
+      }
+    }
+  }
+
+  @Test
   public void testHadoopMetadataSources()
       throws ClassNotFoundException {
     PluginManager pluginManager = mock(PluginManager.class);
@@ -153,9 +170,11 @@ public class SegmentValidationUtilsTest {
       fileSystems.when(() -> PinotFSFactory.isSchemeSupported("hdfs")).thenReturn(true);
       fileSystems.when(() -> PinotFSFactory.isSchemeRegisteredWith("hdfs", PinotFS.class)).thenReturn(true);
 
+      URI managedSource = URI.create("hdfs://nn:8020/segments/" + RAW_TABLE_NAME + "/part.tar.gz");
       URI reingestionSource = URI.create("hdfs://nn:8020/segments//" + RAW_TABLE_NAME + "/part.tar.gz");
       for (String dataDir : List.of("hdfs://nn:8020/segments", "hdfs://nn:8020/segments/")) {
         SegmentUploadSourcePolicy policy = new SegmentUploadSourcePolicy(URI.create(dataDir), List.of());
+        assertEquals(policy.validate(managedSource, RAW_TABLE_NAME, Mode.METADATA_COPY), managedSource);
         assertEquals(policy.validate(reingestionSource, RAW_TABLE_NAME, Mode.METADATA_COPY), reingestionSource);
       }
 
