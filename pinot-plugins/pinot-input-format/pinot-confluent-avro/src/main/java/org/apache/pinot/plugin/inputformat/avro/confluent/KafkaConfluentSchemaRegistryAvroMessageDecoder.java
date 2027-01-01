@@ -36,6 +36,7 @@ import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.security.ssl.DefaultSslEngineFactory;
 import org.apache.pinot.plugin.inputformat.avro.AvroRecordExtractor;
 import org.apache.pinot.plugin.inputformat.avro.AvroRecordExtractorConfig;
+import org.apache.pinot.plugin.inputformat.confluent.SchemaRegistryFailureHandler;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordExtractor;
 import org.apache.pinot.spi.plugin.PluginManager;
@@ -56,6 +57,7 @@ public class KafkaConfluentSchemaRegistryAvroMessageDecoder implements StreamMes
   private KafkaAvroDeserializer _deserializer;
   private RecordExtractor<Record> _avroRecordExtractor;
   private String _topicName;
+  private SchemaRegistryFailureHandler _failureHandler;
 
   public RestService createRestService(String schemaRegistryUrl, Map<String, String> configs) {
     RestService restService = new RestService(schemaRegistryUrl);
@@ -98,6 +100,7 @@ public class KafkaConfluentSchemaRegistryAvroMessageDecoder implements StreamMes
     _deserializer = new KafkaAvroDeserializer(schemaRegistryClient);
     Preconditions.checkNotNull(topicName, "Topic must be provided");
     _topicName = topicName;
+    _failureHandler = new SchemaRegistryFailureHandler(schemaRegistryUrl, topicName, props);
     AvroRecordExtractorConfig config = new AvroRecordExtractorConfig();
     config.init(props);
     _avroRecordExtractor = PluginManager.get().createInstance(AvroRecordExtractor.class.getName());
@@ -109,9 +112,10 @@ public class KafkaConfluentSchemaRegistryAvroMessageDecoder implements StreamMes
   public GenericRow decode(byte[] payload, GenericRow destination) {
     try {
       Record avroRecord = (Record) _deserializer.deserialize(_topicName, payload);
+      _failureHandler.onDecoded(payload);
       return _avroRecordExtractor.extract(avroRecord, destination);
     } catch (RuntimeException e) {
-      ignoreOrRethrowException(e);
+      ignoreOrRethrowException(e, payload);
       return null;
     }
   }
@@ -126,16 +130,18 @@ public class KafkaConfluentSchemaRegistryAvroMessageDecoder implements StreamMes
   }
 
   /// This method handles specific serialisation exceptions. If the exception cannot be ignored the method
-  /// re-throws the exception.
+  /// re-throws it, as a retriable decode failure when the message can decode later (see
+  /// [SchemaRegistryFailureHandler]).
   ///
   /// @param e exception to handle
-  private void ignoreOrRethrowException(RuntimeException e) {
+  /// @param payload the message that failed to decode
+  private void ignoreOrRethrowException(RuntimeException e, byte[] payload) {
     if (isUnknownMagicByte(e) || isUnknownMagicByte(e.getCause())) {
       // Do nothing, the message is not an Avro message and can't be decoded
       LOGGER.error("Caught exception while decoding row in topic {}, discarding row", _topicName, e);
       return;
     }
-    throw e;
+    throw _failureHandler.onFailure(e, payload);
   }
 
   private boolean isUnknownMagicByte(Throwable e) {

@@ -39,6 +39,7 @@ import org.apache.kafka.common.config.SslConfigs;
 import org.apache.kafka.common.config.types.Password;
 import org.apache.kafka.common.errors.SerializationException;
 import org.apache.kafka.common.security.ssl.DefaultSslEngineFactory;
+import org.apache.pinot.plugin.inputformat.confluent.SchemaRegistryFailureHandler;
 import org.apache.pinot.plugin.inputformat.json.JSONRecordExtractor;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordExtractor;
@@ -60,6 +61,7 @@ public class KafkaConfluentSchemaRegistryJsonMessageDecoder implements StreamMes
   private KafkaJsonSchemaDeserializer _deserializer;
   private RecordExtractor<Map<String, Object>> _jsonRecordExtractor;
   private String _topicName;
+  private SchemaRegistryFailureHandler _failureHandler;
   @Nullable
   private final Consumer<Map<String, Object>> _onMessage;
 
@@ -120,6 +122,7 @@ public class KafkaConfluentSchemaRegistryJsonMessageDecoder implements StreamMes
     _deserializer = new KafkaJsonSchemaDeserializer(schemaRegistryClient);
     Preconditions.checkNotNull(topicName, "Topic must be provided");
     _topicName = topicName;
+    _failureHandler = new SchemaRegistryFailureHandler(schemaRegistryUrl, topicName, props);
     _jsonRecordExtractor = PluginManager.get().createInstance(JSONRecordExtractor.class.getName());
     _jsonRecordExtractor.init(fieldsToRead, null);
   }
@@ -129,9 +132,13 @@ public class KafkaConfluentSchemaRegistryJsonMessageDecoder implements StreamMes
   public GenericRow decode(byte[] payload, GenericRow destination) {
     try {
       JsonNode jsonRecord = (JsonNode) _deserializer.deserialize(_topicName, payload);
+      _failureHandler.onDecoded(payload);
       Map<String, Object> from = JsonUtils.jsonNodeToMap(jsonRecord);
       return _jsonRecordExtractor.extract(from, destination);
-    } catch (RuntimeException | IOException e) {
+    } catch (RuntimeException e) {
+      ignoreOrRethrowException(e, payload);
+      return null;
+    } catch (IOException e) {
       ignoreOrRethrowException(e);
       return null;
     }
@@ -147,16 +154,18 @@ public class KafkaConfluentSchemaRegistryJsonMessageDecoder implements StreamMes
   }
 
   /// This method handles specific serialisation exceptions. If the exception cannot be ignored the method
-  /// re-throws the exception.
+  /// re-throws it, as a retriable decode failure when the message can decode later (see
+  /// [SchemaRegistryFailureHandler]).
   ///
   /// @param e exception to handle
-  private void ignoreOrRethrowException(RuntimeException e) {
+  /// @param payload the message that failed to decode
+  private void ignoreOrRethrowException(RuntimeException e, byte[] payload) {
     if (isUnknownMagicByte(e) || isUnknownMagicByte(e.getCause())) {
       // Do nothing, the message is not an JSON message and can't be decoded
       LOGGER.error("Caught exception while decoding row in topic {}, discarding row", _topicName, e);
       return;
     }
-    throw e;
+    throw _failureHandler.onFailure(e, payload);
   }
 
   private void ignoreOrRethrowException(Exception e) {
