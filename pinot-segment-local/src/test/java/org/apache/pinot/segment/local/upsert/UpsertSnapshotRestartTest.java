@@ -69,6 +69,7 @@ public class UpsertSnapshotRestartTest {
   private static final File SEGMENTS_DIR = new File(TEMP_DIR, "segments");
   private static final String RAW_TABLE_NAME = "testTable";
   private static final String REALTIME_TABLE_NAME = "testTable_REALTIME";
+  private static final String OFFLINE_TABLE_NAME = "testTable_OFFLINE";
   private static final Schema SCHEMA = new Schema.SchemaBuilder().setSchemaName(RAW_TABLE_NAME)
       .addSingleValueDimension("pk", FieldSpec.DataType.INT).addMetric("ts", FieldSpec.DataType.INT)
       .setPrimaryKeyColumns(List.of("pk")).build();
@@ -224,6 +225,145 @@ public class UpsertSnapshotRestartTest {
     segA.destroy();
   }
 
+  /// A full upsert REALTIME table skips snapshots until it gets its first consuming segment.
+  @Test
+  public void testRealtimeSkipsSnapshotBeforeFirstConsumingSegment()
+      throws Exception {
+    ConcurrentMapPartitionUpsertMetadataManager manager = newManager(REALTIME_TABLE_NAME, false);
+    ImmutableSegmentImpl segA = addSegment(manager, "segA");
+    ImmutableSegmentImpl segB = addSegment(manager, "segB");
+    manager.takeSnapshot();
+    assertFalse(hasSnapshot("segA"));
+    assertFalse(hasSnapshot("segB"));
+    close(manager, segA, segB);
+  }
+
+  /// An OFFLINE table never gets a consuming segment, so it takes snapshots and persists the TTL watermark without one.
+  @Test
+  public void testOfflineTakesSnapshotWithoutConsumingSegment()
+      throws Exception {
+    ConcurrentMapPartitionUpsertMetadataManager manager = newManager(OFFLINE_TABLE_NAME, false);
+    ImmutableSegmentImpl segA = addSegment(manager, "segA");
+    ImmutableSegmentImpl segB = addSegment(manager, "segB");
+    manager.takeSnapshot();
+    assertEquals(loadSnapshot("segA"), "{2}");
+    assertEquals(loadSnapshot("segB"), "{0,1}");
+    assertEquals(persistedWatermark(manager), 290.0);
+    close(manager, segA, segB);
+  }
+
+  /// The snapshot is taken before removing the expired primary keys, as on a REALTIME commit. pk 3 only exists in segA,
+  /// which is out of TTL, so it is removed. After a restart, segA is skipped as out of TTL and gets its valid docs from
+  /// the snapshot, so its primary keys are not added back.
+  @Test(dataProvider = "restartModes")
+  public void testOfflineRestartAfterTtlCleanup(boolean preload, boolean addSegBFirst)
+      throws Exception {
+    ConcurrentMapPartitionUpsertMetadataManager manager = newManager(OFFLINE_TABLE_NAME, false);
+    ImmutableSegmentImpl segA = addSegment(manager, "segA");
+    ImmutableSegmentImpl segB = addSegment(manager, "segB");
+    manager.takeSnapshot();
+    manager.removeExpiredPrimaryKeys();
+    assertEquals(manager.getNumPrimaryKeys(), 2);
+    close(manager, segA, segB);
+
+    manager = newManager(OFFLINE_TABLE_NAME, false);
+    assertEquals(persistedWatermark(manager), 290.0);
+    segA = load("segA");
+    segB = load("segB");
+    List<ImmutableSegmentImpl> segments = addSegBFirst ? List.of(segB, segA) : List.of(segA, segB);
+    for (ImmutableSegmentImpl segment : segments) {
+      if (preload) {
+        manager.preloadSegment(segment);
+      } else {
+        manager.addSegment(segment);
+      }
+    }
+    assertEquals(validDocIds(segA) + " | " + validDocIds(segB), "{2} | {0,1}");
+    assertEquals(manager.getNumPrimaryKeys(), 2);
+    close(manager, segA, segB);
+  }
+
+  /// A backfill uploaded after the snapshot persisted the TTL watermark is out of TTL and has no snapshot. On an
+  /// OFFLINE table it's added through the regular flow, so its row of pk 1 loses to the newer one in segB. A REALTIME
+  /// table still skips it with all docs valid.
+  @Test(dataProvider = "backfillCases")
+  public void testBackfillOutOfTtlWithoutSnapshot(String tableNameWithType, String expectedValidDocIds)
+      throws Exception {
+    buildSegment("backfill", new int[]{1}, 100);
+    ConcurrentMapPartitionUpsertMetadataManager manager = newManager(tableNameWithType, true);
+    ImmutableSegmentImpl segB = addSegment(manager, "segB");
+    manager.takeSnapshot();
+    assertEquals(persistedWatermark(manager), 290.0);
+    ImmutableSegmentImpl backfill = addSegment(manager, "backfill");
+    assertEquals(validDocIds(backfill) + " | " + validDocIds(segB), expectedValidDocIds);
+    close(manager, segB, backfill);
+  }
+
+  @DataProvider
+  public static Object[][] backfillCases() {
+    // Valid docs of the backfill and segB
+    return new Object[][]{{OFFLINE_TABLE_NAME, "{} | {0,1}"}, {REALTIME_TABLE_NAME, "ALL | {0,1}"}};
+  }
+
+  /// Removing the expired primary keys forgets them, so an older row of a forgotten key loaded afterwards is valid
+  /// again, next to the newer row. OfflineTableDataManager thus removes them only once all the segments assigned to the
+  /// server are loaded, e.g. not while a rebalance or a bulk upload loads the newer segment before the older one.
+  @Test(dataProvider = "removeBeforeOlderLoadsCases")
+  public void testRemovingExpiredKeysBeforeOlderSegmentLoads(boolean removeBeforeOlderLoads,
+      String expectedValidDocIds)
+      throws Exception {
+    buildSegment("newer", new int[]{7}, 250);
+    buildSegment("older", new int[]{7}, 200);
+    ConcurrentMapPartitionUpsertMetadataManager manager = newManager(OFFLINE_TABLE_NAME, true);
+    // pk 7 is out of TTL against the largest seen comparison value 290
+    ImmutableSegmentImpl segB = addSegment(manager, "segB");
+    ImmutableSegmentImpl newer = addSegment(manager, "newer");
+    if (removeBeforeOlderLoads) {
+      manager.removeExpiredPrimaryKeys();
+    }
+    ImmutableSegmentImpl older = addSegment(manager, "older");
+    manager.removeExpiredPrimaryKeys();
+    assertEquals(validDocIds(newer) + " | " + validDocIds(older), expectedValidDocIds);
+    close(manager, segB, newer, older);
+  }
+
+  @DataProvider
+  public static Object[][] removeBeforeOlderLoadsCases() {
+    // Valid docs of the newer and the older segment. Removing before the older segment loads makes both rows of pk 7
+    // valid.
+    return new Object[][]{{true, "{0} | {0}"}, {false, "{0} | {}"}};
+  }
+
+  /// A reload rebuilds the upsert metadata from the validDocIds snapshot when TTL is enabled, so the row of a key
+  /// removed as out of TTL that is not valid in the reloaded segment stays not valid. Without the snapshot, the reload
+  /// would scan all docs and make it valid again, next to the newer row.
+  @Test(dataProvider = "reloadCases")
+  public void testOfflineReloadUsesSnapshotAfterRemovingExpiredKeys(boolean withSnapshot, String expectedValidDocIds)
+      throws Exception {
+    buildSegment("newer", new int[]{7}, 250);
+    buildSegment("older", new int[]{7}, 200);
+    ConcurrentMapPartitionUpsertMetadataManager manager = newManager(OFFLINE_TABLE_NAME, true);
+    ImmutableSegmentImpl segB = addSegment(manager, "segB");
+    ImmutableSegmentImpl older = addSegment(manager, "older");
+    ImmutableSegmentImpl newer = addSegment(manager, "newer");
+    manager.takeSnapshot();
+    // pk 7 is out of TTL against the largest seen comparison value 290
+    manager.removeExpiredPrimaryKeys();
+    if (!withSnapshot) {
+      older.deleteSnapshotFile(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
+    }
+    ImmutableSegmentImpl reloaded = load("older");
+    manager.replaceSegment(reloaded, older);
+    assertEquals(validDocIds(newer) + " | " + validDocIds(reloaded), expectedValidDocIds);
+    close(manager, segB, newer, older, reloaded);
+  }
+
+  @DataProvider
+  public static Object[][] reloadCases() {
+    // Valid docs of the newer and the reloaded older segment. Without the snapshot, the reload makes pk 7 valid again.
+    return new Object[][]{{true, "{0} | {}"}, {false, "{0} | {0}"}};
+  }
+
   private ReentrantLock newSegmentLock(String segmentName) {
     return new ReentrantLock() {
       @Override
@@ -234,13 +374,18 @@ public class UpsertSnapshotRestartTest {
   }
 
   private ConcurrentMapPartitionUpsertMetadataManager newManager() {
+    return newManager(REALTIME_TABLE_NAME, true);
+  }
+
+  private ConcurrentMapPartitionUpsertMetadataManager newManager(String tableNameWithType,
+      boolean gotFirstConsumingSegment) {
     UpsertContext context = new UpsertContext.Builder().setTableConfig(TABLE_CONFIG).setSchema(SCHEMA)
         .setTableDataManager(_tableDataManager).setPrimaryKeyColumns(List.of("pk"))
         .setComparisonColumns(List.of("ts")).setEnableSnapshot(true).setMetadataTTL(METADATA_TTL)
         .setTableIndexDir(TEMP_DIR).build();
     ConcurrentMapPartitionUpsertMetadataManager manager =
-        new ConcurrentMapPartitionUpsertMetadataManager(REALTIME_TABLE_NAME, 0, context);
-    manager._gotFirstConsumingSegment = true;
+        new ConcurrentMapPartitionUpsertMetadataManager(tableNameWithType, 0, context);
+    manager._gotFirstConsumingSegment = gotFirstConsumingSegment;
     return manager;
   }
 

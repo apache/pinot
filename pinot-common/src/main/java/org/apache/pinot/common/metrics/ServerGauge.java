@@ -90,6 +90,9 @@ public enum ServerGauge implements AbstractMetrics.Gauge {
   UPSERT_QUERYABLE_DOC_ID_SNAPSHOT_COUNT("upsertQueryableDocIdSnapshotCount", false),
   UPSERT_PRIMARY_KEYS_IN_SNAPSHOT_COUNT("upsertPrimaryKeysInSnapshotCount", false),
   UPSERT_QUERYABLE_DOCS_IN_SNAPSHOT_COUNT("upsertQueryableDocIdsInSnapshot", false),
+  UPSERT_PARTITION_BLOCKED("boolean", false,
+      "Binary indicator (1 or 0) for whether an OFFLINE upsert partition skips its snapshot and removal of expired "
+          + "primary keys because some of its segments are not loaded, e.g. a segment in ERROR state."),
   REALTIME_INGESTION_OFFSET_LAG("offsetLag", false,
       "The difference between latest message offset and the last consumed message offset."),
   REALTIME_INGESTION_OOM_PROTECTION_ACTIVE("boolean", true,

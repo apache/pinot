@@ -133,6 +133,7 @@ import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -786,6 +787,7 @@ public class RealtimeSegmentDataManagerTest {
     PartitionUpsertMetadataManager manager = mock(PartitionUpsertMetadataManager.class);
     UpsertContext context = mock(UpsertContext.class);
     when(manager.getContext()).thenReturn(context);
+    doCallRealMethod().when(manager).takeSnapshotAndRemoveExpiredPrimaryKeys(any(), any());
     when(context.getMetadataTTL()).thenReturn(metadataTtl);
     Field managerField = RealtimeSegmentDataManager.class.getDeclaredField("_partitionUpsertMetadataManager");
     managerField.setAccessible(true);
