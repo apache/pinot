@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.spi.data.readers;
 
+import java.util.Locale;
+
 public enum FileFormat {
   AVRO, GZIPPED_AVRO, CSV, JSON, PINOT, THRIFT, PARQUET, ORC, PROTO, ARROW, BSON, OTHER;
 
@@ -32,6 +34,6 @@ public enum FileFormat {
     if ("protobuf".equalsIgnoreCase(inputFormat)) {
       return PROTO;
     }
-    return valueOf(inputFormat.toUpperCase());
+    return valueOf(inputFormat.toUpperCase(Locale.ROOT));
   }
 }
