@@ -1109,16 +1109,21 @@ public class StringFunctions {
     if (input.isEmpty() || from.isEmpty()) {
       return input;
     }
+    int targetSize = charLength(to);
     StringBuilder sb = new StringBuilder(input.length());
-    for (int i = 0; i < input.length(); i++) {
-      char c = input.charAt(i);
+    for (int i = 0; i < input.length();) {
+      int c = input.codePointAt(i);
+      i += Character.charCount(c);
       int idx = from.indexOf(c);
       if (idx < 0) {
-        sb.append(c);
-      } else if (idx < to.length()) {
-        sb.append(to.charAt(idx));
+        sb.appendCodePoint(c);
+        continue;
       }
-      // idx >= to.length(): character is deleted (not appended)
+      // Map by character position. The two alphabets can have different UTF-16 offsets.
+      int position = from.codePointCount(0, idx);
+      if (position < targetSize) {
+        sb.appendCodePoint(to.codePointAt(to.offsetByCodePoints(0, position)));
+      }
     }
     return sb.toString();
   }
