@@ -476,6 +476,35 @@ public class ConsumerCoordinatorTest {
     Assert.assertNull(consumerCoordinator.getUnsealedRelease());
   }
 
+  @Test
+  public void testTryReacquireUnsealed()
+      throws Exception {
+    RealtimeTableDataManager realtimeTableDataManager = Mockito.mock(RealtimeTableDataManager.class);
+    Mockito.when(realtimeTableDataManager.getTableName()).thenReturn("tableTest_REALTIME");
+    ConsumerCoordinator consumerCoordinator = new ConsumerCoordinator(false, realtimeTableDataManager);
+    LLCSegmentName llcSegmentName = LLCSegmentName.of(getSegmentName(101));
+    Assert.assertNotNull(llcSegmentName);
+    assertTrue(consumerCoordinator.acquire(llcSegmentName, () -> true, () -> false));
+    consumerCoordinator.releaseUnsealed(getSegmentName(101), new LongMsgOffset(250));
+    Semaphore semaphore = consumerCoordinator.getSemaphore();
+
+    // The next consuming segment holds the permit, so the released segment cannot take it back.
+    assertTrue(semaphore.tryAcquire());
+    assertFalse(consumerCoordinator.tryReacquireUnsealed(getSegmentName(101)));
+    Assert.assertNotNull(consumerCoordinator.getUnsealedRelease());
+    consumerCoordinator.release();
+
+    // With the permit free, it is taken back without waiting, and the segment is no longer recorded as stopped.
+    assertTrue(consumerCoordinator.tryReacquireUnsealed(getSegmentName(101)));
+    assertEquals(semaphore.availablePermits(), 0);
+    Assert.assertNull(consumerCoordinator.getUnsealedRelease());
+
+    // The next release records where the segment stopped this time.
+    consumerCoordinator.releaseUnsealed(getSegmentName(101), new LongMsgOffset(260));
+    assertEquals(semaphore.availablePermits(), 1);
+    assertEquals(consumerCoordinator.getUnsealedRelease().stoppedAtOffset().toString(), "260");
+  }
+
   @DataProvider
   public Object[][] historyOrderingModes() {
     return new Object[][]{{false}, {true}};
