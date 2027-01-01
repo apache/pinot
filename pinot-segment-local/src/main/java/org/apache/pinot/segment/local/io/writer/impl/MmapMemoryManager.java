@@ -150,23 +150,26 @@ public class MmapMemoryManager extends RealtimeIndexOffHeapMemoryManager {
     return buffer;
   }
 
+  /// Unmaps every file and deletes it. A buffer that fails to close (e.g. its msync fails) does not stop the others
+  /// from being unmapped or the files from being deleted; the failures are thrown together afterwards.
   @Override
   protected void doClose()
       throws IOException {
-    for (PinotDataBuffer buffer : _memMappedBuffers) {
-      LOGGER.info("Closing buffer {}", buffer);
-      buffer.close();
-    }
-    for (String path : _paths) {
-      try {
-        File file = new File(path);
-        if (file.delete()) {
-          LOGGER.info("Deleted file {}", path);
-        } else {
-          throw new RuntimeException("Unable to delete file: " + file);
+    try {
+      LOGGER.info("Closing buffers {} for segment {}", _memMappedBuffers, _segmentName);
+      PinotDataBuffer.closeAll(_memMappedBuffers.toArray(new PinotDataBuffer[0]));
+    } finally {
+      for (String path : _paths) {
+        try {
+          File file = new File(path);
+          if (file.delete()) {
+            LOGGER.info("Deleted file {}", path);
+          } else {
+            throw new RuntimeException("Unable to delete file: " + file);
+          }
+        } catch (Exception e) {
+          LOGGER.warn("Exception trying to delete file {}", path, e);
         }
-      } catch (Exception e) {
-        LOGGER.warn("Exception trying to delete file {}", path, e);
       }
     }
   }

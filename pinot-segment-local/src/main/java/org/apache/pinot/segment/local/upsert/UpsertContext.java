@@ -52,6 +52,9 @@ public class UpsertContext {
   @Nullable
   private final String _outOfOrderRecordColumn;
   private final boolean _enableSnapshot;
+  // Whether to make each validDocIds snapshot durable before it replaces the previous one, as the server does with the
+  // segments it loads.
+  private final boolean _syncValidDocIdsSnapshot;
   private final boolean _enablePreload;
   private final double _metadataTTL;
   private final double _deletedKeysTTL;
@@ -74,9 +77,9 @@ public class UpsertContext {
       HashFunction hashFunction, List<String> comparisonColumns,
       @Nullable Supplier<PartialUpsertHandler> partialUpsertHandlerSupplier,
       @Nullable String deleteRecordColumn, boolean dropOutOfOrderRecord, @Nullable String outOfOrderRecordColumn,
-      boolean enableSnapshot, boolean enablePreload, double metadataTTL, double deletedKeysTTL,
-      boolean enableDeletedKeysCompactionConsistency, UpsertConfig.ConsistencyMode consistencyMode,
-      long upsertViewRefreshIntervalMs, long newSegmentTrackingTimeMs,
+      boolean enableSnapshot, boolean syncValidDocIdsSnapshot, boolean enablePreload, double metadataTTL,
+      double deletedKeysTTL, boolean enableDeletedKeysCompactionConsistency,
+      UpsertConfig.ConsistencyMode consistencyMode, long upsertViewRefreshIntervalMs, long newSegmentTrackingTimeMs,
       @Nullable Map<String, String> metadataManagerConfigs, boolean allowPartialUpsertConsumptionDuringCommit,
       @Nullable TableDataManager tableDataManager, File tableIndexDir) {
     _tableConfig = tableConfig;
@@ -89,6 +92,7 @@ public class UpsertContext {
     _dropOutOfOrderRecord = dropOutOfOrderRecord;
     _outOfOrderRecordColumn = outOfOrderRecordColumn;
     _enableSnapshot = enableSnapshot;
+    _syncValidDocIdsSnapshot = syncValidDocIdsSnapshot;
     _enablePreload = enablePreload;
     _metadataTTL = metadataTTL;
     _deletedKeysTTL = deletedKeysTTL;
@@ -148,6 +152,10 @@ public class UpsertContext {
 
   public boolean isSnapshotEnabled() {
     return _enableSnapshot;
+  }
+
+  public boolean isSyncValidDocIdsSnapshot() {
+    return _syncValidDocIdsSnapshot;
   }
 
   public boolean isPreloadEnabled() {
@@ -216,6 +224,7 @@ public class UpsertContext {
         .append("dropOutOfOrderRecord", _dropOutOfOrderRecord)
         .append("outOfOrderRecordColumn", _outOfOrderRecordColumn)
         .append("enableSnapshot", _enableSnapshot)
+        .append("syncValidDocIdsSnapshot", _syncValidDocIdsSnapshot)
         .append("enablePreload", _enablePreload)
         .append("metadataTTL", _metadataTTL)
         .append("deletedKeysTTL", _deletedKeysTTL)
@@ -241,6 +250,7 @@ public class UpsertContext {
     @Nullable
     private String _outOfOrderRecordColumn;
     private boolean _enableSnapshot;
+    private boolean _syncValidDocIdsSnapshot;
     private boolean _enablePreload;
     private double _metadataTTL;
     private double _deletedKeysTTL;
@@ -303,6 +313,11 @@ public class UpsertContext {
 
     public Builder setEnableSnapshot(boolean enableSnapshot) {
       _enableSnapshot = enableSnapshot;
+      return this;
+    }
+
+    public Builder setSyncValidDocIdsSnapshot(boolean syncValidDocIdsSnapshot) {
+      _syncValidDocIdsSnapshot = syncValidDocIdsSnapshot;
       return this;
     }
 
@@ -392,7 +407,7 @@ public class UpsertContext {
       }
       return new UpsertContext(_tableConfig, _schema, _primaryKeyColumns, _hashFunction, _comparisonColumns,
           _partialUpsertHandlerSupplier, _deleteRecordColumn, _dropOutOfOrderRecord, _outOfOrderRecordColumn,
-          _enableSnapshot, _enablePreload, _metadataTTL, _deletedKeysTTL,
+          _enableSnapshot, _syncValidDocIdsSnapshot, _enablePreload, _metadataTTL, _deletedKeysTTL,
           _enableDeletedKeysCompactionConsistency, _consistencyMode,
           _upsertViewRefreshIntervalMs, _newSegmentTrackingTimeMs, _metadataManagerConfigs,
           _allowPartialUpsertConsumptionDuringCommit, _tableDataManager, _tableIndexDir);

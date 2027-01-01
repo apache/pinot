@@ -452,9 +452,20 @@ public class CLPForwardIndexCreatorV2 implements CompressionStatsTrackingForward
   @Override
   public void close()
       throws IOException {
-    // Delete all temp files
+    try {
+      _dataFile.close();
+    } catch (Throwable t) {
+      // Still delete the temp files, and keep a deletion failure with the close failure
+      try {
+        FileUtils.deleteDirectory(_intermediateFilesDir);
+      } catch (IOException e) {
+        t.addSuppressed(e);
+      }
+      throw t;
+    }
+    // The temp files are under the segment directory, so leftovers would end up in the segment's CRC and tar: fail the
+    // build rather than ignore a deletion failure
     FileUtils.deleteDirectory(_intermediateFilesDir);
-    _dataFile.close();
   }
 
   /// Returns the original UTF-8 message bytes written to this CLP index, or `-1` when tracking is disabled.

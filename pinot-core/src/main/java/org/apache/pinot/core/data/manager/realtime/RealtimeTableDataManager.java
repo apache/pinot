@@ -730,11 +730,11 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
   }
 
   @Override
-  public File downloadSegment(SegmentZKMetadata zkMetadata)
+  public File downloadSegment(SegmentZKMetadata zkMetadata, @Nullable IndexLoadingConfig indexLoadingConfig)
       throws Exception {
     Status status = zkMetadata.getStatus();
     if (status.isCompleted()) {
-      return super.downloadSegment(zkMetadata);
+      return super.downloadSegment(zkMetadata, indexLoadingConfig);
     }
 
     // The segment status is COMMITTING, indicating that the segment commit process is incomplete.
@@ -753,7 +753,7 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
       // ZK Metadata may change during segment download process; fetch it on every retry.
       zkMetadata = fetchZKMetadata(segmentName);
       if (zkMetadata.getStatus().isCompleted()) {
-        return super.downloadSegment(zkMetadata);
+        return super.downloadSegment(zkMetadata, indexLoadingConfig);
       }
 
       // Segment is still in COMMITTING status, but it might already be ONLINE on some peer servers. Try to find ONLINE
@@ -765,7 +765,7 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
               _helixManager.getClusterName(), _tableNameWithType, zkMetadata.getSegmentName(), _peerDownloadScheme,
               onlineServerURIs);
           if (!onlineServerURIs.isEmpty()) {
-            return downloadSegmentFromPeers(zkMetadata);
+            return downloadSegmentFromPeers(zkMetadata, indexLoadingConfig);
           }
         } catch (Exception e) {
           _logger.warn("Caught exception while trying to download segment: {} from peers, continue retrying",
@@ -891,8 +891,8 @@ public class RealtimeTableDataManager extends BaseTableDataManager {
       throws Exception {
     String segmentName = zkMetadata.getSegmentName();
     _logger.info("Downloading and replacing CONSUMING segment: {} with committed one", segmentName);
-    File indexDir = downloadSegment(zkMetadata);
     IndexLoadingConfig indexLoadingConfig = getCachedIndexLoadingConfig().withSegmentTier(zkMetadata.getTier());
+    File indexDir = downloadSegment(zkMetadata, indexLoadingConfig);
     addSegment(ImmutableSegmentLoader.load(indexDir, indexLoadingConfig, _segmentOperationsThrottlerSet, zkMetadata),
         zkMetadata);
     _ingestionDelayTracker.markPartitionForVerification(segmentName);

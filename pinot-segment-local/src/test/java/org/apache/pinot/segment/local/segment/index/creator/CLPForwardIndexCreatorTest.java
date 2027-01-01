@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.local.segment.index.creator;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -42,10 +43,14 @@ import org.apache.pinot.spi.data.DimensionFieldSpec;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.util.TestUtils;
+import org.mockito.MockedStatic;
 import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
+
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 
 public class CLPForwardIndexCreatorTest implements PinotBuffersAfterMethodCheckRule {
@@ -117,6 +122,31 @@ public class CLPForwardIndexCreatorTest implements PinotBuffersAfterMethodCheckR
           "CLP V1 should return the unavailable sentinel when tracking is disabled");
       creator.seal();
     }
+  }
+
+  /// The intermediate files live under the segment directory, so a failure to delete them must fail the build instead
+  /// of leaving them to be included in the segment.
+  @Test
+  public void testCloseFailsWhenIntermediateFilesCannotBeDeleted()
+      throws Exception {
+    List<String> logLines = List.of("plain message", "caf\u00e9 event from \u6771\u4eac");
+    StringColumnPreIndexStatsCollector statsCollector = createStatsCollector(logLines);
+    File intermediateFilesDir =
+        new File(TEMP_DIR, "column1" + V1Constants.Indexes.RAW_SV_FORWARD_INDEX_FILE_EXTENSION + ".clp.tmp");
+    CLPForwardIndexCreatorV1 creator = new CLPForwardIndexCreatorV1(TEMP_DIR, "column1", logLines.size(),
+        statsCollector);
+    for (String logLine : logLines) {
+      creator.putString(logLine);
+    }
+    creator.seal();
+    Assert.assertTrue(intermediateFilesDir.isDirectory());
+
+    try (MockedStatic<FileUtils> fileUtils = mockStatic(FileUtils.class, CALLS_REAL_METHODS)) {
+      fileUtils.when(() -> FileUtils.deleteDirectory(intermediateFilesDir)).thenThrow(new IOException("delete failed"));
+      IOException e = Assert.expectThrows(IOException.class, creator::close);
+      Assert.assertEquals(e.getMessage(), "delete failed");
+    }
+    FileUtils.deleteDirectory(intermediateFilesDir);
   }
 
   private static StringColumnPreIndexStatsCollector createStatsCollector(List<String> logLines) {

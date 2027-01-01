@@ -228,6 +228,15 @@ public class ImmutableSegmentImpl implements ImmutableSegment {
   public void persistDocIdsSnapshot(String fileName, ThreadSafeMutableRoaringBitmap.CardinalityAndBytes docIdsSnapshot,
       @Nullable DocIdsSnapshot.Metadata metadata)
       throws IOException {
+    persistDocIdsSnapshot(fileName, docIdsSnapshot, metadata, false);
+  }
+
+  /// Persists the doc ids bitmap snapshot into the given file, followed by its diagnostics when given. With `sync` set,
+  /// the snapshot is made durable before it replaces the previous one, and the replacement is made durable after.
+  /// @throws IOException if the snapshot cannot be written or synced, in which case the previous one is kept
+  public void persistDocIdsSnapshot(String fileName, ThreadSafeMutableRoaringBitmap.CardinalityAndBytes docIdsSnapshot,
+      @Nullable DocIdsSnapshot.Metadata metadata, boolean sync)
+      throws IOException {
     File tmpFile =
         new File(SegmentDirectoryPaths.findSegmentDirectory(_segmentMetadata.getIndexDir()), fileName + "_tmp");
     if (tmpFile.exists()) {
@@ -237,9 +246,15 @@ public class ImmutableSegmentImpl implements ImmutableSegment {
     try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
       DocIdsSnapshot.write(fos, docIdsSnapshot.getBytes(), metadata);
     }
+    if (sync) {
+      org.apache.pinot.common.utils.FileUtils.syncFile(tmpFile);
+    }
     File docIdsSnapshotFile = getSnapshotFile(fileName);
     Preconditions.checkState(tmpFile.renameTo(docIdsSnapshotFile),
         "Failed to rename tmp snapshot file: %s to snapshot file: %s", tmpFile, docIdsSnapshotFile);
+    if (sync) {
+      org.apache.pinot.common.utils.FileUtils.syncDirectory(docIdsSnapshotFile.getParentFile());
+    }
     LOGGER.info("Persisted {} with: {} docs for segment: {}", fileName, docIdsSnapshot.getCardinality(),
         getSegmentName());
   }

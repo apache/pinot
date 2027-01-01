@@ -113,6 +113,11 @@ public class SegmentGeneratorConfig implements Serializable {
   private double _noDictionarySizeRatioThreshold = IndexingConfig.DEFAULT_NO_DICTIONARY_SIZE_RATIO_THRESHOLD;
   private Double _noDictionaryCardinalityRatioThreshold;
   private boolean _realtimeConversion = false;
+  /// Whether to fsync the finished segment directory (every file, then every directory) at the end of the build, so a
+  /// crash cannot leave a segment that looks complete but whose bytes never reached disk. Callers whose local output
+  /// is disposable (e.g. it is tarred, uploaded and then deleted, and the job is simply re-run after a crash) can
+  /// turn this off to skip the cost.
+  private boolean _durableOutput = true;
   // consumerDir contains data from the consuming segment, and is used during _realtimeConversion optimization
   private File _consumerDir;
   private SegmentZKPropsConfig _segmentZKPropsConfig;
@@ -612,6 +617,14 @@ public class SegmentGeneratorConfig implements Serializable {
 
   public void setRealtimeConversion(boolean realtimeConversion) {
     _realtimeConversion = realtimeConversion;
+  }
+
+  public boolean isDurableOutput() {
+    return _durableOutput;
+  }
+
+  public void setDurableOutput(boolean durableOutput) {
+    _durableOutput = durableOutput;
   }
 
   public File getConsumerDir() {

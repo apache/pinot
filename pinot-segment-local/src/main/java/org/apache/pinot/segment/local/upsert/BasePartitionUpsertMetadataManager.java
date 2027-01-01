@@ -1252,8 +1252,11 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
         if (validDocIds != null) {
           ThreadSafeMutableRoaringBitmap.CardinalityAndBytes validDocIdsOnDiskBitmap =
               validDocIds.getBytesAndCardinality();
+          // Synced, if configured, before the TTL watermark is persisted at the end of this round: a segment out of TTL
+          // against the persisted watermark is loaded with this snapshot as is.
           segment.persistDocIdsSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME, validDocIdsOnDiskBitmap,
-              DocIdsSnapshot.metadata(validDocIdsOnDiskBitmap, DocIdsType.VALID_DOC_IDS, trigger));
+              DocIdsSnapshot.metadata(validDocIdsOnDiskBitmap, DocIdsType.VALID_DOC_IDS, trigger),
+              _context.isSyncValidDocIdsSnapshot());
           numPrimaryKeysInSnapshot += validDocIdsOnDiskBitmap.getCardinality();
         }
         if (_deleteRecordColumn != null) {
@@ -1314,7 +1317,8 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
             ThreadSafeMutableRoaringBitmap.CardinalityAndBytes validDocIdsOnDiskBitmap =
                 validDocIds.getBytesAndCardinality();
             segment.persistDocIdsSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME, validDocIdsOnDiskBitmap,
-                DocIdsSnapshot.metadata(validDocIdsOnDiskBitmap, DocIdsType.VALID_DOC_IDS, trigger));
+                DocIdsSnapshot.metadata(validDocIdsOnDiskBitmap, DocIdsType.VALID_DOC_IDS, trigger),
+                _context.isSyncValidDocIdsSnapshot());
             // The segment has its validDocIds snapshot file on disk now, so handle it as a segment with snapshot
             // from now on, even if persisting the queryableDocIds snapshot below fails.
             _segmentsWithSnapshot.add(segment);

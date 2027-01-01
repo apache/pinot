@@ -63,7 +63,7 @@ public class ConcurrentMapTableUpsertMetadataManagerTest {
         .setTimeColumnName("timeCol")
         .setUpsertConfig(upsertConfig)
         .build();
-    TableDataManager tableDataManager = mock(TableDataManager.class);
+    TableDataManager tableDataManager = UpsertTestUtils.mockTableDataManager();
     when(tableDataManager.getTableDataDir()).thenReturn(new File(RAW_TABLE_NAME));
     return (ConcurrentMapTableUpsertMetadataManager) TableUpsertMetadataManagerFactory.create(new PinotConfiguration(),
         tableConfig, SCHEMA, tableDataManager, null);

@@ -28,6 +28,7 @@ import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.commons.configuration2.ex.ConfigurationException;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.utils.FileUtils;
 import org.apache.pinot.segment.local.segment.index.column.PhysicalColumnIndexContainer;
 import org.apache.pinot.segment.local.segment.index.converter.SegmentFormatConverterFactory;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
@@ -137,28 +138,11 @@ public class ImmutableSegmentLoader {
     }
     indexLoadingConfig = indexLoadingConfig.withOpenStructChildConfigs(segmentMetadata);
     String segmentName = segmentMetadata.getName();
-    SegmentDirectoryLoaderContext segmentLoaderContext = new SegmentDirectoryLoaderContext.Builder()
-        .setReadMode(indexLoadingConfig.getReadMode())
-        .setTableConfig(indexLoadingConfig.getTableConfig())
-        .setSchema(indexLoadingConfig.getSchema())
-        .setInstanceId(indexLoadingConfig.getInstanceId())
-        .setTableDataDir(indexLoadingConfig.getTableDataDir())
-        .setSegmentName(segmentName)
-        .setSegmentCrc(segmentMetadata.getCrc())
-        .setSegmentTier(indexLoadingConfig.getSegmentTier())
-        .setInstanceTierConfigs(indexLoadingConfig.getInstanceTierConfigs())
-        .setSegmentCustomConfigs(zkMetadata != null ? zkMetadata.getCustomMap() : Map.of())
-        .build();
+    SegmentDirectoryLoaderContext segmentLoaderContext =
+        createLoaderContext(segmentMetadata, indexLoadingConfig, zkMetadata);
     if (needPreprocess) {
-      // Probe with the default (non-tier-aware) loader so this check never physically moves the segment across
-      // tiers; the tier-aware loader is only used for the final open below.
-      try (SegmentDirectory checkDirectory =
-          SegmentDirectoryLoaderRegistry.getDefaultSegmentDirectoryLoader().load(indexDir.toURI(),
-              segmentLoaderContext)) {
-        if (needPreprocess(checkDirectory, indexLoadingConfig)) {
-          preprocess(indexDir, indexLoadingConfig, segmentOperationsThrottlerSet, zkMetadata);
-        }
-      }
+      preprocessIfNeeded(indexDir, indexLoadingConfig, segmentLoaderContext, segmentOperationsThrottlerSet, zkMetadata,
+          indexLoadingConfig.isSyncSegmentOnLoad());
     }
     SegmentDirectoryLoader segmentLoader =
         SegmentDirectoryLoaderRegistry.getSegmentDirectoryLoader(indexLoadingConfig.getSegmentDirectoryLoader());
@@ -174,8 +158,69 @@ public class ImmutableSegmentLoader {
     }
   }
 
+  /// Preprocesses the segment in `indexDir` if it does not reflect `indexLoadingConfig`, so that loading it afterwards
+  /// finds nothing left to preprocess, and syncs it only if `sync` is set. A caller that stages a segment outside its
+  /// directory, e.g. a download, preprocesses it there and syncs it when moving it into place.
+  public static void preprocessIfNeeded(File indexDir, IndexLoadingConfig indexLoadingConfig,
+      @Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet, @Nullable SegmentZKMetadata zkMetadata,
+      boolean sync)
+      throws Exception {
+    SegmentMetadataImpl segmentMetadata = new SegmentMetadataImpl(indexDir);
+    if (segmentMetadata.getTotalDocs() == 0) {
+      return;
+    }
+    indexLoadingConfig = indexLoadingConfig.withOpenStructChildConfigs(segmentMetadata);
+    SegmentDirectoryLoaderContext segmentLoaderContext =
+        createLoaderContext(segmentMetadata, indexLoadingConfig, zkMetadata);
+    preprocessIfNeeded(indexDir, indexLoadingConfig, segmentLoaderContext, segmentOperationsThrottlerSet, zkMetadata,
+        sync);
+  }
+
+  private static void preprocessIfNeeded(File indexDir, IndexLoadingConfig indexLoadingConfig,
+      SegmentDirectoryLoaderContext segmentLoaderContext,
+      @Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet, @Nullable SegmentZKMetadata zkMetadata,
+      boolean sync)
+      throws Exception {
+    // Probe with the default (non-tier-aware) loader so this check never physically moves the segment across
+    // tiers; the tier-aware loader is only used for the final open in load().
+    try (SegmentDirectory checkDirectory =
+        SegmentDirectoryLoaderRegistry.getDefaultSegmentDirectoryLoader().load(indexDir.toURI(),
+            segmentLoaderContext)) {
+      if (needPreprocess(checkDirectory, indexLoadingConfig)) {
+        preprocess(indexDir, indexLoadingConfig, segmentOperationsThrottlerSet, zkMetadata, sync);
+      }
+    }
+  }
+
+  private static SegmentDirectoryLoaderContext createLoaderContext(SegmentMetadataImpl segmentMetadata,
+      IndexLoadingConfig indexLoadingConfig, @Nullable SegmentZKMetadata zkMetadata) {
+    return new SegmentDirectoryLoaderContext.Builder()
+        .setReadMode(indexLoadingConfig.getReadMode())
+        .setTableConfig(indexLoadingConfig.getTableConfig())
+        .setSchema(indexLoadingConfig.getSchema())
+        .setInstanceId(indexLoadingConfig.getInstanceId())
+        .setTableDataDir(indexLoadingConfig.getTableDataDir())
+        .setSegmentName(segmentMetadata.getName())
+        .setSegmentCrc(segmentMetadata.getCrc())
+        .setSegmentTier(indexLoadingConfig.getSegmentTier())
+        .setInstanceTierConfigs(indexLoadingConfig.getInstanceTierConfigs())
+        .setSegmentCustomConfigs(zkMetadata != null ? zkMetadata.getCustomMap() : Map.of())
+        .setSyncSegmentOnLoad(indexLoadingConfig.isSyncSegmentOnLoad())
+        .build();
+  }
+
+  /// Preprocesses the segment in place, then syncs it unless the config turns off syncing segments on load.
   public static void preprocess(File indexDir, IndexLoadingConfig indexLoadingConfig,
       @Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet, SegmentZKMetadata zkMetadata)
+      throws Exception {
+    preprocess(indexDir, indexLoadingConfig, segmentOperationsThrottlerSet, zkMetadata,
+        indexLoadingConfig.isSyncSegmentOnLoad());
+  }
+
+  /// Preprocesses the segment in place, and syncs it only if `sync` is set. A caller that preprocesses a copy of a
+  /// segment passes `false` and syncs the copy itself, so that it can tell a sync failure from a preprocessing failure.
+  public static void preprocess(File indexDir, IndexLoadingConfig indexLoadingConfig,
+      @Nullable SegmentOperationsThrottlerSet segmentOperationsThrottlerSet, SegmentZKMetadata zkMetadata, boolean sync)
       throws Exception {
     Preconditions.checkArgument(indexDir.isDirectory(), "Index directory: %s does not exist or is not a directory",
         indexDir);
@@ -192,6 +237,11 @@ public class ImmutableSegmentLoader {
         if (indexLoadingConfig.getTableConfig() != null && indexLoadingConfig.getSchema() != null) {
           preprocessSegment(indexDir, segmentMetadata.getName(), segmentMetadata.getCrc(), indexLoadingConfig,
               segmentOperationsThrottlerSet, zkMetadata);
+        }
+        // The segment was rewritten in place, and it is the only local copy. Make it durable before it is loaded and
+        // served. Its entry in the parent directory is unchanged, so only the segment's own tree needs syncing.
+        if (sync) {
+          FileUtils.syncDirectoryRecursively(indexDir);
         }
       } finally {
         if (segmentOperationsThrottlerSet != null) {
