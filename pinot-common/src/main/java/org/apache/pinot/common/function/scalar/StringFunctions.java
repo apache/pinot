@@ -1145,7 +1145,7 @@ public class StringFunctions {
   /// @return the result string
   @ScalarFunction
   public static String overlay(String input, String replacement, int start) {
-    return overlay(input, replacement, start, replacement.length());
+    return overlay(input, replacement, start, charLength(replacement));
   }
 
   /// Replaces `length` characters of `input` with `replacement`, starting at the 1-based position
@@ -1159,10 +1159,12 @@ public class StringFunctions {
   /// @return the result string
   @ScalarFunction
   public static String overlay(String input, String replacement, int start, int length) {
-    int len = input.length();
-    // Convert to 0-based, clamping to valid range
-    int s = Math.max(0, Math.min(start - 1, len));
-    int e = Math.min(s + Math.max(0, length), len);
-    return input.substring(0, s) + replacement + input.substring(e);
+    // Clamp in code points before converting to UTF-16 offsets, so neither boundary can overflow.
+    int size = charLength(input);
+    int skip = Math.min(Math.max(start, 1) - 1, size);
+    int remove = Math.min(Math.max(length, 0), size - skip);
+    int begin = input.offsetByCodePoints(0, skip);
+    int end = input.offsetByCodePoints(begin, remove);
+    return input.substring(0, begin) + replacement + input.substring(end);
   }
 }
