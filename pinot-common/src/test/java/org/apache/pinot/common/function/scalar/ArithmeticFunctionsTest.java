@@ -157,6 +157,25 @@ public class ArithmeticFunctionsTest {
   }
 
   @Test
+  public void testWidthBucketBelowUpperBound() {
+    // Subtracting the lower bound rounds this value up to the full width.
+    double last = Math.nextDown(1.0);
+    assertEquals(ArithmeticFunctions.widthBucket(last, -1.0, 1.0, 4), 4);
+    assertEquals(ArithmeticFunctions.widthBucket(last, -1.0, 1.0, Integer.MAX_VALUE), Integer.MAX_VALUE);
+    assertEquals(ArithmeticFunctions.widthBucket(1.0, -1.0, 1.0, 4), 5);
+  }
+
+  @Test
+  public void testWidthBucketWithOverflowingRange() {
+    double max = Double.MAX_VALUE;
+    assertEquals(ArithmeticFunctions.widthBucket(-max, -max, max, 4), 1);
+    assertEquals(ArithmeticFunctions.widthBucket(-max / 2, -max, max, 4), 2);
+    assertEquals(ArithmeticFunctions.widthBucket(0.0, -max, max, 4), 3);
+    assertEquals(ArithmeticFunctions.widthBucket(max / 2, -max, max, 4), 4);
+    assertEquals(ArithmeticFunctions.widthBucket(max, -max, max, 4), 5);
+  }
+
+  @Test
   public void testWidthBucketInvalid() {
     // lo >= hi
     assertThrows(IllegalArgumentException.class, () -> ArithmeticFunctions.widthBucket(5.0, 10.0, 0.0, 5));
