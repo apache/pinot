@@ -35,10 +35,7 @@ import org.apache.pinot.spi.ingestion.batch.BatchConfigProperties;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class PinotSinkAuthTest {
@@ -105,8 +102,8 @@ public class PinotSinkAuthTest {
 
     new PinotSink<>(createConverter(), tableConfig, createSchema(), "http://localhost:9000", AUTH_TOKEN);
 
-    assertNull(tableConfig.getIngestionConfig());
-    assertFalse(tableConfig.toJsonString().contains(AUTH_TOKEN));
+    assertThat(tableConfig.getIngestionConfig()).isNull();
+    assertThat(tableConfig.toJsonString()).doesNotContain(AUTH_TOKEN);
   }
 
   @Test
@@ -115,17 +112,17 @@ public class PinotSinkAuthTest {
 
     new PinotSink<>(createConverter(), tableConfig, createSchema(), "http://localhost:9000", AUTH_TOKEN);
 
-    assertEquals(tableConfig.getIngestionConfig().getBatchIngestionConfig().getBatchConfigMaps(),
-        List.of(Map.of("existing", "value")));
-    assertFalse(tableConfig.toJsonString().contains(AUTH_TOKEN));
+    assertThat(tableConfig.getIngestionConfig().getBatchIngestionConfig().getBatchConfigMaps())
+        .containsExactly(Map.of("existing", "value"));
+    assertThat(tableConfig.toJsonString()).doesNotContain(AUTH_TOKEN);
   }
 
   private static void assertAuthHeader(AuthProvider authProvider, String expectedToken) {
-    assertEquals(authProvider.getRequestHeaders(), Map.of("Authorization", expectedToken));
+    assertThat(authProvider.getRequestHeaders()).isEqualTo(Map.of("Authorization", expectedToken));
   }
 
   private static void assertNoAuthHeaders(AuthProvider authProvider) {
-    assertTrue(authProvider.getRequestHeaders().isEmpty());
+    assertThat(authProvider.getRequestHeaders()).isEmpty();
   }
 
   private static FlinkRowGenericRowConverter createConverter() {

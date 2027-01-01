@@ -47,7 +47,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class PinotSinkIntegrationTest extends BaseClusterIntegrationTest {
@@ -133,7 +133,7 @@ public class PinotSinkIntegrationTest extends BaseClusterIntegrationTest {
       throws Exception {
     SegmentAdminClient segmentClient = getOrCreateAdminClient().getSegmentClient();
     List<String> segments = segmentClient.listSegments(OFFLINE_TABLE_NAME, TableType.OFFLINE.toString(), false);
-    assertEquals(segments.size(), numSegments);
+    assertThat(segments).hasSize(numSegments);
     int actualNumTotalDocs = 0;
     for (String segmentName : segments) {
       Object value = segmentClient.getSegmentMetadata(OFFLINE_TABLE_NAME, segmentName, null).get("segment.total.docs");
@@ -143,6 +143,6 @@ public class PinotSinkIntegrationTest extends BaseClusterIntegrationTest {
         actualNumTotalDocs += Integer.parseInt(value.toString());
       }
     }
-    assertEquals(actualNumTotalDocs, numTotalDocs);
+    assertThat(actualNumTotalDocs).isEqualTo(numTotalDocs);
   }
 }
