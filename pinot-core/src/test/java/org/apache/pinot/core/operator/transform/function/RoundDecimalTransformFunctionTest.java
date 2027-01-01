@@ -100,6 +100,20 @@ public class RoundDecimalTransformFunctionTest extends BaseTransformFunctionTest
   }
 
   @Test
+  public void testRoundDecimalOutsideLongRange() {
+    ExpressionContext expression =
+        RequestContextUtils.getExpression(String.format("round_decimal(%s * 1e30)", DOUBLE_SV_COLUMN));
+    TransformFunction transformFunction = TransformFunctionFactory.get(expression, _dataSourceMap);
+    Assert.assertTrue(transformFunction instanceof RoundDecimalTransformFunction);
+    double[] expectedValues = new double[NUM_ROWS];
+    for (int i = 0; i < NUM_ROWS; i++) {
+      // Every non-zero value is far outside the long range, where every double is already a whole number
+      expectedValues[i] = _doubleSVValues[i] * 1e30;
+    }
+    testTransformFunction(transformFunction, expectedValues);
+  }
+
+  @Test
   public void testRoundDecimalNaNAndInfinity() {
     ExpressionContext expression =
         RequestContextUtils.getExpression(String.format("round_decimal(%s / 0)", INT_SV_COLUMN));

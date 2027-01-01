@@ -327,6 +327,28 @@ public class ArithmeticFunctionsTest {
     }
     {
       GenericRow row = new GenericRow();
+      row.putValue("a", 1.0e20);
+      inputs.add(new Object[]{"roundDecimal(a)", Lists.newArrayList("a"), row, 1.0e20});
+      inputs.add(new Object[]{"roundDecimal(a, 0)", Lists.newArrayList("a"), row, 1.0e20});
+    }
+    {
+      GenericRow row = new GenericRow();
+      row.putValue("a", -1.0e20);
+      inputs.add(new Object[]{"roundDecimal(a)", Lists.newArrayList("a"), row, -1.0e20});
+      inputs.add(new Object[]{"roundDecimal(a, 0)", Lists.newArrayList("a"), row, -1.0e20});
+    }
+    {
+      GenericRow row = new GenericRow();
+      row.putValue("a", 9.3e18);
+      inputs.add(new Object[]{"roundDecimal(a)", Lists.newArrayList("a"), row, 9.3e18});
+    }
+    {
+      GenericRow row = new GenericRow();
+      row.putValue("a", 4503599627370495.5);
+      inputs.add(new Object[]{"roundDecimal(a)", Lists.newArrayList("a"), row, 4503599627370496.0});
+    }
+    {
+      GenericRow row = new GenericRow();
       row.putValue("a", Double.NEGATIVE_INFINITY);
       inputs.add(new Object[]{"roundDecimal(a)", Lists.newArrayList("a"), row, Double.NEGATIVE_INFINITY});
       inputs.add(new Object[]{"roundDecimal(a, 1)", Lists.newArrayList("a"), row, Double.NEGATIVE_INFINITY});
