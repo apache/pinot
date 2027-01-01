@@ -24,6 +24,8 @@ import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.data.table.Record;
+import org.apache.pinot.core.data.table.Table;
 import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.aggregation.function.funnel.FunnelStepEvent;
 import org.apache.pinot.core.query.aggregation.function.funnel.window.FunnelMaxStepAggregationFunction;
@@ -40,6 +42,12 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.*;
 
 
@@ -264,6 +272,37 @@ public class BroadcastExchangeTest {
 
     // With a single destination there is no sharing across destinations, so no copy is needed
     assertSame(capturedBlock(_mailbox1), block);
+  }
+
+  @Test
+  @SuppressWarnings("rawtypes")
+  public void shouldReleaseTableBeforeSendingObjectCopies() {
+    PriorityQueue<FunnelStepEvent> events = stepEvents(new FunnelStepEvent(1000L, 0));
+    List<Record> records = List.of(new Record(new Object[]{"user0", events}));
+    Table table = mock(Table.class);
+    when(table.size()).thenReturn(records.size());
+    when(table.iterator()).thenAnswer(inv -> records.iterator());
+    RowHeapDataBlock block = new RowHeapDataBlock(table, OBJECT_SCHEMA, new AggregationFunction[]{_aggFunction});
+    SendingMailbox mailbox3 = mock(SendingMailbox.class);
+    when(mailbox3.isLocal()).thenReturn(true);
+    when(mailbox3.deliversByReference()).thenReturn(true);
+    doAnswer(inv -> {
+      // A full local mailbox can wait here, before the original reaches the first receiver.
+      assertFalse(block.isTableBacked());
+      assertFalse(inv.<MseBlock.Data>getArgument(0).asRowHeap().isTableBacked());
+      return null;
+    }).when(_mailbox2).send(any(MseBlock.Data.class));
+
+    route(block, _mailbox1, _mailbox2, mailbox3);
+
+    verify(table, times(1)).iterator();
+    assertSame(capturedBlock(_mailbox1), block);
+    Object copiedEvents = capturedBlock(_mailbox2).asRowHeap().getRows().get(0)[1];
+    Object otherCopiedEvents = capturedBlock(mailbox3).asRowHeap().getRows().get(0)[1];
+    assertNotSame(copiedEvents, events);
+    assertNotSame(otherCopiedEvents, events);
+    assertNotSame(otherCopiedEvents, copiedEvents);
+    assertEquals(events.size(), 1);
   }
 
   /// Returns a spy on an aggregation function whose intermediate result is a queue of funnel step events.

@@ -20,8 +20,14 @@ package org.apache.pinot.query.mailbox;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import org.apache.pinot.common.datatable.StatMap;
 import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.data.table.Record;
+import org.apache.pinot.core.data.table.SimpleIndexedTable;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.query.runtime.blocks.ErrorMseBlock;
 import org.apache.pinot.query.runtime.blocks.RowHeapDataBlock;
 import org.apache.pinot.query.runtime.operator.MailboxSendOperator;
@@ -37,6 +43,9 @@ import org.testng.annotations.Test;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertSame;
+import static org.testng.Assert.assertTrue;
 
 
 public class InMemorySendingMailboxTest {
@@ -86,6 +95,35 @@ public class InMemorySendingMailboxTest {
       Assert.assertThrows(TerminationException.class, () -> mailbox.send(block));
       Mockito.verifyNoInteractions(mailboxService);
     }
+  }
+
+  @Test
+  public void queuedTopKDoesNotRetainDiscardedGroups() {
+    QueryContext query = QueryContextConverterUtils.getQueryContext(
+        "SELECT k, COUNT(*) FROM tbl GROUP BY k ORDER BY k DESC LIMIT 1");
+    DataSchema schema = new DataSchema(new String[]{"k", "count(*)"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.LONG});
+    SimpleIndexedTable table = new SimpleIndexedTable(schema, false, query, 1, Integer.MAX_VALUE, Integer.MAX_VALUE,
+        1024, mock(ExecutorService.class));
+    for (int i = 0; i < 1024; i++) {
+      table.upsert(new Record(new Object[]{i, 1L}));
+    }
+    table.finish(true);
+    RowHeapDataBlock block = new RowHeapDataBlock(table, schema, query.getAggregationFunctions());
+    assertTrue(block.isTableBacked());
+    assertEquals(block.getNumRows(), 1);
+
+    ReceivingMailbox receiver = new ReceivingMailbox("test-mailbox", 1);
+    receiver.registeredReader(mock(ReceivingMailbox.Reader.class));
+    MailboxService service = mock(MailboxService.class);
+    when(service.getReceivingMailbox("test-mailbox")).thenReturn(receiver);
+    InMemorySendingMailbox sender = new InMemorySendingMailbox("test-mailbox", service, Long.MAX_VALUE,
+        new StatMap<>(MailboxSendOperator.StatKey.class));
+    sender.send(block);
+
+    assertFalse(block.isTableBacked());
+    assertSame(receiver.poll().getBlock(), block);
+    assertEquals(block.getRowIterator().next(), new Object[]{1023, 1L});
   }
 
   @Test

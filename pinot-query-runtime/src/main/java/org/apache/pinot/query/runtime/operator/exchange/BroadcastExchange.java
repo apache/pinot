@@ -75,6 +75,8 @@ class BroadcastExchange extends BlockExchange {
       } else if (firstByReferenceDestination == null) {
         firstByReferenceDestination = mailbox;
       } else {
+        // Release the finished group index before a copy can wait on a local mailbox. Later copies reuse these rows.
+        rowHeapBlock.getRows();
         sendBlock(mailbox, rowHeapBlock.copyObjectColumns());
       }
     }
