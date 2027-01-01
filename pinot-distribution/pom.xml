@@ -44,6 +44,23 @@
       <groupId>org.apache.pinot</groupId>
       <artifactId>pinot-jdbc-client</artifactId>
     </dependency>
+    <!--
+      Build-order edge for the Spark 4 connector shaded jar copied by pinot-assembly.xml.
+      The assembly copies the jar from the connector module's target/ directory, so with
+      Maven -T that module must package before this one. provided keeps it out of pinot-all
+      and the wildcard exclusions keep Spark's transitive stack out of this dependency tree.
+    -->
+    <dependency>
+      <groupId>org.apache.pinot</groupId>
+      <artifactId>pinot-spark-4-connector</artifactId>
+      <scope>provided</scope>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
   </dependencies>
   <build>
     <plugins>

@@ -287,6 +287,8 @@
     <jopt-simple.version>5.0.4</jopt-simple.version>
 
     <spark3.version>3.5.10</spark3.version>
+    <!-- Spark 4 publishes Scala 2.13 artifacts only and requires JDK 17+. -->
+    <spark4.version>4.1.4</spark4.version>
     <kafka4.version>4.4.0</kafka4.version>
     <jose4j.version>0.9.7</jose4j.version>
     <confluent.version>8.4.0</confluent.version>
