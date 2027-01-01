@@ -26,8 +26,7 @@ import org.testng.annotations.Test;
 
 import static org.apache.pinot.spi.utils.CommonConstants.CONFIG_OF_METRICS_FACTORY_CLASS_NAME;
 import static org.apache.pinot.spi.utils.CommonConstants.Server.METRICS_CONFIG_PREFIX;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertSame;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class ServerMetricsInitUtilsTest {
@@ -49,8 +48,10 @@ public class ServerMetricsInitUtilsTest {
       throws Exception {
     ServerMetrics serverMetrics = ServerMetricsInitUtils.initServerMetrics(buildServerConf());
 
-    assertNotNull(serverMetrics);
-    assertSame(ServerMetrics.get(), serverMetrics, "Returned ServerMetrics should be the registered instance");
+    assertThat(serverMetrics)
+        .isNotNull()
+        .as("Returned ServerMetrics should be the registered instance")
+        .isSameAs(ServerMetrics.get());
   }
 
   @Test
@@ -60,6 +61,6 @@ public class ServerMetricsInitUtilsTest {
     ServerMetrics first = ServerMetricsInitUtils.initServerMetrics(serverConf);
     ServerMetrics second = ServerMetricsInitUtils.initServerMetrics(serverConf);
 
-    assertSame(second, first, "Should return the already-registered instance");
+    assertThat(second).as("Should return the already-registered instance").isSameAs(first);
   }
 }

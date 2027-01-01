@@ -29,9 +29,9 @@ import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
 
 
 public class ControllerJobStatusResourceTest {
@@ -65,9 +65,9 @@ public class ControllerJobStatusResourceTest {
     _jobStatusCache.recordSkipped("job", List.of("skipped", "skippedThenReloaded", "dropped"));
 
     ServerReloadStatusResponse response = getStatus("job");
-    assertEquals(response.getTotalSegmentCount(), 4);
-    assertEquals(response.getSuccessCount(), 3);
-    assertEquals(response.getFailureCount(), Long.valueOf(0));
+    assertThat(response.getTotalSegmentCount()).isEqualTo(4);
+    assertThat(response.getSuccessCount()).isEqualTo(3);
+    assertThat(response.getFailureCount()).isEqualTo(0L);
   }
 
   @Test
@@ -78,8 +78,8 @@ public class ControllerJobStatusResourceTest {
     _jobStatusCache.recordFailure("job", "untouched", new Exception("failed"));
 
     ServerReloadStatusResponse response = getStatus("job");
-    assertEquals(response.getSuccessCount(), 1);
-    assertEquals(response.getFailureCount(), Long.valueOf(1));
+    assertThat(response.getSuccessCount()).isEqualTo(1);
+    assertThat(response.getFailureCount()).isEqualTo(1L);
   }
 
   private ServerReloadStatusResponse getStatus(String jobId)

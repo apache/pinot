@@ -43,7 +43,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
 
 
 public class FreshnessBasedConsumptionStatusCheckerTest {
@@ -71,7 +70,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
             ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments), 10000L, 0L);
 
     // TableDataManager is not set up yet
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // setup TableDataMangers
     RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
@@ -119,7 +118,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segA1Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(1, new LongMsgOffset(200)));
     when(segB0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(2000)));
 
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     //              stream position         latest stream offset
     // segA0              20                       20
@@ -129,14 +128,14 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // The unexpected case where the stream position is past the latest offset
     when(segMngrA1.getStreamPosition()).thenReturn(new LongMsgOffset(300));
     when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(1998));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
 
     //              stream position         latest stream offset
     // segA0              20                       20
     // segA1              200                      200
     // segB0              2000                     2000
     when(segMngrB0.getStreamPosition()).thenReturn(new LongMsgOffset(2000));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 
   @Test
@@ -163,11 +162,11 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // The partition is still one offset behind before it polls past the commit marker.
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(10));
     when(segA0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(11)));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
 
     // The empty poll moves the stream position past the marker while the current offset stays at 10.
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(11));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
     verify(segMngrA0, never()).getCurrentOffset();
   }
 
@@ -186,7 +185,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
             ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments), 10L, 0L);
 
     // TableDataManager is not set up yet
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // setup TableDataMangers
     RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
@@ -213,16 +212,16 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segA0              0                       20                     MAX_VALUE
     // segA1 (segment is absent)
     // segB0 (table is absent)
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // updatedConsumingSegments still provide 3 segments to checker but one has caught up.
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 2);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(2);
     // Remove the missing segments and check again.
     consumingSegments.get("tableA_REALTIME").remove(segA1);
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
     consumingSegments.remove("tableB_REALTIME");
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 
   @Test
@@ -240,7 +239,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
             ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments), minFreshnessMs, 0L);
 
     // TableDataManager is not set up yet
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // setup TableDataMangers
     RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
@@ -287,7 +286,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segA0              200                      10
     // segA1              200                      10
     // segB0              200                      10
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     //              minimum ingestion lag     minFreshnessMs
     // segA0              5                       10  (caught up)
@@ -296,14 +295,14 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     setupMinimumIngestionLag(segMngrA0, 5L);
     setupMinimumIngestionLag(segMngrA1, 10L);
     setupMinimumIngestionLag(segMngrB0, 15L);
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
 
     //              minimum ingestion lag     minFreshnessMs
     // segA0              5                       10  (caught up)
     // segA1              10                      10  (caught up)
     // segB0              8                       10  (caught up)
     setupMinimumIngestionLag(segMngrB0, 8L);
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 
   @Test
@@ -321,7 +320,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
             ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments), 10L, idleTimeoutMs);
 
     // TableDataManager is not set up yet
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // setup TableDataMangers
     RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
@@ -373,7 +372,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segA0              0
     // segA1              0
     // segB0              0
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     when(segMngrA0.getTimeSinceEventLastConsumedMs()).thenReturn(idleTimeoutMs - 1);
     when(segMngrA1.getTimeSinceEventLastConsumedMs()).thenReturn(idleTimeoutMs);
@@ -382,7 +381,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segA0              9
     // segA1              10
     // segB0              11
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 2);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(2);
 
     when(segMngrA0.getTimeSinceEventLastConsumedMs()).thenReturn(idleTimeoutMs);
     when(segMngrA1.getTimeSinceEventLastConsumedMs()).thenReturn(idleTimeoutMs + 1);
@@ -390,14 +389,14 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segA0              10
     // segA1              11
     // segB0              11
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
 
     when(segMngrA0.getTimeSinceEventLastConsumedMs()).thenReturn(idleTimeoutMs + 1);
     //              total idle time
     // segA0              11
     // segA1              11
     // segB0              11
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 
   @Test
@@ -414,7 +413,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
             ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments), 10L, 0L);
 
     // TableDataManager is not set up yet
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // setup TableDataMangers
     RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
@@ -460,12 +459,12 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     when(segMngrA0.getTimeSinceEventLastConsumedMs()).thenReturn(0L);
     when(segMngrA1.getTimeSinceEventLastConsumedMs()).thenReturn(0L);
     when(segMngrB0.getTimeSinceEventLastConsumedMs()).thenReturn(0L);
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     when(segMngrA0.getTimeSinceEventLastConsumedMs()).thenReturn(10L);
     when(segMngrA1.getTimeSinceEventLastConsumedMs()).thenReturn(100L);
     when(segMngrB0.getTimeSinceEventLastConsumedMs()).thenReturn(1000L);
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
   }
 
   @Test
@@ -482,7 +481,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
             ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments), 10L, 0L);
 
     // TableDataManager is not set up yet
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // setup TableDataMangers
     RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
@@ -529,7 +528,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segA0              200                      10
     // segA1              200                      10
     // segB0              200                      10
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // segB0 is now committed; ImmutableSegmentDataManager is returned by table data manager
     ImmutableSegmentDataManager immSegMngrB0 = mock(ImmutableSegmentDataManager.class);
@@ -541,9 +540,9 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segB0              already committed
     setupMinimumIngestionLag(segMngrA0, 5L);
     setupMinimumIngestionLag(segMngrA1, 0L);
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
     consumingSegments.get("tableB_REALTIME").remove(segB0);
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 
   @Test
@@ -560,7 +559,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
             ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments), 10L, 0L);
 
     // TableDataManager is not set up yet
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 3);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(3);
 
     // setup TableDataMangers
     RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
@@ -607,7 +606,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segA0              null                    20                     MAX_VALUE (unknown)
     // segA1              0                       200                    5 (caught up)
     // segB0              0                       null                   MAX_VALUE (unknown)
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 2);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(2);
 
     //              stream position         latest stream offset    minimum ingestion lag
     // segA0              20                      20                     MAX_VALUE (offset caught up)
@@ -615,7 +614,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segB0              0                       0                      MAX_VALUE (offset caught up)
     when(segMngrA0.getStreamPosition()).thenReturn(new LongMsgOffset(20));
     when(segB0Provider.fetchLatestStreamOffset(anySet(), anyLong())).thenReturn(Map.of(0, new LongMsgOffset(0)));
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 
   /// Validates that a RuntimeException from getStreamMetadataProvider() (e.g., stream auth failure, unreachable
@@ -683,7 +682,7 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
             ConsumptionStatusCheckerTestUtils.getConsumingSegments(consumingSegments), 10L, idleTimeoutMs);
 
     // TableDataManager is not set up yet
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 2);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(2);
 
     // setup TableDataManager
     RealtimeTableDataManager tableDataManagerA = mock(RealtimeTableDataManager.class);
@@ -729,11 +728,11 @@ public class FreshnessBasedConsumptionStatusCheckerTest {
     // segA1: can fetch latest offset (10 < 20), but idle time exceeds threshold
     //         - should be caught up due to idle timeout
     // Expected: 1 segment not caught up (segA0)
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 1);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(1);
 
     // Now make segA0 also exceed idle timeout - it should be caught up despite timeout exception
     when(segMngrA0.getTimeSinceEventLastConsumedMs()).thenReturn(idleTimeoutMs + 1);
     // Expected: 0 segments not caught up (both exceed idle timeout)
-    assertEquals(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria(), 0);
+    assertThat(statusChecker.getNumConsumingSegmentsNotReachedIngestionCriteria()).isEqualTo(0);
   }
 }

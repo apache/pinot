@@ -81,9 +81,10 @@ import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.*;
 
 
 public class TablesResourceTest extends BaseResourceTest {
@@ -97,12 +98,8 @@ public class TablesResourceTest extends BaseResourceTest {
     String responseBody = response.readEntity(String.class);
     TablesList tablesList = JsonUtils.stringToObject(responseBody, TablesList.class);
 
-    assertNotNull(tablesList);
-    List<String> tables = tablesList.getTables();
-    assertNotNull(tables);
-    assertEquals(tables.size(), 2);
-    assertEquals(tables.get(0), REALTIME_TABLE_NAME);
-    assertEquals(tables.get(1), OFFLINE_TABLE_NAME);
+    assertThat(tablesList).isNotNull();
+    assertThat(tablesList.getTables()).containsExactly(REALTIME_TABLE_NAME, OFFLINE_TABLE_NAME);
 
     String secondTable = "secondTable_REALTIME";
     addTable(secondTable);
@@ -110,13 +107,9 @@ public class TablesResourceTest extends BaseResourceTest {
     responseBody = response.readEntity(String.class);
     tablesList = JsonUtils.stringToObject(responseBody, TablesList.class);
 
-    assertNotNull(tablesList);
-    tables = tablesList.getTables();
-    assertNotNull(tables);
-    assertEquals(tables.size(), 3);
-    assertTrue(tables.contains(REALTIME_TABLE_NAME));
-    assertTrue(tables.contains(secondTable));
-    assertTrue(tables.contains(OFFLINE_TABLE_NAME));
+    assertThat(tablesList).isNotNull();
+    assertThat(tablesList.getTables())
+        .containsExactlyInAnyOrder(REALTIME_TABLE_NAME, secondTable, OFFLINE_TABLE_NAME);
   }
 
   @Test
@@ -126,25 +119,19 @@ public class TablesResourceTest extends BaseResourceTest {
     IndexSegment defaultSegment = _realtimeIndexSegments.get(0);
 
     TableSegments tableSegments = _webTarget.path(segmentsPath).request().get(TableSegments.class);
-    assertNotNull(tableSegments);
-    List<String> segmentNames = tableSegments.getSegments();
-    assertNotNull(segmentNames);
-    assertEquals(segmentNames.size(), 1);
-    assertEquals(segmentNames.get(0), _realtimeIndexSegments.get(0).getSegmentName());
+    assertThat(tableSegments).isNotNull();
+    assertThat(tableSegments.getSegments()).containsExactly(defaultSegment.getSegmentName());
 
     IndexSegment secondSegment = setUpSegment(REALTIME_TABLE_NAME, null, "0", _realtimeIndexSegments);
     tableSegments = _webTarget.path(segmentsPath).request().get(TableSegments.class);
-    assertNotNull(tableSegments);
-    segmentNames = tableSegments.getSegments();
-    assertNotNull(segmentNames);
-    assertEquals(segmentNames.size(), 2);
-    assertTrue(segmentNames.contains(defaultSegment.getSegmentName()));
-    assertTrue(segmentNames.contains(secondSegment.getSegmentName()));
+    assertThat(tableSegments).isNotNull();
+    assertThat(tableSegments.getSegments())
+        .containsExactlyInAnyOrder(defaultSegment.getSegmentName(), secondSegment.getSegmentName());
 
     // No such table
     Response response = _webTarget.path("/tables/noSuchTable/segments").request().get(Response.class);
-    assertNotNull(response);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response).isNotNull();
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -155,8 +142,8 @@ public class TablesResourceTest extends BaseResourceTest {
     JsonNode jsonResponse = JsonUtils.stringToJsonNode(_webTarget.path(tableIndexesPath).request().get(String.class));
     TableIndexMetadataResponse tableIndexMetadataResponse =
         JsonUtils.jsonNodeToObject(jsonResponse, TableIndexMetadataResponse.class);
-    assertNotNull(tableIndexMetadataResponse);
-    assertEquals(tableIndexMetadataResponse.getTotalOnlineSegments(), _offlineIndexSegments.size());
+    assertThat(tableIndexMetadataResponse).isNotNull();
+    assertThat(tableIndexMetadataResponse.getTotalOnlineSegments()).isEqualTo(_offlineIndexSegments.size());
 
     Map<String, Map<String, Integer>> columnToIndexCountMap = new HashMap<>();
     for (ImmutableSegment segment : _offlineIndexSegments) {
@@ -170,12 +157,12 @@ public class TablesResourceTest extends BaseResourceTest {
       });
     }
 
-    assertEquals(tableIndexMetadataResponse.getColumnToIndexesCount(), columnToIndexCountMap);
+    assertThat(tableIndexMetadataResponse.getColumnToIndexesCount()).isEqualTo(columnToIndexCountMap);
 
     // No such table
     Response response = _webTarget.path("/tables/noSuchTable/indexes").request().get(Response.class);
-    assertNotNull(response);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response).isNotNull();
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -188,11 +175,11 @@ public class TablesResourceTest extends BaseResourceTest {
       JsonNode jsonResponse =
           JsonUtils.stringToJsonNode(_webTarget.path(tableMetadataPath).request().get(String.class));
       TableMetadataInfo metadataInfo = JsonUtils.jsonNodeToObject(jsonResponse, TableMetadataInfo.class);
-      assertNotNull(metadataInfo);
-      assertEquals(metadataInfo.getTableName(), tableNameWithType);
-      assertEquals(metadataInfo.getColumnLengthMap().size(), 0);
-      assertEquals(metadataInfo.getColumnCardinalityMap().size(), 0);
-      assertEquals(metadataInfo.getColumnIndexSizeMap().size(), 0);
+      assertThat(metadataInfo).isNotNull();
+      assertThat(metadataInfo.getTableName()).isEqualTo(tableNameWithType);
+      assertThat(metadataInfo.getColumnLengthMap()).isEmpty();
+      assertThat(metadataInfo.getColumnCardinalityMap()).isEmpty();
+      assertThat(metadataInfo.getColumnIndexSizeMap()).isEmpty();
 
       jsonResponse = JsonUtils.stringToJsonNode(_webTarget.path(tableMetadataPath)
           .queryParam("columns", "column1")
@@ -200,17 +187,19 @@ public class TablesResourceTest extends BaseResourceTest {
           .request()
           .get(String.class));
       metadataInfo = JsonUtils.jsonNodeToObject(jsonResponse, TableMetadataInfo.class);
-      assertEquals(metadataInfo.getColumnLengthMap().size(), 2);
-      assertEquals(metadataInfo.getColumnCardinalityMap().size(), 2);
-      assertEquals(metadataInfo.getColumnIndexSizeMap().size(), 2);
-      assertTrue(metadataInfo.getColumnIndexSizeMap().get("column1").containsKey(StandardIndexes.dictionary().getId()));
-      assertTrue(metadataInfo.getColumnIndexSizeMap().get("column2").containsKey(StandardIndexes.forward().getId()));
+      assertThat(metadataInfo.getColumnLengthMap()).hasSize(2);
+      assertThat(metadataInfo.getColumnCardinalityMap()).hasSize(2);
+      assertThat(metadataInfo.getColumnIndexSizeMap()).hasSize(2);
+      assertThat(metadataInfo.getColumnIndexSizeMap().get("column1"))
+          .containsKey(StandardIndexes.dictionary().getId());
+      assertThat(metadataInfo.getColumnIndexSizeMap().get("column2"))
+          .containsKey(StandardIndexes.forward().getId());
     }
 
     // No such table
     Response response = _webTarget.path("/tables/noSuchTable/metadata").request().get(Response.class);
-    assertNotNull(response);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response).isNotNull();
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -229,7 +218,7 @@ public class TablesResourceTest extends BaseResourceTest {
     try {
       String response = _webTarget.path("/tables/" + REALTIME_TABLE_NAME + "/metadata").request().get(String.class);
       TableMetadataInfo metadataInfo = JsonUtils.stringToObject(response, TableMetadataInfo.class);
-      assertEquals(metadataInfo.getNumSegments(), 2L);
+      assertThat(metadataInfo.getNumSegments()).isEqualTo(2L);
     } finally {
       _tableDataManagerMap.put(REALTIME_TABLE_NAME, original);
     }
@@ -245,49 +234,44 @@ public class TablesResourceTest extends BaseResourceTest {
     JsonNode jsonResponse =
         JsonUtils.stringToJsonNode(_webTarget.path(segmentMetadataPath).request().get(String.class));
     SegmentMetadata segmentMetadata = defaultSegment.getSegmentMetadata();
-    assertEquals(jsonResponse.get("segmentName").asText(), segmentMetadata.getName());
-    assertEquals(jsonResponse.get("crc").asLong(), segmentMetadata.getCrc());
-    assertEquals(jsonResponse.get("creationTimeMillis").asLong(), segmentMetadata.getIndexCreationTime());
-    assertTrue(jsonResponse.has("startTimeReadable"));
-    assertTrue(jsonResponse.has("endTimeReadable"));
-    assertTrue(jsonResponse.has("creationTimeReadable"));
-    assertEquals(jsonResponse.get("columns").size(), 0);
-    assertEquals(jsonResponse.get("indexes").size(), 0);
+    assertSegmentMetadata(jsonResponse, segmentMetadata);
 
     jsonResponse = JsonUtils.stringToJsonNode(_webTarget.path(segmentMetadataPath)
         .queryParam("columns", "column1")
         .queryParam("columns", "column2")
         .request()
         .get(String.class));
-    assertEquals(jsonResponse.get("columns").size(), 2);
-    assertEquals(jsonResponse.get("indexes").size(), 2);
-    assertNotNull(jsonResponse.get("columns").get(0).get("indexSizeMap"));
-    assertEquals(jsonResponse.get("columns").get(0).get("indexSizeMap").get("forward_index").asText(), "400008");
-    assertEquals(jsonResponse.get("columns").get(0).get("indexSizeMap").get("dictionary").asText(), "206384");
-    assertNotNull(jsonResponse.get("columns").get(1).get("indexSizeMap"));
-    assertEquals(jsonResponse.get("columns").get(1).get("indexSizeMap").get("forward_index").asText(), "400008");
-    assertEquals(jsonResponse.get("columns").get(1).get("indexSizeMap").get("dictionary").asText(), "168976");
-    assertEquals(jsonResponse.get("indexes").get("column1").get("h3-index").asText(), "NO");
-    assertEquals(jsonResponse.get("indexes").get("column1").get("fst-index").asText(), "NO");
-    assertEquals(jsonResponse.get("indexes").get("column1").get("text-index").asText(), "NO");
-    assertEquals(jsonResponse.get("indexes").get("column2").get("h3-index").asText(), "NO");
-    assertEquals(jsonResponse.get("indexes").get("column2").get("fst-index").asText(), "NO");
-    assertEquals(jsonResponse.get("indexes").get("column2").get("text-index").asText(), "NO");
+    assertThat(jsonResponse.get("columns")).hasSize(2);
+    assertThat(jsonResponse.get("indexes")).hasSize(2);
+    assertThat(jsonResponse.get("columns").get(0).get("indexSizeMap")).isNotNull();
+    assertThat(jsonResponse.get("columns").get(0).get("indexSizeMap").get("forward_index").asText())
+        .isEqualTo("400008");
+    assertThat(jsonResponse.get("columns").get(0).get("indexSizeMap").get("dictionary").asText()).isEqualTo("206384");
+    assertThat(jsonResponse.get("columns").get(1).get("indexSizeMap")).isNotNull();
+    assertThat(jsonResponse.get("columns").get(1).get("indexSizeMap").get("forward_index").asText())
+        .isEqualTo("400008");
+    assertThat(jsonResponse.get("columns").get(1).get("indexSizeMap").get("dictionary").asText()).isEqualTo("168976");
+    assertThat(jsonResponse.get("indexes").get("column1").get("h3-index").asText()).isEqualTo("NO");
+    assertThat(jsonResponse.get("indexes").get("column1").get("fst-index").asText()).isEqualTo("NO");
+    assertThat(jsonResponse.get("indexes").get("column1").get("text-index").asText()).isEqualTo("NO");
+    assertThat(jsonResponse.get("indexes").get("column2").get("h3-index").asText()).isEqualTo("NO");
+    assertThat(jsonResponse.get("indexes").get("column2").get("fst-index").asText()).isEqualTo("NO");
+    assertThat(jsonResponse.get("indexes").get("column2").get("text-index").asText()).isEqualTo("NO");
 
     jsonResponse = JsonUtils.stringToJsonNode(
         (_webTarget.path(segmentMetadataPath).queryParam("columns", "*").request().get(String.class)));
     int physicalColumnCount = defaultSegment.getPhysicalColumnNames().size();
-    assertEquals(jsonResponse.get("columns").size(), physicalColumnCount);
-    assertEquals(jsonResponse.get("indexes").size(), physicalColumnCount);
+    assertThat(jsonResponse.get("columns")).hasSize(physicalColumnCount);
+    assertThat(jsonResponse.get("indexes")).hasSize(physicalColumnCount);
 
     Response response = _webTarget.path("/tables/UNKNOWN_TABLE/segments/" + defaultSegment.getSegmentName())
         .request()
         .get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
 
     response =
         _webTarget.path("/tables/" + REALTIME_TABLE_NAME + "/segments/UNKNOWN_SEGMENT").request().get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -302,14 +286,7 @@ public class TablesResourceTest extends BaseResourceTest {
             .get(String.class));
     JsonNode jsonNode = jsonResponse.get(segmentName);
     SegmentMetadata segmentMetadata = defaultSegment.getSegmentMetadata();
-    assertEquals(jsonNode.get("segmentName").asText(), segmentMetadata.getName());
-    assertEquals(jsonNode.get("crc").asLong(), segmentMetadata.getCrc());
-    assertEquals(jsonNode.get("creationTimeMillis").asLong(), segmentMetadata.getIndexCreationTime());
-    assertTrue(jsonNode.has("startTimeReadable"));
-    assertTrue(jsonNode.has("endTimeReadable"));
-    assertTrue(jsonNode.has("creationTimeReadable"));
-    assertEquals(jsonNode.get("columns").size(), 0);
-    assertEquals(jsonNode.get("indexes").size(), 0);
+    assertSegmentMetadata(jsonNode, segmentMetadata);
 
     jsonResponse = JsonUtils.stringToJsonNode(_webTarget.path(segmentMetadataPath)
         .queryParam("columns", "column1")
@@ -318,16 +295,16 @@ public class TablesResourceTest extends BaseResourceTest {
         .request()
         .get(String.class));
     jsonNode = jsonResponse.get(segmentName);
-    assertEquals(jsonNode.get("columns").size(), 2);
-    assertEquals(jsonNode.get("indexes").size(), 2);
-    assertNotNull(jsonNode.get("columns").get(0).get("indexSizeMap"));
-    assertNotNull(jsonNode.get("columns").get(1).get("indexSizeMap"));
-    assertEquals(jsonNode.get("indexes").get("column1").get("h3-index").asText(), "NO");
-    assertEquals(jsonNode.get("indexes").get("column1").get("fst-index").asText(), "NO");
-    assertEquals(jsonNode.get("indexes").get("column1").get("text-index").asText(), "NO");
-    assertEquals(jsonNode.get("indexes").get("column2").get("h3-index").asText(), "NO");
-    assertEquals(jsonNode.get("indexes").get("column2").get("fst-index").asText(), "NO");
-    assertEquals(jsonNode.get("indexes").get("column2").get("text-index").asText(), "NO");
+    assertThat(jsonNode.get("columns")).hasSize(2);
+    assertThat(jsonNode.get("indexes")).hasSize(2);
+    assertThat(jsonNode.get("columns").get(0).get("indexSizeMap")).isNotNull();
+    assertThat(jsonNode.get("columns").get(1).get("indexSizeMap")).isNotNull();
+    assertThat(jsonNode.get("indexes").get("column1").get("h3-index").asText()).isEqualTo("NO");
+    assertThat(jsonNode.get("indexes").get("column1").get("fst-index").asText()).isEqualTo("NO");
+    assertThat(jsonNode.get("indexes").get("column1").get("text-index").asText()).isEqualTo("NO");
+    assertThat(jsonNode.get("indexes").get("column2").get("h3-index").asText()).isEqualTo("NO");
+    assertThat(jsonNode.get("indexes").get("column2").get("fst-index").asText()).isEqualTo("NO");
+    assertThat(jsonNode.get("indexes").get("column2").get("text-index").asText()).isEqualTo("NO");
 
     jsonResponse = JsonUtils.stringToJsonNode((_webTarget.path(segmentMetadataPath)
         .queryParam("columns", "*")
@@ -336,8 +313,18 @@ public class TablesResourceTest extends BaseResourceTest {
         .get(String.class)));
     int physicalColumnCount = defaultSegment.getPhysicalColumnNames().size();
     jsonNode = jsonResponse.get(segmentName);
-    assertEquals(jsonNode.get("columns").size(), physicalColumnCount);
-    assertEquals(jsonNode.get("indexes").size(), physicalColumnCount);
+    assertThat(jsonNode.get("columns")).hasSize(physicalColumnCount);
+    assertThat(jsonNode.get("indexes")).hasSize(physicalColumnCount);
+  }
+
+  private static void assertSegmentMetadata(JsonNode actual, SegmentMetadata expected) {
+    assertThat(actual.get("segmentName").asText()).isEqualTo(expected.getName());
+    assertThat(actual.get("crc").asLong()).isEqualTo(expected.getCrc());
+    assertThat(actual.get("creationTimeMillis").asLong()).isEqualTo(expected.getIndexCreationTime());
+    assertThat(actual.fieldNames()).toIterable()
+        .contains("startTimeReadable", "endTimeReadable", "creationTimeReadable");
+    assertThat(actual.get("columns")).isEmpty();
+    assertThat(actual.get("indexes")).isEmpty();
   }
 
   @Test
@@ -356,7 +343,7 @@ public class TablesResourceTest extends BaseResourceTest {
     for (ImmutableSegment immutableSegment : immutableSegments) {
       String segmentName = immutableSegment.getSegmentName();
       long crc = immutableSegment.getSegmentMetadata().getCrc();
-      assertEquals(segmentsCrc.get(segmentName).asLong(), crc);
+      assertThat(segmentsCrc.get(segmentName).asLong()).isEqualTo(crc);
     }
   }
 
@@ -370,11 +357,11 @@ public class TablesResourceTest extends BaseResourceTest {
 
     // Verify non-existent table and segment download return NOT_FOUND status.
     Response response = _webTarget.path("/tables/UNKNOWN_REALTIME/segments/segmentname").request().get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
 
     response =
         _webTarget.path("/tables/" + REALTIME_TABLE_NAME + "/segments/UNKNOWN_SEGMENT").request().get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -387,13 +374,13 @@ public class TablesResourceTest extends BaseResourceTest {
     // Verify non-existent table and segment download return NOT_FOUND status.
     Response response =
         _webTarget.path("/segments/UNKNOWN_REALTIME/segmentname/validDocIdsBitmap").request().get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
 
     response =
         _webTarget.path(String.format("/segments/%s/%s/validDocIdsBitmap", REALTIME_TABLE_NAME, "UNKNOWN_SEGMENT"))
             .request()
             .get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -412,27 +399,25 @@ public class TablesResourceTest extends BaseResourceTest {
         .post(Entity.json(tableSegments), String.class);
     JsonNode validDocIdsMetadata = JsonUtils.stringToJsonNode(response).get(0);
 
-    assertFalse(validDocIdsMetadata.has("diagnostics"));
-    assertEquals(validDocIdsMetadata.get("totalDocs").asInt(), 200000);
-    assertEquals(validDocIdsMetadata.get("totalValidDocs").asInt(), 8);
-    assertEquals(validDocIdsMetadata.get("totalInvalidDocs").asInt(), 199992);
-    assertEquals(validDocIdsMetadata.get("segmentCrc").asLong(), segment.getSegmentMetadata().getCrc());
-    assertEquals(validDocIdsMetadata.get("validDocIdsType").asText(), "SNAPSHOT");
-    assertEquals(validDocIdsMetadata.get("segmentSizeInBytes").asLong(),
-        ((ImmutableSegmentImpl) segment).getSegmentSizeBytes());
-    assertTrue(validDocIdsMetadata.has("segmentCreationTimeMillis"));
-    assertTrue(validDocIdsMetadata.get("segmentCreationTimeMillis").asLong() > 0);
+    assertThat(validDocIdsMetadata.has("diagnostics")).isFalse();
+    assertThat(validDocIdsMetadata.get("totalDocs").asInt()).isEqualTo(200000);
+    assertThat(validDocIdsMetadata.get("totalValidDocs").asInt()).isEqualTo(8);
+    assertThat(validDocIdsMetadata.get("totalInvalidDocs").asInt()).isEqualTo(199992);
+    assertThat(validDocIdsMetadata.get("segmentCrc").asLong()).isEqualTo(segment.getSegmentMetadata().getCrc());
+    assertThat(validDocIdsMetadata.get("validDocIdsType").asText()).isEqualTo("SNAPSHOT");
+    assertThat(validDocIdsMetadata.get("segmentSizeInBytes").asLong())
+        .isEqualTo(((ImmutableSegmentImpl) segment).getSegmentSizeBytes());
+    assertThat(validDocIdsMetadata.has("segmentCreationTimeMillis")).isTrue();
+    assertThat(validDocIdsMetadata.get("segmentCreationTimeMillis").asLong()).isPositive();
     JsonNode snapshotPass = validDocIdsMetadata.get("snapshotPass");
-    assertEquals(snapshotPass.get("segmentsCrc").asLong(), 1234L);
-    assertEquals(snapshotPass.get("numSegments").asInt(), 2);
-    assertTrue(snapshotPass.get("consistent").asBoolean());
-    assertEquals(snapshotPass.get("finishedAtMs").asLong(), 5678L);
+    assertThat(snapshotPass.get("segmentsCrc").asLong()).isEqualTo(1234L);
+    assertThat(snapshotPass.get("numSegments").asInt()).isEqualTo(2);
+    assertThat(snapshotPass.get("consistent").asBoolean()).isTrue();
+    assertThat(snapshotPass.get("finishedAtMs").asLong()).isEqualTo(5678L);
 
     // Verify server status information
-    assertTrue(validDocIdsMetadata.has("serverStatus"), "Server status should be included in response");
-    String serverStatus = validDocIdsMetadata.get("serverStatus").asText();
-    assertNotNull(serverStatus, "Server status should not be null");
-    assertEquals(serverStatus, "NOT_STARTED", serverStatus);
+    assertThat(validDocIdsMetadata.has("serverStatus")).as("Server status should be included in response").isTrue();
+    assertThat(validDocIdsMetadata.get("serverStatus").asText()).isEqualTo("NOT_STARTED");
 
     // In-memory bitmaps keep changing, so they carry no snapshot pass
     String inMemoryResponse = _webTarget.path(validDocIdsMetadataPath)
@@ -440,7 +425,7 @@ public class TablesResourceTest extends BaseResourceTest {
         .queryParam("validDocIdsType", ValidDocIdsType.IN_MEMORY.toString())
         .request()
         .post(Entity.json(tableSegments), String.class);
-    assertFalse(JsonUtils.stringToJsonNode(inMemoryResponse).get(0).has("snapshotPass"));
+    assertThat(JsonUtils.stringToJsonNode(inMemoryResponse).get(0).has("snapshotPass")).isFalse();
   }
 
   @Test
@@ -462,22 +447,20 @@ public class TablesResourceTest extends BaseResourceTest {
         .post(Entity.json(tableSegments), String.class);
     JsonNode validDocIdsMetadata = JsonUtils.stringToJsonNode(response).get(0);
 
-    assertFalse(validDocIdsMetadata.has("diagnostics"));
-    assertEquals(validDocIdsMetadata.get("totalDocs").asInt(), 200000);
-    assertEquals(validDocIdsMetadata.get("totalValidDocs").asInt(), 8);
-    assertEquals(validDocIdsMetadata.get("totalInvalidDocs").asInt(), 199992);
-    assertEquals(validDocIdsMetadata.get("segmentCrc").asLong(), segment.getSegmentMetadata().getCrc());
-    assertEquals(validDocIdsMetadata.get("validDocIdsType").asText(), "SNAPSHOT_WITH_DELETE");
-    assertEquals(validDocIdsMetadata.get("segmentSizeInBytes").asLong(),
-        ((ImmutableSegmentImpl) segment).getSegmentSizeBytes());
-    assertTrue(validDocIdsMetadata.has("segmentCreationTimeMillis"));
-    assertTrue(validDocIdsMetadata.get("segmentCreationTimeMillis").asLong() > 0);
+    assertThat(validDocIdsMetadata.has("diagnostics")).isFalse();
+    assertThat(validDocIdsMetadata.get("totalDocs").asInt()).isEqualTo(200000);
+    assertThat(validDocIdsMetadata.get("totalValidDocs").asInt()).isEqualTo(8);
+    assertThat(validDocIdsMetadata.get("totalInvalidDocs").asInt()).isEqualTo(199992);
+    assertThat(validDocIdsMetadata.get("segmentCrc").asLong()).isEqualTo(segment.getSegmentMetadata().getCrc());
+    assertThat(validDocIdsMetadata.get("validDocIdsType").asText()).isEqualTo("SNAPSHOT_WITH_DELETE");
+    assertThat(validDocIdsMetadata.get("segmentSizeInBytes").asLong())
+        .isEqualTo(((ImmutableSegmentImpl) segment).getSegmentSizeBytes());
+    assertThat(validDocIdsMetadata.has("segmentCreationTimeMillis")).isTrue();
+    assertThat(validDocIdsMetadata.get("segmentCreationTimeMillis").asLong()).isPositive();
 
     // Verify server status information
-    assertTrue(validDocIdsMetadata.has("serverStatus"), "Server status should be included in response");
-    String serverStatus = validDocIdsMetadata.get("serverStatus").asText();
-    assertNotNull(serverStatus, "Server status should not be null");
-    assertEquals(serverStatus, "NOT_STARTED", serverStatus);
+    assertThat(validDocIdsMetadata.has("serverStatus")).as("Server status should be included in response").isTrue();
+    assertThat(validDocIdsMetadata.get("serverStatus").asText()).isEqualTo("NOT_STARTED");
   }
 
   @DataProvider
@@ -508,26 +491,26 @@ public class TablesResourceTest extends BaseResourceTest {
         .request().post(Entity.json(new TableSegments(List.of(segment.getSegmentName()))), String.class);
     long afterRequest = System.currentTimeMillis();
     JsonNode metadata = JsonUtils.stringToJsonNode(response).get(0);
-    assertEquals(metadata.get("totalValidDocs").asInt(), 8);
+    assertThat(metadata.get("totalValidDocs").asInt()).isEqualTo(8);
     String expectedType = bitmapType != null ? bitmapType : "SNAPSHOT";
-    assertEquals(metadata.get("validDocIdsType").asText(), expectedType);
+    assertThat(metadata.get("validDocIdsType").asText()).isEqualTo(expectedType);
     if (expectedType.startsWith("IN_MEMORY")) {
-      assertFalse(metadata.has("diagnostics"));
+      assertThat(metadata.has("diagnostics")).isFalse();
       return;
     }
     JsonNode diagnostics = metadata.get("diagnostics");
     String file = expectedType.equals("SNAPSHOT") ? V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME
         : V1Constants.QUERYABLE_DOC_IDS_ON_DISK_BITMAP_FILE_NAME;
     long capturedAt = segment.loadDocIdsSnapshot(file).metadata().snapshotCapturedAtMs();
-    assertEquals(diagnostics.get("snapshotCapturedAtMs").asLong(), capturedAt);
-    assertTrue(diagnostics.get("snapshotAgeMs").asLong() >= beforeRequest - capturedAt);
-    assertTrue(diagnostics.get("snapshotAgeMs").asLong() <= afterRequest - capturedAt);
-    assertEquals(diagnostics.get("snapshotConsumingSegmentName").asText(), trigger.consumingSegmentName());
-    assertEquals(diagnostics.get("snapshotConsumedUpToOffset").asText(), trigger.consumedUpToOffset());
-    assertEquals(diagnostics.get("docIdsType").asText(),
-        expectedType.equals("SNAPSHOT") ? "VALID_DOC_IDS" : "QUERYABLE_DOC_IDS");
-    assertEquals(diagnostics.get("docIdsCrc").asLong(),
-        expectedType.equals("SNAPSHOT") ? 4200314552L : 569535174L);
+    assertThat(diagnostics.get("snapshotCapturedAtMs").asLong()).isEqualTo(capturedAt);
+    assertThat(diagnostics.get("snapshotAgeMs").asLong())
+        .isBetween(beforeRequest - capturedAt, afterRequest - capturedAt);
+    assertThat(diagnostics.get("snapshotConsumingSegmentName").asText()).isEqualTo(trigger.consumingSegmentName());
+    assertThat(diagnostics.get("snapshotConsumedUpToOffset").asText()).isEqualTo(trigger.consumedUpToOffset());
+    assertThat(diagnostics.get("docIdsType").asText())
+        .isEqualTo(expectedType.equals("SNAPSHOT") ? "VALID_DOC_IDS" : "QUERYABLE_DOC_IDS");
+    assertThat(diagnostics.get("docIdsCrc").asLong())
+        .isEqualTo(expectedType.equals("SNAPSHOT") ? 4200314552L : 569535174L);
   }
 
   // Verify metadata file from segments.
@@ -538,9 +521,9 @@ public class TablesResourceTest extends BaseResourceTest {
     File segmentDir = new File(_tableDataManagerMap.get(tableNameWithType).getTableDataDir(), segment.getSegmentName());
     // The fixture loads without an instance config; create the local serving sidecar to test its tar exclusion.
     try (SegmentMetadataImpl mappedMetadata = SegmentMetadataImpl.loadMapped(segmentDir)) {
-      assertTrue(mappedMetadata.isMapped());
+      assertThat(mappedMetadata.isMapped()).isTrue();
     }
-    assertTrue(new File(segmentDir, "segment_metadata.bin").isFile());
+    assertThat(new File(segmentDir, "segment_metadata.bin")).isFile();
     File temporarySidecar = new File(segmentDir, ".segment_metadata.test.tmp");
     Files.writeString(temporarySidecar.toPath(), "in progress");
 
@@ -551,7 +534,7 @@ public class TablesResourceTest extends BaseResourceTest {
     } finally {
       Files.deleteIfExists(temporarySidecar.toPath());
     }
-    assertEquals(response.getStatus(), Response.Status.OK.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.OK.getStatusCode());
     File segmentFile = response.readEntity(File.class);
 
     File tempMetadataDir = new File(_tempDir, "segment_metadata");
@@ -565,14 +548,16 @@ public class TablesResourceTest extends BaseResourceTest {
     TarCompressionUtils.untarOneFile(segmentFile, V1Constants.SEGMENT_CREATION_META,
         new File(tempMetadataDir, V1Constants.SEGMENT_CREATION_META));
 
-    assertThrows(IOException.class, () -> TarCompressionUtils.untarOneFile(segmentFile, "segment_metadata.bin",
-        new File(tempMetadataDir, "sidecar")));
-    assertThrows(IOException.class, () -> TarCompressionUtils.untarOneFile(segmentFile, temporarySidecar.getName(),
-        new File(tempMetadataDir, "temporary-sidecar")));
+    assertThatThrownBy(() -> TarCompressionUtils.untarOneFile(segmentFile, "segment_metadata.bin",
+        new File(tempMetadataDir, "sidecar")))
+        .isInstanceOf(IOException.class);
+    assertThatThrownBy(() -> TarCompressionUtils.untarOneFile(segmentFile, temporarySidecar.getName(),
+        new File(tempMetadataDir, "temporary-sidecar")))
+        .isInstanceOf(IOException.class);
 
     // Load segment metadata
     SegmentMetadataImpl metadata = new SegmentMetadataImpl(tempMetadataDir);
-    assertEquals(metadata.getTableName(), TableNameBuilder.extractRawTableName(tableNameWithType));
+    assertThat(metadata.getTableName()).isEqualTo(TableNameBuilder.extractRawTableName(tableNameWithType));
 
     FileUtils.forceDelete(tempMetadataDir);
   }
@@ -609,52 +594,38 @@ public class TablesResourceTest extends BaseResourceTest {
 
     // Check no type (default should be validDocIdsSnapshot)
     ValidDocIdsBitmapResponse response = _webTarget.path(snapshotPath).request().get(ValidDocIdsBitmapResponse.class);
-    assertNotNull(response);
-    assertEquals(response.getSegmentCrc(), Long.toString(segment.getSegmentMetadata().getCrc()));
-    assertEquals(response.getSegmentName(), segment.getSegmentName());
-    byte[] validDocIdsSnapshotBitmap = response.getBitmap();
-    assertNotNull(validDocIdsSnapshotBitmap);
-    assertEquals(new ImmutableRoaringBitmap(ByteBuffer.wrap(validDocIdsSnapshotBitmap)).toMutableRoaringBitmap(),
-        validDocIdsOnDiskBitmap.getMutableRoaringBitmap());
+    assertBitmapResponse(response, segment, validDocIdsOnDiskBitmap);
 
     // Check snapshot type
     response = _webTarget.path(snapshotPath)
         .queryParam("validDocIdsType", ValidDocIdsType.SNAPSHOT.toString())
         .request()
         .get(ValidDocIdsBitmapResponse.class);
-    assertNotNull(response);
-    assertEquals(response.getSegmentCrc(), Long.toString(segment.getSegmentMetadata().getCrc()));
-    assertEquals(response.getSegmentName(), segment.getSegmentName());
-    validDocIdsSnapshotBitmap = response.getBitmap();
-    assertNotNull(validDocIdsSnapshotBitmap);
-    assertEquals(new ImmutableRoaringBitmap(ByteBuffer.wrap(validDocIdsSnapshotBitmap)).toMutableRoaringBitmap(),
-        validDocIdsOnDiskBitmap.getMutableRoaringBitmap());
+    assertBitmapResponse(response, segment, validDocIdsOnDiskBitmap);
 
     // Check onHeap type
     response = _webTarget.path(snapshotPath)
         .queryParam("validDocIdsType", ValidDocIdsType.IN_MEMORY.toString())
         .request()
         .get(ValidDocIdsBitmapResponse.class);
-    assertNotNull(response);
-    assertEquals(response.getSegmentCrc(), Long.toString(segment.getSegmentMetadata().getCrc()));
-    assertEquals(response.getSegmentName(), segment.getSegmentName());
-    validDocIdsSnapshotBitmap = response.getBitmap();
-    assertNotNull(validDocIdsSnapshotBitmap);
-    assertEquals(new ImmutableRoaringBitmap(ByteBuffer.wrap(validDocIdsSnapshotBitmap)).toMutableRoaringBitmap(),
-        validDocIds.getMutableRoaringBitmap());
+    assertBitmapResponse(response, segment, validDocIds);
 
     // Check onHeapWithDelete type
     response = _webTarget.path(snapshotPath)
         .queryParam("validDocIdsType", ValidDocIdsType.IN_MEMORY_WITH_DELETE.toString())
         .request()
         .get(ValidDocIdsBitmapResponse.class);
-    assertNotNull(response);
-    assertEquals(response.getSegmentCrc(), Long.toString(segment.getSegmentMetadata().getCrc()));
-    assertEquals(response.getSegmentName(), segment.getSegmentName());
-    validDocIdsSnapshotBitmap = response.getBitmap();
-    assertNotNull(validDocIdsSnapshotBitmap);
-    assertEquals(new ImmutableRoaringBitmap(ByteBuffer.wrap(validDocIdsSnapshotBitmap)).toMutableRoaringBitmap(),
-        queryableDocIds.getMutableRoaringBitmap());
+    assertBitmapResponse(response, segment, queryableDocIds);
+  }
+
+  private static void assertBitmapResponse(ValidDocIdsBitmapResponse response, ImmutableSegmentImpl segment,
+      ThreadSafeMutableRoaringBitmap expectedDocIds) {
+    assertThat(response).isNotNull();
+    assertThat(response.getSegmentCrc()).isEqualTo(Long.toString(segment.getSegmentMetadata().getCrc()));
+    assertThat(response.getSegmentName()).isEqualTo(segment.getSegmentName());
+    assertThat(response.getBitmap()).isNotNull();
+    assertThat(new ImmutableRoaringBitmap(ByteBuffer.wrap(response.getBitmap())).toMutableRoaringBitmap())
+        .isEqualTo(expectedDocIds.getMutableRoaringBitmap());
   }
 
   @Test
@@ -673,11 +644,12 @@ public class TablesResourceTest extends BaseResourceTest {
         .request()
         .get(ValidDocIdsBitmapResponse.class);
 
-    assertNotNull(response);
-    assertEquals(response.getSegmentCrc(), Long.toString(_realtimeIndexSegments.get(0).getSegmentMetadata().getCrc()));
-    assertEquals(response.getSegmentName(), segment.getSegmentName());
-    assertEquals(response.getValidDocIdsType(), ValidDocIdsType.SNAPSHOT_WITH_DELETE);
-    assertNotNull(response.getBitmap());
+    assertThat(response).isNotNull();
+    assertThat(response.getSegmentCrc())
+        .isEqualTo(Long.toString(_realtimeIndexSegments.get(0).getSegmentMetadata().getCrc()));
+    assertThat(response.getSegmentName()).isEqualTo(segment.getSegmentName());
+    assertThat(response.getValidDocIdsType()).isEqualTo(ValidDocIdsType.SNAPSHOT_WITH_DELETE);
+    assertThat(response.getBitmap()).isNotNull();
   }
 
   @Test
@@ -691,15 +663,15 @@ public class TablesResourceTest extends BaseResourceTest {
             String.format("/segments/%s/%s/upload", REALTIME_TABLE_NAME, LLC_SEGMENT_NAME_FOR_UPLOAD_SUCCESS))
         .request()
         .post(null);
-    assertEquals(response.getStatus(), Response.Status.OK.getStatusCode());
-    assertEquals(response.readEntity(String.class), SEGMENT_DOWNLOAD_URL);
+    assertThat(response.getStatus()).isEqualTo(Response.Status.OK.getStatusCode());
+    assertThat(response.readEntity(String.class)).isEqualTo(SEGMENT_DOWNLOAD_URL);
 
     // Verify bad request: table type is offline
     response = _webTarget.path(
             String.format("/segments/%s/%s/upload", OFFLINE_TABLE_NAME, _offlineIndexSegments.get(0).getSegmentName()))
         .request()
         .post(null);
-    assertEquals(response.getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.BAD_REQUEST.getStatusCode());
 
     // Verify bad request: segment is not low level consumer segment
     response = _webTarget.path(
@@ -707,21 +679,21 @@ public class TablesResourceTest extends BaseResourceTest {
                 _realtimeIndexSegments.get(0).getSegmentName()))
         .request()
         .post(null);
-    assertEquals(response.getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.BAD_REQUEST.getStatusCode());
 
     // Verify non-existent segment uploading fail with NOT_FOUND status.
     response = _webTarget.path(
             String.format("/segments/%s/%s_dummy/upload", RAW_TABLE_NAME, LLC_SEGMENT_NAME_FOR_UPLOAD_SUCCESS))
         .request()
         .post(null);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
 
     // Verify fail to upload segment to segment store with internal server error.
     response =
         _webTarget.path(String.format("/segments/%s/%s/upload", RAW_TABLE_NAME, LLC_SEGMENT_NAME_FOR_UPLOAD_FAILURE))
             .request()
             .post(null);
-    assertEquals(response.getStatus(), Response.Status.INTERNAL_SERVER_ERROR.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.INTERNAL_SERVER_ERROR.getStatusCode());
   }
 
   @Test
@@ -735,38 +707,31 @@ public class TablesResourceTest extends BaseResourceTest {
         JsonUtils.stringToJsonNode(_webTarget.path(segmentMetadataPath).request().get(String.class));
 
     SegmentMetadata segmentMetadata = defaultSegment.getSegmentMetadata();
-    assertEquals(jsonResponse.get("segmentName").asText(), segmentMetadata.getName());
-    assertEquals(jsonResponse.get("crc").asLong(), segmentMetadata.getCrc());
-    assertEquals(jsonResponse.get("creationTimeMillis").asLong(), segmentMetadata.getIndexCreationTime());
-    assertTrue(jsonResponse.has("startTimeReadable"));
-    assertTrue(jsonResponse.has("endTimeReadable"));
-    assertTrue(jsonResponse.has("creationTimeReadable"));
-    assertEquals(jsonResponse.get("columns").size(), 0);
-    assertEquals(jsonResponse.get("indexes").size(), 0);
+    assertSegmentMetadata(jsonResponse, segmentMetadata);
 
     jsonResponse = JsonUtils.stringToJsonNode(_webTarget.path(segmentMetadataPath)
         .queryParam("columns", "column1")
         .queryParam("columns", "column2")
         .request()
         .get(String.class));
-    assertEquals(jsonResponse.get("columns").size(), 2);
-    assertEquals(jsonResponse.get("indexes").size(), 2);
-    assertEquals(jsonResponse.get("star-tree-index").size(), 0);
+    assertThat(jsonResponse.get("columns")).hasSize(2);
+    assertThat(jsonResponse.get("indexes")).hasSize(2);
+    assertThat(jsonResponse.get("star-tree-index")).isEmpty();
 
     jsonResponse = JsonUtils.stringToJsonNode(
         (_webTarget.path(segmentMetadataPath).queryParam("columns", "*").request().get(String.class)));
     int physicalColumnCount = defaultSegment.getPhysicalColumnNames().size();
-    assertEquals(jsonResponse.get("columns").size(), physicalColumnCount);
-    assertEquals(jsonResponse.get("indexes").size(), physicalColumnCount);
+    assertThat(jsonResponse.get("columns")).hasSize(physicalColumnCount);
+    assertThat(jsonResponse.get("indexes")).hasSize(physicalColumnCount);
 
     Response response = _webTarget.path("/tables/UNKNOWN_TABLE/segments/" + defaultSegment.getSegmentName())
         .request()
         .get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
 
     response =
         _webTarget.path("/tables/" + REALTIME_TABLE_NAME + "/segments/UNKNOWN_SEGMENT").request().get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -777,12 +742,9 @@ public class TablesResourceTest extends BaseResourceTest {
     addTable(tableName);
     TableDataManager tableDataManager = _tableDataManagerMap.get(tableName);
     ImmutableSegment trackedSegment = setUpSegment(tableName, null, "tracked", segments, true);
-    assertTrue(trackedSegment.getSegmentMetadata()
-        .getColumnMetadataMap()
-        .values()
-        .stream()
+    assertThat(trackedSegment.getSegmentMetadata().getColumnMetadataMap().values())
         .anyMatch(column -> column.getRawForwardIndexUncompressedValueSizeInBytes() >= 0
-            || column.getDictionaryEncodedUncompressedValueSizeInBytes() >= 0));
+            || column.getDictionaryEncodedUncompressedValueSizeInBytes() >= 0, "has uncompressed value size");
 
     try {
       TableSegments request = new TableSegments(List.of(trackedSegment.getSegmentName()));
@@ -793,13 +755,13 @@ public class TablesResourceTest extends BaseResourceTest {
       ServerCompressionStatsResponse response =
           JsonUtils.jsonNodeToObject(jsonResponse, ServerCompressionStatsResponse.class);
 
-      assertNotNull(response);
-      assertEquals(response.getSegmentCompressionStats().size(), 1);
+      assertThat(response).isNotNull();
+      assertThat(response.getSegmentCompressionStats()).hasSize(1);
       SegmentCompressionStatsContribution contribution = response.getSegmentCompressionStats().get(0);
-      assertFalse(contribution.isComplete());
-      assertEquals(contribution.getUncompressedValueSizeInBytes(), -1);
-      assertEquals(contribution.getForwardIndexAndDictionaryStorageSizeInBytes(), -1);
-      assertNull(contribution.getColumnCompressionStats());
+      assertThat(contribution.isComplete()).isFalse();
+      assertThat(contribution.getUncompressedValueSizeInBytes()).isEqualTo(-1);
+      assertThat(contribution.getForwardIndexAndDictionaryStorageSizeInBytes()).isEqualTo(-1);
+      assertThat(contribution.getColumnCompressionStats()).isNull();
     } finally {
       tableDataManager.offloadSegment(trackedSegment.getSegmentName());
       tableDataManager.shutDown();
@@ -817,8 +779,8 @@ public class TablesResourceTest extends BaseResourceTest {
     ServerCompressionStatsResponse response =
         JsonUtils.jsonNodeToObject(jsonResponse, ServerCompressionStatsResponse.class);
 
-    assertNotNull(response);
-    assertTrue(response.getSegmentCompressionStats().isEmpty());
+    assertThat(response).isNotNull();
+    assertThat(response.getSegmentCompressionStats()).isEmpty();
   }
 
   @Test
@@ -869,13 +831,12 @@ public class TablesResourceTest extends BaseResourceTest {
     ImmutableSegment rawSegment =
         ImmutableSegmentLoader.load(new File(tableDataDir, rawDriver.getSegmentName()), ReadMode.mmap);
     for (String column : List.of("column1", "column2")) {
-      assertFalse(rawSegment.getSegmentMetadata().getColumnMetadataFor(column).hasDictionary());
-      assertEquals(
-          rawSegment.getSegmentMetadata().getColumnMetadataFor(column).getRawForwardIndexChunkCompressionType(),
-          ChunkCompressionType.LZ4);
-      assertTrue(
-          rawSegment.getSegmentMetadata().getColumnMetadataFor(column).getRawForwardIndexUncompressedValueSizeInBytes()
-              > 0);
+      assertThat(rawSegment.getSegmentMetadata().getColumnMetadataFor(column).hasDictionary()).isFalse();
+      assertThat(rawSegment.getSegmentMetadata().getColumnMetadataFor(column).getRawForwardIndexChunkCompressionType())
+          .isEqualTo(ChunkCompressionType.LZ4);
+      assertThat(
+          rawSegment.getSegmentMetadata().getColumnMetadataFor(column).getRawForwardIndexUncompressedValueSizeInBytes())
+          .isPositive();
     }
     mixedSegments.add(rawSegment);
 
@@ -902,13 +863,13 @@ public class TablesResourceTest extends BaseResourceTest {
       ServerCompressionStatsResponse compressionResponse =
           JsonUtils.jsonNodeToObject(jsonResponse, ServerCompressionStatsResponse.class);
 
-      assertNotNull(compressionResponse);
+      assertThat(compressionResponse).isNotNull();
       for (String column : List.of("column1", "column2")) {
         boolean sawDictionary = false;
         boolean sawRaw = false;
         for (SegmentCompressionStatsContribution segmentStats : compressionResponse.getSegmentCompressionStats()) {
           Map<String, ColumnCompressionStatsContribution> columnStats = segmentStats.getColumnCompressionStats();
-          assertNotNull(columnStats);
+          assertThat(columnStats).isNotNull();
           for (ColumnCompressionStatsContribution.EncodingContribution encoding : columnStats.get(column)
               .getEncodingBreakdown()) {
             sawDictionary |=
@@ -917,8 +878,8 @@ public class TablesResourceTest extends BaseResourceTest {
                 && encoding.getChunkCompressionType() == ChunkCompressionType.LZ4;
           }
         }
-        assertTrue(sawDictionary);
-        assertTrue(sawRaw);
+        assertThat(sawDictionary).isTrue();
+        assertThat(sawRaw).isTrue();
       }
 
       JsonNode filteredResponse = JsonUtils.stringToJsonNode(
@@ -931,8 +892,7 @@ public class TablesResourceTest extends BaseResourceTest {
       ServerCompressionStatsResponse filteredInfo =
           JsonUtils.jsonNodeToObject(filteredResponse, ServerCompressionStatsResponse.class);
       for (SegmentCompressionStatsContribution segmentStats : filteredInfo.getSegmentCompressionStats()) {
-        assertNotNull(segmentStats.getColumnCompressionStats());
-        assertEquals(segmentStats.getColumnCompressionStats().keySet(), Set.of("column1"));
+        assertThat(segmentStats.getColumnCompressionStats()).containsOnlyKeys("column1");
       }
     } finally {
       for (ImmutableSegment seg : mixedSegments) {
@@ -968,14 +928,15 @@ public class TablesResourceTest extends BaseResourceTest {
       TableMetadataInfo metadata = JsonUtils.stringToObject(response, TableMetadataInfo.class);
 
       // The response covers the column every segment has ...
-      assertTrue(metadata.getColumnLengthMap().containsKey("column1"));
+      assertThat(metadata.getColumnLengthMap()).containsKey("column1");
       // ... and computing it left every segment's own column set untouched
       for (ImmutableSegment segment : segments) {
         String segmentName = segment.getSegmentName();
         Set<String> expected = columnsBefore.get(segmentName);
-        assertEquals(Set.copyOf(segment.getColumnNames()), expected, segmentName);
-        assertEquals(Set.copyOf(segment.getSegmentMetadata().getAllColumns()), expected, segmentName);
-        assertEquals(Set.copyOf(segment.getSegmentMetadata().getSchema().getColumnNames()), expected, segmentName);
+        assertThat(Set.copyOf(segment.getColumnNames())).as(segmentName).isEqualTo(expected);
+        assertThat(Set.copyOf(segment.getSegmentMetadata().getAllColumns())).as(segmentName).isEqualTo(expected);
+        assertThat(Set.copyOf(segment.getSegmentMetadata().getSchema().getColumnNames())).as(segmentName)
+            .isEqualTo(expected);
       }
     } finally {
       for (ImmutableSegment segment : segments) {

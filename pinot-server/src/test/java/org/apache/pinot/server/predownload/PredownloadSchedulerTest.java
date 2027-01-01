@@ -59,6 +59,8 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.server.predownload.PredownloadTestUtil.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -66,11 +68,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.*;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertThrows;
-import static org.testng.Assert.assertTrue;
 
 
 public class PredownloadSchedulerTest {
@@ -247,7 +244,8 @@ public class PredownloadSchedulerTest {
       for (String rejectedLocation : List.of(otherSegmentLocation, "peer:///" + SECOND_SEGMENT_NAME)) {
         metadata.setDownloadUrl(rejectedLocation);
         segment.updateSegmentInfo(metadata);
-        assertThrows(IllegalArgumentException.class, () -> _predownloadScheduler.downloadSegment(segment));
+        assertThatThrownBy(() -> _predownloadScheduler.downloadSegment(segment))
+            .isInstanceOf(IllegalArgumentException.class);
       }
       factory.verifyNoMoreInteractions();
     }
@@ -321,9 +319,8 @@ public class PredownloadSchedulerTest {
 
     try {
       _predownloadScheduler.loadSegmentsFromLocal();
-      assertEquals(_predownloadScheduler._failedSegments.size(), 1);
-      assertEquals(_predownloadScheduler._failedSegments.iterator().next(),
-          _predownloadSegmentInfoList.get(0).getSegmentName());
+      assertThat(_predownloadScheduler._failedSegments)
+          .containsExactly(_predownloadSegmentInfoList.get(0).getSegmentName());
     } finally {
       FileUtils.deleteQuietly(seg3Dir);
     }
@@ -347,7 +344,7 @@ public class PredownloadSchedulerTest {
           .then(invocation -> null);
       try (MockedStatic<TarCompressionUtils> tarCompressionUtilsMockedStatic = mockStatic(TarCompressionUtils.class)) {
         PredownloadCompletionReason reason = _predownloadScheduler.downloadSegments();
-        assertEquals(reason, PredownloadCompletionReason.SOME_SEGMENTS_DOWNLOAD_FAILED);
+        assertThat(reason).isEqualTo(PredownloadCompletionReason.SOME_SEGMENTS_DOWNLOAD_FAILED);
       }
     }
     // download success
@@ -379,7 +376,7 @@ public class PredownloadSchedulerTest {
             });
 
         PredownloadCompletionReason reason = _predownloadScheduler.downloadSegments();
-        assertEquals(reason, PredownloadCompletionReason.ALL_SEGMENTS_DOWNLOADED);
+        assertThat(reason).isEqualTo(PredownloadCompletionReason.ALL_SEGMENTS_DOWNLOADED);
       }
     }
   }
@@ -401,8 +398,8 @@ public class PredownloadSchedulerTest {
     PredownloadScheduler defaultScheduler = new PredownloadScheduler(defaultConfig);
     ThreadPoolExecutor defaultExecutor = (ThreadPoolExecutor) defaultScheduler._executor;
     int expectedDefaultThreads = Runtime.getRuntime().availableProcessors() * 3;
-    assertEquals(defaultExecutor.getCorePoolSize(), expectedDefaultThreads,
-        "Default parallelism should be numProcessors * 3");
+    assertThat(defaultExecutor.getCorePoolSize()).as("Default parallelism should be numProcessors * 3")
+        .isEqualTo(expectedDefaultThreads);
     defaultScheduler.stop();
 
     // Test custom parallelism
@@ -420,8 +417,8 @@ public class PredownloadSchedulerTest {
 
     PredownloadScheduler customScheduler = new PredownloadScheduler(customConfig);
     ThreadPoolExecutor customExecutor = (ThreadPoolExecutor) customScheduler._executor;
-    assertEquals(customExecutor.getCorePoolSize(), customParallelism,
-        "Custom parallelism should match configured value");
+    assertThat(customExecutor.getCorePoolSize()).as("Custom parallelism should match configured value")
+        .isEqualTo(customParallelism);
     customScheduler.stop();
 
     // Test zero/negative parallelism (should fall back to default)
@@ -438,8 +435,8 @@ public class PredownloadSchedulerTest {
 
     PredownloadScheduler zeroScheduler = new PredownloadScheduler(zeroConfig);
     ThreadPoolExecutor zeroExecutor = (ThreadPoolExecutor) zeroScheduler._executor;
-    assertEquals(zeroExecutor.getCorePoolSize(), expectedDefaultThreads,
-        "Zero parallelism should fall back to default");
+    assertThat(zeroExecutor.getCorePoolSize()).as("Zero parallelism should fall back to default")
+        .isEqualTo(expectedDefaultThreads);
     zeroScheduler.stop();
   }
 
@@ -459,7 +456,8 @@ public class PredownloadSchedulerTest {
 
       pinotMetricUtilsMockedStatic.verify(() -> PinotMetricUtils.getPinotMetricsRegistry(any()), times(1));
       ServerMetrics registeredMetrics = ServerMetrics.get();
-      assertNotNull(registeredMetrics, "ServerMetrics should be registered after initializeMetricsReporter");
+      assertThat(registeredMetrics).as("ServerMetrics should be registered after initializeMetricsReporter")
+          .isNotNull();
     } finally {
       scheduler.stop();
     }
@@ -479,7 +477,7 @@ public class PredownloadSchedulerTest {
       scheduler.initializeMetricsReporter();
 
       ServerMetrics registeredMetrics = ServerMetrics.get();
-      assertNotNull(registeredMetrics, "ServerMetrics.get() should return NOOP instance, not null");
+      assertThat(registeredMetrics).as("ServerMetrics.get() should return NOOP instance, not null").isNotNull();
     } finally {
       scheduler.stop();
     }
@@ -556,12 +554,12 @@ public class PredownloadSchedulerTest {
     enabledField.setAccessible(true);
 
     PredownloadScheduler disabled = new PredownloadScheduler(properties);
-    assertEquals(enabledField.get(disabled), false);
+    assertThat(enabledField.get(disabled)).isEqualTo(false);
     disabled.stop();
 
     properties.setProperty(Server.CONFIG_OF_PEER_DOWNLOAD_ENABLED, true);
     PredownloadScheduler enabled = new PredownloadScheduler(properties);
-    assertEquals(enabledField.get(enabled), true);
+    assertThat(enabledField.get(enabled)).isEqualTo(true);
     enabled.stop();
   }
 
@@ -616,8 +614,9 @@ public class PredownloadSchedulerTest {
       }
     }
 
-    assertFalse(scheduler._failedSegments.contains(SEGMENT_NAME),
-        "Segment should be removed from failed set after successful peer download");
+    assertThat(scheduler._failedSegments)
+        .as("Segment should be removed from failed set after successful peer download")
+        .doesNotContain(SEGMENT_NAME);
     scheduler._executor = null; // lambda can't be cast to ThreadPoolExecutor
     scheduler.stop();
   }
@@ -671,8 +670,9 @@ public class PredownloadSchedulerTest {
       scheduler.downloadSegment(segment);
     }
 
-    assertFalse(scheduler._failedSegments.contains(SEGMENT_NAME),
-        "Segment should be removed from failed set after successful streamed peer download");
+    assertThat(scheduler._failedSegments)
+        .as("Segment should be removed from failed set after successful streamed peer download")
+        .doesNotContain(SEGMENT_NAME);
     scheduler._executor = null; // lambda can't be cast to ThreadPoolExecutor
     scheduler.stop();
   }
@@ -712,12 +712,14 @@ public class PredownloadSchedulerTest {
           .thenThrow(new AttemptsExceededException("deep store failed", 3));
 
       try (MockedStatic<TarCompressionUtils> tarMock = mockStatic(TarCompressionUtils.class)) {
-        assertThrows(AttemptsExceededException.class, () -> scheduler.downloadSegment(segment));
+        assertThatThrownBy(() -> scheduler.downloadSegment(segment))
+            .isInstanceOf(AttemptsExceededException.class);
       }
     }
 
-    assertTrue(scheduler._failedSegments.contains(SEGMENT_NAME),
-        "Segment should remain in failed set when peer download is disabled");
+    assertThat(scheduler._failedSegments)
+        .as("Segment should remain in failed set when peer download is disabled")
+        .contains(SEGMENT_NAME);
     scheduler._executor = null;
     scheduler.stop();
   }
@@ -759,12 +761,14 @@ public class PredownloadSchedulerTest {
           .thenThrow(new AttemptsExceededException("peer download failed", 3));
 
       try (MockedStatic<TarCompressionUtils> tarMock = mockStatic(TarCompressionUtils.class)) {
-        assertThrows(AttemptsExceededException.class, () -> scheduler.downloadSegment(segment));
+        assertThatThrownBy(() -> scheduler.downloadSegment(segment))
+            .isInstanceOf(AttemptsExceededException.class);
       }
     }
 
-    assertTrue(scheduler._failedSegments.contains(SEGMENT_NAME),
-        "Segment should be in failed set when both deep store and peer download fail");
+    assertThat(scheduler._failedSegments)
+        .as("Segment should be in failed set when both deep store and peer download fail")
+        .contains(SEGMENT_NAME);
     scheduler._executor = null;
     scheduler.stop();
   }
@@ -914,7 +918,8 @@ public class PredownloadSchedulerTest {
           .thenThrow(new AttemptsExceededException("peer download failed", 3));
 
       try (MockedStatic<TarCompressionUtils> tarMock = mockStatic(TarCompressionUtils.class)) {
-        assertThrows(AttemptsExceededException.class, () -> scheduler.downloadSegment(segment));
+        assertThatThrownBy(() -> scheduler.downloadSegment(segment))
+            .isInstanceOf(AttemptsExceededException.class);
       }
     }
 

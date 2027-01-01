@@ -21,8 +21,9 @@ package org.apache.pinot.server.api;
 import java.io.IOException;
 import org.apache.pinot.common.restlet.resources.DiskUsageInfo;
 import org.apache.pinot.server.api.resources.DiskUtilization;
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class DiskUtilizationTest {
@@ -35,12 +36,10 @@ public class DiskUtilizationTest {
     DiskUsageInfo usage = DiskUtilization.computeDiskUsage("myInstanceId", TEST_PATH);
 
     // Assert that total space is positive.
-    Assert.assertTrue(usage.getTotalSpaceBytes() > 0, "Total space should be positive.");
+    assertThat(usage.getTotalSpaceBytes()).isPositive();
 
     // Assert that used space is non-negative and not more than the total space.
-    Assert.assertTrue(usage.getUsedSpaceBytes() >= 0, "Used space should be non-negative.");
-    Assert.assertTrue(usage.getUsedSpaceBytes() <= usage.getTotalSpaceBytes(),
-        "Used space should be less than or equal to total space.");
+    assertThat(usage.getUsedSpaceBytes()).isNotNegative().isLessThanOrEqualTo(usage.getTotalSpaceBytes());
   }
 
   @Test(expectedExceptions = IllegalArgumentException.class)

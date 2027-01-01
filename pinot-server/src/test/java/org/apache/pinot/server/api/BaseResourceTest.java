@@ -66,12 +66,12 @@ import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertNotNull;
 
 
 public abstract class BaseResourceTest {
@@ -112,7 +112,7 @@ public abstract class BaseResourceTest {
     String avroFileName = getAvroFileName();
     _avroFile = new File(_tempDir, new File(avroFileName).getName());
     try (InputStream avroStream = getClass().getClassLoader().getResourceAsStream(avroFileName)) {
-      assertNotNull(avroStream);
+      assertThat(avroStream).isNotNull();
       FileUtils.copyInputStreamToFile(avroStream, _avroFile);
     }
 
@@ -228,7 +228,7 @@ public abstract class BaseResourceTest {
     when(instanceDataManagerConfig.getInstanceDataDir()).thenReturn(_tempDir.getAbsolutePath());
     when(instanceDataManagerConfig.getInstanceId()).thenReturn("Server_1_100.89.121.12");
     TableType tableType = TableNameBuilder.getTableTypeFromTableName(tableNameWithType);
-    assertNotNull(tableType);
+    assertThat(tableType).isNotNull();
     TableConfig tableConfig = new TableConfigBuilder(tableType).setTableName(tableNameWithType).build();
     Schema schema =
         new Schema.SchemaBuilder().setSchemaName(TableNameBuilder.extractRawTableName(tableNameWithType)).build();

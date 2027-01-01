@@ -24,7 +24,6 @@ import java.io.IOException;
 import java.net.ServerSocket;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import javax.ws.rs.NotAuthorizedException;
 import javax.ws.rs.client.ClientBuilder;
 import javax.ws.rs.client.WebTarget;
@@ -53,11 +52,12 @@ import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.NetUtils;
 import org.glassfish.jersey.internal.MapPropertiesDelegate;
 import org.glassfish.jersey.server.ContainerRequest;
-import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -81,7 +81,7 @@ public class AccessControlTest {
   public void setUp()
       throws Exception {
     FileUtils.deleteQuietly(INDEX_DIR);
-    Assert.assertTrue(INDEX_DIR.mkdirs());
+    assertThat(INDEX_DIR.mkdirs()).isTrue();
 
     InstanceDataManager instanceDataManager = mock(InstanceDataManager.class);
     TableDataManager tableDataManager = mock(TableDataManager.class);
@@ -201,18 +201,18 @@ public class AccessControlTest {
     testBasicAuth(new HttpRequesterIdentity(headers), false);
     headers.getRequestHeaders().put("authorization", List.of(OTHER_TABLE_TOKEN));
     HttpRequesterIdentity tableOnlyIdentity = new HttpRequesterIdentity(headers);
-    Assert.assertFalse(_accessControl.authorizeAdminAccess(tableOnlyIdentity).hasAccess());
-    Assert.assertTrue(_accessControl.hasDataAccess(tableOnlyIdentity, "otherTable"));
-    Assert.assertFalse(_accessControl.hasDataAccess(tableOnlyIdentity, TABLE_NAME));
+    assertThat(_accessControl.authorizeAdminAccess(tableOnlyIdentity).hasAccess()).isFalse();
+    assertThat(_accessControl.hasDataAccess(tableOnlyIdentity, "otherTable")).isTrue();
+    assertThat(_accessControl.hasDataAccess(tableOnlyIdentity, TABLE_NAME)).isFalse();
     headers.getRequestHeaders().put("authorization", List.of(ADMIN_TOKEN_WITHOUT_PADDING));
     testBasicAuth(new HttpRequesterIdentity(headers), true);
 
     HttpHeaders missingHeaders = new ContainerRequest(null, null, null, null, new MapPropertiesDelegate());
-    Assert.expectThrows(NotAuthorizedException.class,
-        () -> _accessControl.authorizeAdminAccess(new HttpRequesterIdentity(missingHeaders)));
+    assertThatThrownBy(() -> _accessControl.authorizeAdminAccess(new HttpRequesterIdentity(missingHeaders)))
+        .isInstanceOf(NotAuthorizedException.class);
     headers.getRequestHeaders().put("authorization", List.of(INVALID_TOKEN));
-    Assert.expectThrows(NotAuthorizedException.class,
-        () -> _accessControl.authorizeAdminAccess(new HttpRequesterIdentity(headers)));
+    assertThatThrownBy(() -> _accessControl.authorizeAdminAccess(new HttpRequesterIdentity(headers)))
+        .isInstanceOf(NotAuthorizedException.class);
   }
 
   @Test
@@ -223,8 +223,9 @@ public class AccessControlTest {
 
     HttpRequesterIdentity identity = new HttpRequesterIdentity(headers);
 
-    Assert.assertEquals(identity.getHttpHeaders().keySet(), Set.of(HttpHeaders.AUTHORIZATION, "X-Custom"));
-    Assert.assertEquals(identity.getHeaderValues("authorization"), List.of(ADMIN_TOKEN));
+    assertThat(identity.getHttpHeaders().keySet())
+        .containsExactlyInAnyOrder(HttpHeaders.AUTHORIZATION, "X-Custom");
+    assertThat(identity.getHeaderValues("authorization")).containsExactly(ADMIN_TOKEN);
   }
 
   @Test
@@ -241,19 +242,19 @@ public class AccessControlTest {
       }
     };
 
-    Assert.assertFalse(legacyAccessControl.authorizeAdminAccess(new GrpcRequesterIdentity(Map.of())).hasAccess());
+    assertThat(legacyAccessControl.authorizeAdminAccess(new GrpcRequesterIdentity(Map.of())).hasAccess()).isFalse();
   }
 
   private void testBasicAuth(RequesterIdentity requesterIdentity, boolean isAdmin) {
-    Assert.assertTrue(_accessControl.hasDataAccess(requesterIdentity, TABLE_NAME));
-    Assert.assertTrue(_accessControl.hasDataAccess(requesterIdentity, TABLE_NAME + "_OFFLINE"));
-    Assert.assertTrue(_accessControl.hasDataAccess(requesterIdentity, REALTIME_TABLE_NAME));
+    assertThat(_accessControl.hasDataAccess(requesterIdentity, TABLE_NAME)).isTrue();
+    assertThat(_accessControl.hasDataAccess(requesterIdentity, TABLE_NAME + "_OFFLINE")).isTrue();
+    assertThat(_accessControl.hasDataAccess(requesterIdentity, REALTIME_TABLE_NAME)).isTrue();
     if (isAdmin) {
-      Assert.assertTrue(_accessControl.authorizeAdminAccess(requesterIdentity).hasAccess());
-      Assert.assertTrue(_accessControl.hasDataAccess(requesterIdentity, "myTable"));
+      assertThat(_accessControl.authorizeAdminAccess(requesterIdentity).hasAccess()).isTrue();
+      assertThat(_accessControl.hasDataAccess(requesterIdentity, "myTable")).isTrue();
     } else {
-      Assert.assertFalse(_accessControl.authorizeAdminAccess(requesterIdentity).hasAccess());
-      Assert.assertFalse(_accessControl.hasDataAccess(requesterIdentity, "myTable"));
+      assertThat(_accessControl.authorizeAdminAccess(requesterIdentity).hasAccess()).isFalse();
+      assertThat(_accessControl.hasDataAccess(requesterIdentity, "myTable")).isFalse();
     }
   }
 
@@ -261,9 +262,9 @@ public class AccessControlTest {
     try (Response response = authorization == null
         ? _webTarget.path(path).request().get(Response.class)
         : _webTarget.path(path).request().header(HttpHeaders.AUTHORIZATION, authorization).get(Response.class)) {
-      Assert.assertEquals(response.getStatus(), expectedStatus.getStatusCode(), path);
+      assertThat(response.getStatus()).as(path).isEqualTo(expectedStatus.getStatusCode());
       if (expectedStatus == Response.Status.UNAUTHORIZED) {
-        Assert.assertEquals(response.getHeaderString(HttpHeaders.WWW_AUTHENTICATE), "Basic", path);
+        assertThat(response.getHeaderString(HttpHeaders.WWW_AUTHENTICATE)).as(path).isEqualTo("Basic");
       }
     }
   }
@@ -272,7 +273,7 @@ public class AccessControlTest {
     try (Response response = authorization == null
         ? _webTarget.path(path).request().head()
         : _webTarget.path(path).request().header(HttpHeaders.AUTHORIZATION, authorization).head()) {
-      Assert.assertEquals(response.getStatus(), expectedStatus.getStatusCode(), path);
+      assertThat(response.getStatus()).as(path).isEqualTo(expectedStatus.getStatusCode());
     }
   }
 

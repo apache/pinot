@@ -43,6 +43,8 @@ import org.apache.zookeeper.data.Stat;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -53,13 +55,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotSame;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertThrows;
-import static org.testng.Assert.assertTrue;
 
 
 /// Exercises table lifecycle ordering with controlled shutdown and segment callbacks, without starting a server.
@@ -114,10 +109,12 @@ public class HelixInstanceDataManagerLifecycleTest {
     instance.deleteTable(table, 200L);
     instance.deleteTable(table, 200L);
     instance.deleteTable(table, 50L);
-    assertThrows(IllegalStateException.class, () -> instance.addConsumingSegment(table, "stale"));
+    assertThatThrownBy(() -> instance.addConsumingSegment(table, "stale"))
+        .isInstanceOf(IllegalStateException.class);
     currentConfig.set(null);
-    assertThrows(IllegalStateException.class, () -> instance.addConsumingSegment(table, "missing"));
-    assertNull(instance.getTableDataManager(table));
+    assertThatThrownBy(() -> instance.addConsumingSegment(table, "missing"))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(instance.getTableDataManager(table)).isNull();
     verify(provider, times(existingManager ? 1 : 0)).getTableDataManager(any(), any(), any(), any(), any(), any(),
         any(), any(), any(), anyBoolean(), any());
 
@@ -125,14 +122,16 @@ public class HelixInstanceDataManagerLifecycleTest {
     currentConfig.set(configRecord);
     creationTimeMs.set(201L);
     doThrow(new IllegalStateException("start failure")).doNothing().when(replacement).start();
-    assertThrows(IllegalStateException.class, () -> instance.addConsumingSegment(table, "failed"));
+    assertThatThrownBy(() -> instance.addConsumingSegment(table, "failed"))
+        .isInstanceOf(IllegalStateException.class);
     creationTimeMs.set(100L);
-    assertThrows(IllegalStateException.class, () -> instance.addConsumingSegment(table, "stale-after-failure"));
-    assertNull(instance.getTableDataManager(table));
+    assertThatThrownBy(() -> instance.addConsumingSegment(table, "stale-after-failure"))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(instance.getTableDataManager(table)).isNull();
     creationTimeMs.set(201L);
     instance.addConsumingSegment(table, "new");
-    assertSame(instance.getTableDataManager(table), replacement);
-    assertNull(instance._recentlyDeletedTables.getIfPresent(table));
+    assertThat(instance.getTableDataManager(table)).isSameAs(replacement);
+    assertThat(instance._recentlyDeletedTables.getIfPresent(table)).isNull();
     verify(replacement).addConsumingSegment("new");
   }
 
@@ -152,7 +151,8 @@ public class HelixInstanceDataManagerLifecycleTest {
       if (creations.getAndIncrement() == 0) {
         return oldManager;
       }
-      assertTrue(shutdownFinished.getCount() == 0, "Replacement initialized before old lease shutdown completed");
+      assertThat(shutdownFinished.getCount()).as("Replacement initialized before old lease shutdown completed")
+          .isEqualTo(0);
       replacementLease.set(SegmentBuildTimeLeaseExtender.getOrCreate("server", null, name));
       return replacement;
     });
@@ -184,14 +184,15 @@ public class HelixInstanceDataManagerLifecycleTest {
           && System.nanoTime() < deadline) {
         Thread.sleep(10L);
       }
-      assertFalse(recreation.isDone(), "Recreation must wait for the old table's shutdown");
-      assertSame(recreationThread.getState(), Thread.State.WAITING, "Recreation did not reach the lifecycle lock");
+      assertThat(recreation).as("Recreation must wait for the old table's shutdown").isNotDone();
+      assertThat(recreationThread.getState()).as("Recreation did not reach the lifecycle lock")
+          .isEqualTo(Thread.State.WAITING);
       finishShutdown.countDown();
       deletion.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
       recreation.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-      assertNotSame(replacementLease.get(), oldLease);
-      assertSame(SegmentBuildTimeLeaseExtender.getLeaseExtender(table), replacementLease.get());
-      assertSame(instance.getTableDataManager(table), replacement);
+      assertThat(replacementLease.get()).isNotSameAs(oldLease);
+      assertThat(SegmentBuildTimeLeaseExtender.getLeaseExtender(table)).isSameAs(replacementLease.get());
+      assertThat(instance.getTableDataManager(table)).isSameAs(replacement);
     } finally {
       finishShutdown.countDown();
       join(deletionThread);
@@ -208,7 +209,7 @@ public class HelixInstanceDataManagerLifecycleTest {
       throws Exception {
     String table = "Aa_REALTIME";
     String otherTable = "BB_REALTIME";
-    assertEquals(table.hashCode(), otherTable.hashCode());
+    assertThat(table).hasSameHashCodeAs(otherTable);
     TableDataManager oldManager = mock(TableDataManager.class);
     TableDataManager otherManager = mock(TableDataManager.class);
     CountDownLatch shutdownEntered = new CountDownLatch(1);
@@ -301,8 +302,9 @@ public class HelixInstanceDataManagerLifecycleTest {
     TestInstanceDataManager instance = new TestInstanceDataManager(name ->
         creations.getAndIncrement() == 0 ? oldManager : replacement);
     instance.addConsumingSegment("failure_REALTIME", "old");
-    assertThrows(IllegalStateException.class, () -> instance.deleteTable("failure_REALTIME", 1L));
-    assertNull(instance.getTableDataManager("failure_REALTIME"));
+    assertThatThrownBy(() -> instance.deleteTable("failure_REALTIME", 1L))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(instance.getTableDataManager("failure_REALTIME")).isNull();
     FutureTask<Void> creation = new FutureTask<>(() -> {
       instance.addConsumingSegment("failure_REALTIME", "new");
       return null;
@@ -328,7 +330,8 @@ public class HelixInstanceDataManagerLifecycleTest {
       }
       return manager;
     });
-    assertThrows(IllegalStateException.class, () -> instance.addOnlineSegment("failure_REALTIME", "first"));
+    assertThatThrownBy(() -> instance.addOnlineSegment("failure_REALTIME", "first"))
+        .isInstanceOf(IllegalStateException.class);
     FutureTask<Void> creation = new FutureTask<>(() -> {
       instance.addOnlineSegment("failure_REALTIME", "second");
       return null;
@@ -354,13 +357,15 @@ public class HelixInstanceDataManagerLifecycleTest {
 
   private static void await(CountDownLatch latch)
       throws InterruptedException {
-    assertTrue(latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "Timed out waiting for controlled lifecycle operation");
+    assertThat(latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+        .as("Timed out waiting for controlled lifecycle operation")
+        .isTrue();
   }
 
   private static void join(Thread thread)
       throws InterruptedException {
     thread.join(TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
-    assertFalse(thread.isAlive(), "Lifecycle worker did not terminate");
+    assertThat(thread.isAlive()).as("Lifecycle worker did not terminate").isFalse();
   }
 
   /// Supplies controlled table instances while exercising the real instance manager's map and lifecycle operations.

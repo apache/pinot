@@ -40,15 +40,10 @@ import static org.apache.pinot.spi.utils.CommonConstants.Server.INSTANCE_DATA_DI
 import static org.apache.pinot.spi.utils.CommonConstants.Server.INSTANCE_DATA_DIR_FAIL_ON_MISSING;
 import static org.apache.pinot.spi.utils.CommonConstants.Server.INSTANCE_ID;
 import static org.apache.pinot.spi.utils.CommonConstants.Server.INSTANCE_SEGMENT_TAR_DIR;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
-import static org.testng.Assert.fail;
 
 
 public class HelixInstanceDataManagerTest {
@@ -99,8 +94,8 @@ public class HelixInstanceDataManagerTest {
         } finally {
           other.shutDown();
         }
-        assertFalse(lease.isCancelled());
-        assertSame(SegmentBuildTimeLeaseExtender.getLeaseExtender(survivor.getInstanceId(), table), extender);
+        assertThat(lease).isNotCancelled();
+        assertThat(SegmentBuildTimeLeaseExtender.getLeaseExtender(survivor.getInstanceId(), table)).isSameAs(extender);
         extender.addSegment("nextSegment", 120_000L, new LongMsgOffset(1L));
       } finally {
         extender.shutDown();
@@ -108,7 +103,7 @@ public class HelixInstanceDataManagerTest {
     } finally {
       survivor.shutDown();
     }
-    assertTrue(SegmentBuildTimeLeaseExtender.isExecutorShutdown());
+    assertThat(SegmentBuildTimeLeaseExtender.isExecutorShutdown()).isTrue();
   }
 
   private HelixInstanceDataManager startDataManager(String instanceId)
@@ -132,7 +127,7 @@ public class HelixInstanceDataManagerTest {
 
     _helixInstanceDataManager.initInstanceDataDir();
 
-    assertTrue(_testInstanceDataDir.exists(), "Instance data directory should be created.");
+    assertThat(_testInstanceDataDir).as("Instance data directory should be created.").exists();
   }
 
   @Test
@@ -143,14 +138,14 @@ public class HelixInstanceDataManagerTest {
     try {
       HelixInstanceDataManager manager = createInstanceDataManager(new PinotConfiguration(Map.of(INSTANCE_ID,
           "testInstance", INSTANCE_DATA_DIR, dataDir.toString(), INSTANCE_DATA_DIR_FAIL_ON_MISSING, true)));
-      IllegalStateException exception = expectThrows(IllegalStateException.class, manager::initInstanceDataDir);
-      assertTrue(exception.getMessage().contains(dataDir.toString()));
-      assertTrue(exception.getMessage().contains("pinot.server.instance.dataDir.failOnMissing=true"));
-      assertFalse(dataDir.getParentFile().exists(), "Missing data directory must not be created.");
+      assertThatThrownBy(manager::initInstanceDataDir)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContainingAll(dataDir.toString(), "pinot.server.instance.dataDir.failOnMissing=true");
+      assertThat(dataDir.getParentFile()).as("Missing data directory must not be created.").doesNotExist();
 
-      assertTrue(dataDir.mkdirs(), "Failed to prepare data directory.");
+      assertThat(dataDir.mkdirs()).as("Failed to prepare data directory.").isTrue();
       manager.initInstanceDataDir();
-      assertTrue(dataDir.isDirectory());
+      assertThat(dataDir).isDirectory();
     } finally {
       FileUtils.deleteDirectory(tempDir);
     }
@@ -159,25 +154,24 @@ public class HelixInstanceDataManagerTest {
   @Test
   public void testInitInstanceDataDirCleansUpTempDirs() {
     File tableDir = new File(_testInstanceDataDir, "tableA_OFFLINE");
-    assertTrue(tableDir.mkdirs(), "Failed to create temp directory.");
+    assertThat(tableDir.mkdirs()).as("Failed to create temp directory.").isTrue();
 
     _helixInstanceDataManager.initInstanceDataDir();
 
-    assertFalse(tableDir.exists(), "Temporary directory should be deleted.");
+    assertThat(tableDir).as("Temporary directory should be deleted.").doesNotExist();
   }
 
   @Test
   public void testInitInstanceDataDirThrowsIfNotWritable() {
     if (!_testInstanceDataDir.exists()) {
-      assertTrue(_testInstanceDataDir.mkdirs(), "Failed to create test directory.");
+      assertThat(_testInstanceDataDir.mkdirs()).as("Failed to create test directory.").isTrue();
     }
     _testInstanceDataDir.setWritable(false);
 
     try {
-      _helixInstanceDataManager.initInstanceDataDir();
-      fail("Expected IllegalStateException due to non-writable directory.");
-    } catch (IllegalStateException e) {
-      // Expected exception
+      assertThatThrownBy(() -> _helixInstanceDataManager.initInstanceDataDir(),
+          "Expected IllegalStateException due to non-writable directory.")
+          .isInstanceOf(IllegalStateException.class);
     } finally {
       _testInstanceDataDir.setWritable(true);
     }
@@ -187,16 +181,16 @@ public class HelixInstanceDataManagerTest {
   public void testDirectoryWritabilityCheckDoesNotLeaveProbeFile()
       throws IOException {
     if (!_testInstanceDataDir.exists()) {
-      assertTrue(_testInstanceDataDir.mkdirs(), "Failed to create test directory.");
+      assertThat(_testInstanceDataDir.mkdirs()).as("Failed to create test directory.").isTrue();
     } else {
       FileUtils.cleanDirectory(_testInstanceDataDir);
     }
 
     HelixInstanceDataManager.ensureDirectoryWritable(_testInstanceDataDir, "instance data dir");
 
-    File[] files = _testInstanceDataDir.listFiles();
-    assertNotNull(files, "Expected test directory to remain listable after writability check.");
-    assertEquals(files.length, 0, "Writability check should not leave probe files behind.");
+    assertThat(_testInstanceDataDir.listFiles())
+        .as("Expected test directory to remain listable after writability check.").isNotNull()
+        .as("Writability check should not leave probe files behind.").isEmpty();
   }
 
   @Test
@@ -207,21 +201,20 @@ public class HelixInstanceDataManagerTest {
 
     _helixInstanceDataManager.initInstanceSegmentTarDir();
 
-    assertTrue(_testInstanceSegmentTarDir.exists(), "Instance segment tar directory should be created.");
+    assertThat(_testInstanceSegmentTarDir).as("Instance segment tar directory should be created.").exists();
   }
 
   @Test
   public void testInitInstanceSegmentTarDirThrowsIfNotWritable() {
     if (!_testInstanceSegmentTarDir.exists()) {
-      assertTrue(_testInstanceSegmentTarDir.mkdirs(), "Failed to create test directory.");
+      assertThat(_testInstanceSegmentTarDir.mkdirs()).as("Failed to create test directory.").isTrue();
     }
     _testInstanceSegmentTarDir.setWritable(false);
 
     try {
-      _helixInstanceDataManager.initInstanceSegmentTarDir();
-      fail("Expected IllegalStateException due to non-writable directory.");
-    } catch (IllegalStateException e) {
-      // Expected exception
+      assertThatThrownBy(() -> _helixInstanceDataManager.initInstanceSegmentTarDir(),
+          "Expected IllegalStateException due to non-writable directory.")
+          .isInstanceOf(IllegalStateException.class);
     } finally {
       _testInstanceSegmentTarDir.setWritable(true);
     }

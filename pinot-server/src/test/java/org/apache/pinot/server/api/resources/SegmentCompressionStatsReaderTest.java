@@ -49,14 +49,12 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
-import org.testng.Assert;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
 
 
 /// Tests server-side compression metadata coverage semantics.
@@ -113,11 +111,12 @@ public class SegmentCompressionStatsReaderTest {
 
       SegmentMetadata metadata = new SegmentMetadataImpl(new File(outputDir, segmentName));
       SegmentCompressionStatsContribution contribution = SegmentCompressionStatsReader.read(metadata, true);
-      assertTrue(contribution.isComplete());
-      assertTrue(contribution.getUncompressedValueSizeInBytes() > 0);
-      assertTrue(contribution.getForwardIndexAndDictionaryStorageSizeInBytes() > 0);
-      assertEquals(contribution.getColumnCompressionStats().get("value").getEncodingBreakdown().get(0)
-          .getChunkCompressionType(), ChunkCompressionType.LZ4);
+      assertThat(contribution.isComplete()).isTrue();
+      assertThat(contribution.getUncompressedValueSizeInBytes()).isPositive();
+      assertThat(contribution.getForwardIndexAndDictionaryStorageSizeInBytes()).isPositive();
+      assertThat(contribution.getColumnCompressionStats().get("value").getEncodingBreakdown().get(0)
+          .getChunkCompressionType())
+          .isEqualTo(ChunkCompressionType.LZ4);
     } finally {
       FileUtils.deleteQuietly(outputDir);
     }
@@ -137,13 +136,13 @@ public class SegmentCompressionStatsReaderTest {
     when(segmentMetadata.getColumnMetadataMap()).thenReturn(new TreeMap<>(Map.of("value", columnMetadata)));
 
     SegmentCompressionStatsContribution contribution = SegmentCompressionStatsReader.read(segmentMetadata, true);
-    assertTrue(contribution.isComplete());
-    assertEquals(contribution.getUncompressedValueSizeInBytes(), 80L);
-    assertEquals(contribution.getForwardIndexAndDictionaryStorageSizeInBytes(), 20L);
+    assertThat(contribution.isComplete()).isTrue();
+    assertThat(contribution.getUncompressedValueSizeInBytes()).isEqualTo(80L);
+    assertThat(contribution.getForwardIndexAndDictionaryStorageSizeInBytes()).isEqualTo(20L);
     ColumnCompressionStatsContribution.EncodingContribution encoding =
         contribution.getColumnCompressionStats().get("value").getEncodingBreakdown().get(0);
-    assertEquals(encoding.getEncoding(), FieldConfig.EncodingType.RAW);
-    assertNull(encoding.getChunkCompressionType());
+    assertThat(encoding.getEncoding()).isEqualTo(FieldConfig.EncodingType.RAW);
+    assertThat(encoding.getChunkCompressionType()).isNull();
   }
 
   @Test
@@ -181,16 +180,16 @@ public class SegmentCompressionStatsReaderTest {
 
       SegmentMetadata metadata = new SegmentMetadataImpl(new File(outputDir, segmentName));
       ColumnMetadata columnMetadata = metadata.getColumnMetadataFor("value");
-      assertEquals(columnMetadata.getRawForwardIndexUncompressedValueSizeInBytes(), 10L * Integer.BYTES);
-      assertNull(columnMetadata.getRawForwardIndexChunkCompressionType());
+      assertThat(columnMetadata.getRawForwardIndexUncompressedValueSizeInBytes()).isEqualTo(10L * Integer.BYTES);
+      assertThat(columnMetadata.getRawForwardIndexChunkCompressionType()).isNull();
 
       SegmentCompressionStatsContribution contribution = SegmentCompressionStatsReader.read(metadata, true);
-      assertTrue(contribution.isComplete());
-      assertEquals(contribution.getUncompressedValueSizeInBytes(), 10L * Integer.BYTES);
+      assertThat(contribution.isComplete()).isTrue();
+      assertThat(contribution.getUncompressedValueSizeInBytes()).isEqualTo(10L * Integer.BYTES);
       ColumnCompressionStatsContribution.EncodingContribution encoding =
           contribution.getColumnCompressionStats().get("value").getEncodingBreakdown().get(0);
-      assertEquals(encoding.getEncoding(), FieldConfig.EncodingType.RAW);
-      assertNull(encoding.getChunkCompressionType());
+      assertThat(encoding.getEncoding()).isEqualTo(FieldConfig.EncodingType.RAW);
+      assertThat(encoding.getChunkCompressionType()).isNull();
     } finally {
       FileUtils.deleteQuietly(outputDir);
     }
@@ -204,10 +203,10 @@ public class SegmentCompressionStatsReaderTest {
     ImmutableSegment segment = mock(ImmutableSegment.class);
     when(segment.getSegmentMetadata()).thenReturn(segmentMetadata);
 
-    WebApplicationException exception = Assert.expectThrows(WebApplicationException.class,
-        () -> TablesResource.addColumnContributions(
-            ServerCompressionStatsResponse.MAX_COLUMN_CONTRIBUTIONS_PER_RESPONSE, segment, null));
-    assertEquals(exception.getResponse().getStatus(), 413);
+    assertThatThrownBy(() -> TablesResource.addColumnContributions(
+        ServerCompressionStatsResponse.MAX_COLUMN_CONTRIBUTIONS_PER_RESPONSE, segment, null))
+        .isInstanceOfSatisfying(WebApplicationException.class,
+            e -> assertThat(e.getResponse().getStatus()).isEqualTo(413));
   }
 
   @Test
@@ -217,15 +216,15 @@ public class SegmentCompressionStatsReaderTest {
     when(segment.getSegmentMetadata()).thenReturn(metadata);
     when(segment.getPhysicalColumnNames()).thenReturn(Set.of("physical"));
 
-    assertEquals(TablesResource.addColumnContributions(0, segment, null), 1);
-    assertEquals(TablesResource.addColumnContributions(0, segment, Set.of("virtual")), 0);
-    assertEquals(TablesResource.addColumnContributions(0, segment, Set.of("physical", "virtual")), 1);
+    assertThat(TablesResource.addColumnContributions(0, segment, null)).isEqualTo(1);
+    assertThat(TablesResource.addColumnContributions(0, segment, Set.of("virtual"))).isEqualTo(0);
+    assertThat(TablesResource.addColumnContributions(0, segment, Set.of("physical", "virtual"))).isEqualTo(1);
   }
 
   private static void assertCompleteZeroByteStats(SegmentCompressionStatsContribution contribution) {
-    assertTrue(contribution.isComplete());
-    assertEquals(contribution.getUncompressedValueSizeInBytes(), 0L);
-    assertEquals(contribution.getForwardIndexAndDictionaryStorageSizeInBytes(), 0L);
-    assertNull(contribution.getColumnCompressionStats());
+    assertThat(contribution.isComplete()).isTrue();
+    assertThat(contribution.getUncompressedValueSizeInBytes()).isEqualTo(0L);
+    assertThat(contribution.getForwardIndexAndDictionaryStorageSizeInBytes()).isEqualTo(0L);
+    assertThat(contribution.getColumnCompressionStats()).isNull();
   }
 }

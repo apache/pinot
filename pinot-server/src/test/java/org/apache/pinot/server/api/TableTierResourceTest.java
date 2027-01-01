@@ -25,14 +25,14 @@ import org.apache.pinot.common.restlet.resources.TableTierInfo;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class TableTierResourceTest extends BaseResourceTest {
   @Test
   public void testTableNotFound() {
     Response response = _webTarget.path("tables/unknownTable/tiers").request().get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -40,7 +40,7 @@ public class TableTierResourceTest extends BaseResourceTest {
     Response response = _webTarget.path(String.format("segments/%s/unknownSegment/tiers", OFFLINE_TABLE_NAME))
         .request()
         .get(Response.class);
-    assertEquals(response.getStatus(), Response.Status.NOT_FOUND.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.NOT_FOUND.getStatusCode());
   }
 
   @Test
@@ -65,10 +65,10 @@ public class TableTierResourceTest extends BaseResourceTest {
 
   private void verifyTableTierInfo(String requestPath, String expectedTableName, ImmutableSegment segment) {
     TableTierInfo tableTierInfo = _webTarget.path(requestPath).request().get(TableTierInfo.class);
-    assertEquals(tableTierInfo.getTableName(), expectedTableName);
-    assertEquals(tableTierInfo.getSegmentTiers().size(), 1);
-    assertEquals(tableTierInfo.getSegmentTiers(),
-        nullableTierMap(segment.getSegmentName(), segment.getTier()));
+    assertThat(tableTierInfo.getTableName()).isEqualTo(expectedTableName);
+    assertThat(tableTierInfo.getSegmentTiers())
+        .hasSize(1)
+        .isEqualTo(nullableTierMap(segment.getSegmentName(), segment.getTier()));
   }
 
   private static Map<String, String> nullableTierMap(String segmentName, String tier) {

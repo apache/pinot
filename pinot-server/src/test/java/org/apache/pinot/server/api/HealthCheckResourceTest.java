@@ -22,63 +22,43 @@ import javax.ws.rs.core.Response;
 import org.apache.pinot.common.utils.ServiceStatus;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
 
 
 public class HealthCheckResourceTest extends BaseResourceTest {
 
   @Test
   public void checkHealthProbes() {
-    String healthPath = "/health";
-    String livenessPath = "/health/liveness";
-    String readinessPath = "/health/readiness";
-
     ServiceStatus.ServiceStatusCallback mockSuccessCallback = mock(ServiceStatus.ServiceStatusCallback.class);
     ServiceStatus.ServiceStatusCallback mockFailureCallback = mock(ServiceStatus.ServiceStatusCallback.class);
     when(mockSuccessCallback.getServiceStatus()).thenReturn(ServiceStatus.Status.GOOD);
     when(mockFailureCallback.getServiceStatus()).thenReturn(ServiceStatus.Status.BAD);
 
-    assertEquals(_webTarget.path(livenessPath).request().get(Response.class).getStatus(), 200);
-    assertEquals(
-        _webTarget.path(healthPath).queryParam("checkType", "liveness").request().get(Response.class).getStatus(), 200);
-    assertEquals(_webTarget.path(healthPath).request().get(Response.class).getStatus(), 503);
-    assertEquals(_webTarget.path(readinessPath).request().get(Response.class).getStatus(), 503);
-    assertEquals(
-        _webTarget.path(healthPath).queryParam("checkType", "readiness").request().get(Response.class).getStatus(),
-        503);
+    assertLivenessOkAndReadiness(503);
 
     ServiceStatus.setServiceStatusCallback(_instanceId, mockSuccessCallback);
-    assertEquals(_webTarget.path(livenessPath).request().get(Response.class).getStatus(), 200);
-    assertEquals(
-        _webTarget.path(healthPath).queryParam("checkType", "liveness").request().get(Response.class).getStatus(), 200);
-    assertEquals(_webTarget.path(healthPath).request().get(Response.class).getStatus(), 200);
-    assertEquals(_webTarget.path(readinessPath).request().get(Response.class).getStatus(), 200);
-    assertEquals(
-        _webTarget.path(healthPath).queryParam("checkType", "readiness").request().get(Response.class).getStatus(),
-        200);
+    assertLivenessOkAndReadiness(200);
 
     ServiceStatus.setServiceStatusCallback(_instanceId, mockFailureCallback);
-    assertEquals(_webTarget.path(livenessPath).request().get(Response.class).getStatus(), 200);
-    assertEquals(
-        _webTarget.path(healthPath).queryParam("checkType", "liveness").request().get(Response.class).getStatus(), 200);
-    assertEquals(_webTarget.path(healthPath).request().get(Response.class).getStatus(), 503);
-    assertEquals(_webTarget.path(readinessPath).request().get(Response.class).getStatus(), 503);
-    assertEquals(
-        _webTarget.path(healthPath).queryParam("checkType", "readiness").request().get(Response.class).getStatus(),
-        503);
+    assertLivenessOkAndReadiness(503);
 
     // Start shutting down the HTTP server, only liveness check should go through
     ServiceStatus.setServiceStatusCallback(_instanceId, mockSuccessCallback);
     _adminApiApplication.startShuttingDown();
-    assertEquals(_webTarget.path(livenessPath).request().get(Response.class).getStatus(), 200);
-    assertEquals(
-        _webTarget.path(healthPath).queryParam("checkType", "liveness").request().get(Response.class).getStatus(), 200);
-    assertEquals(_webTarget.path(healthPath).request().get(Response.class).getStatus(), 503);
-    assertEquals(_webTarget.path(readinessPath).request().get(Response.class).getStatus(), 503);
-    assertEquals(
-        _webTarget.path(healthPath).queryParam("checkType", "readiness").request().get(Response.class).getStatus(),
-        503);
+    assertLivenessOkAndReadiness(503);
+  }
+
+  private void assertLivenessOkAndReadiness(int expectedReadinessStatus) {
+    assertThat(_webTarget.path("/health/liveness").request().get(Response.class).getStatus()).isEqualTo(200);
+    assertThat(_webTarget.path("/health").queryParam("checkType", "liveness").request().get(Response.class).getStatus())
+        .isEqualTo(200);
+    assertThat(_webTarget.path("/health").request().get(Response.class).getStatus()).isEqualTo(expectedReadinessStatus);
+    assertThat(_webTarget.path("/health/readiness").request().get(Response.class).getStatus())
+        .isEqualTo(expectedReadinessStatus);
+    assertThat(
+        _webTarget.path("/health").queryParam("checkType", "readiness").request().get(Response.class).getStatus())
+        .isEqualTo(expectedReadinessStatus);
   }
 }

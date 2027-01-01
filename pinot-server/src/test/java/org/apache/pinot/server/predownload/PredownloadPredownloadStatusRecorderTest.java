@@ -28,11 +28,9 @@ import org.testng.annotations.Test;
 import static org.apache.pinot.server.predownload.PredownloadTestUtil.CLUSTER_NAME;
 import static org.apache.pinot.server.predownload.PredownloadTestUtil.INSTANCE_ID;
 import static org.apache.pinot.server.predownload.PredownloadTestUtil.SEGMENT_NAME;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.fail;
 
 
 public class PredownloadPredownloadStatusRecorderTest {
@@ -80,94 +78,44 @@ public class PredownloadPredownloadStatusRecorderTest {
   }
 
   private void trySucceed(File testFolder) {
-    try {
-      PredownloadStatusRecorder.predownloadComplete(PredownloadCompletionReason.NO_SEGMENT_TO_PREDOWNLOAD, CLUSTER_NAME,
-          INSTANCE_ID,
-          SEGMENT_NAME);
-      fail("No exception indicates we never called System.exit");
-    } catch (ExitException e) {
-      assertNotNull(e);
-      File[] listFiles = testFolder.listFiles();
-      assertEquals(listFiles.length, 1);
-      assertTrue(listFiles[0].isFile());
-      assertTrue(listFiles[0].getName().startsWith("SUCCESS"));
-    } catch (Exception e) {
-      throw new RuntimeException(e);
-    }
+    assertExits(PredownloadCompletionReason.NO_SEGMENT_TO_PREDOWNLOAD);
+    assertStatusFiles(testFolder, 1, "SUCCESS");
 
-    try {
-      PredownloadStatusRecorder.predownloadComplete(PredownloadCompletionReason.ALL_SEGMENTS_DOWNLOADED, CLUSTER_NAME,
-          INSTANCE_ID,
-          SEGMENT_NAME);
-      fail("No exception indicates we never called System.exit");
-    } catch (ExitException e) {
-      assertNotNull(e);
-      File[] listFiles = testFolder.listFiles();
-      assertEquals(listFiles.length, 1);
-      assertTrue(listFiles[0].isFile());
-      assertTrue(listFiles[0].getName().startsWith("SUCCESS"));
-    }
+    assertExits(PredownloadCompletionReason.ALL_SEGMENTS_DOWNLOADED);
+    assertStatusFiles(testFolder, 1, "SUCCESS");
   }
 
   private void tryRetriableFailure(File testFolder)
       throws InterruptedException {
-    try {
-      PredownloadStatusRecorder.predownloadComplete(PredownloadCompletionReason.CANNOT_CONNECT_TO_DEEPSTORE,
-          CLUSTER_NAME,
-          INSTANCE_ID, SEGMENT_NAME);
-      fail("No exception indicates we never called System.exit");
-    } catch (ExitException e) {
-      assertNotNull(e);
-      File[] listFiles = testFolder.listFiles();
-      assertEquals(listFiles.length, 1);
-      assertTrue(listFiles[0].isFile());
-      assertTrue(listFiles[0].getName().startsWith("FAILURE"));
-      // rename to ensure the second test case won't create a file with exact same name
-      listFiles[0].renameTo(new File(testFolder, "FAILURE_12345"));
-    }
+    assertExits(PredownloadCompletionReason.CANNOT_CONNECT_TO_DEEPSTORE);
+    assertStatusFiles(testFolder, 1, "FAILURE");
+    // rename to ensure the second test case won't create a file with exact same name
+    testFolder.listFiles()[0].renameTo(new File(testFolder, "FAILURE_12345"));
 
-    try {
-      PredownloadStatusRecorder.predownloadComplete(PredownloadCompletionReason.SOME_SEGMENTS_DOWNLOAD_FAILED,
-          CLUSTER_NAME,
-          INSTANCE_ID, SEGMENT_NAME);
-      fail("No exception indicates we never called System.exit");
-    } catch (ExitException e) {
-      assertNotNull(e);
-      File[] listFiles = testFolder.listFiles();
-      assertEquals(listFiles.length, 2);
-      assertTrue(listFiles[0].isFile());
-      assertTrue(listFiles[0].getName().startsWith("FAILURE"));
-      assertTrue(listFiles[1].isFile());
-      assertTrue(listFiles[1].getName().startsWith("FAILURE"));
-    }
+    assertExits(PredownloadCompletionReason.SOME_SEGMENTS_DOWNLOAD_FAILED);
+    assertStatusFiles(testFolder, 2, "FAILURE");
   }
 
   private void tryNonRetriableFailure(File testFolder) {
-    try {
-      PredownloadStatusRecorder.predownloadComplete(PredownloadCompletionReason.INSTANCE_NON_EXISTENT, CLUSTER_NAME,
-          INSTANCE_ID,
-          SEGMENT_NAME);
-      fail("No exception indicates we never called System.exit");
-    } catch (ExitException e) {
-      assertNotNull(e);
-      File[] listFiles = testFolder.listFiles();
-      assertEquals(listFiles.length, 1);
-      assertTrue(listFiles[0].isFile());
-      assertTrue(listFiles[0].getName().startsWith("NONRETRIABLEFAILURE"));
-    }
+    assertExits(PredownloadCompletionReason.INSTANCE_NON_EXISTENT);
+    assertStatusFiles(testFolder, 1, "NONRETRIABLEFAILURE");
 
-    try {
-      PredownloadStatusRecorder.predownloadComplete(PredownloadCompletionReason.INSTANCE_NOT_ALIVE, CLUSTER_NAME,
-          INSTANCE_ID,
-          SEGMENT_NAME);
-      fail("No exception indicates we never called System.exit");
-    } catch (ExitException e) {
-      assertNotNull(e);
-      File[] listFiles = testFolder.listFiles();
-      assertEquals(listFiles.length, 1);
-      assertTrue(listFiles[0].isFile());
-      assertTrue(listFiles[0].getName().startsWith("NONRETRIABLEFAILURE"));
-    }
+    assertExits(PredownloadCompletionReason.INSTANCE_NOT_ALIVE);
+    assertStatusFiles(testFolder, 1, "NONRETRIABLEFAILURE");
+  }
+
+  private static void assertExits(PredownloadCompletionReason reason) {
+    assertThatThrownBy(
+        () -> PredownloadStatusRecorder.predownloadComplete(reason, CLUSTER_NAME, INSTANCE_ID, SEGMENT_NAME),
+        "%s must call System.exit", reason)
+        .isInstanceOf(ExitException.class);
+  }
+
+  private static void assertStatusFiles(File testFolder, int expectedCount, String expectedPrefix) {
+    assertThat(testFolder.listFiles()).hasSize(expectedCount).allSatisfy(file -> {
+      assertThat(file).isFile();
+      assertThat(file.getName()).startsWith(expectedPrefix);
+    });
   }
 }
 

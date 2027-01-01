@@ -28,8 +28,9 @@ import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.NetUtils;
 import org.apache.pinot.spi.utils.Obfuscator;
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Unit test for [org.apache.pinot.server.api.resources.PinotServerAppConfigs] class.
@@ -52,7 +53,7 @@ public class PinotServerAppConfigsTest extends BaseResourceTest {
     PinotAppConfigs expected = new PinotAppConfigs(expectedServerConf);
 
     Response response = _webTarget.path("/appconfigs").request().get(Response.class);
-    Assert.assertEquals(response.getStatus(), Response.Status.OK.getStatusCode());
+    assertThat(response.getStatus()).isEqualTo(Response.Status.OK.getStatusCode());
     String configsJson = response.readEntity(String.class);
     PinotAppConfigs actual = JsonUtils.stringToObject(configsJson, PinotAppConfigs.class);
 
@@ -61,16 +62,16 @@ public class PinotServerAppConfigsTest extends BaseResourceTest {
     PinotAppConfigs.SystemConfig actualSystemConfig = actual.getSystemConfig();
     PinotAppConfigs.SystemConfig expectedSystemConfig = expected.getSystemConfig();
 
-    Assert.assertEquals(actualSystemConfig.getName(), expectedSystemConfig.getName());
-    Assert.assertEquals(actualSystemConfig.getVersion(), expectedSystemConfig.getVersion());
-    Assert.assertEquals(actualSystemConfig.getAvailableProcessors(), expectedSystemConfig.getAvailableProcessors());
-    Assert.assertEquals(actualSystemConfig.getTotalPhysicalMemory(), expectedSystemConfig.getTotalPhysicalMemory());
-    Assert.assertEquals(actualSystemConfig.getTotalSwapSpace(), expectedSystemConfig.getTotalSwapSpace());
+    assertThat(actualSystemConfig.getName()).isEqualTo(expectedSystemConfig.getName());
+    assertThat(actualSystemConfig.getVersion()).isEqualTo(expectedSystemConfig.getVersion());
+    assertThat(actualSystemConfig.getAvailableProcessors()).isEqualTo(expectedSystemConfig.getAvailableProcessors());
+    assertThat(actualSystemConfig.getTotalPhysicalMemory()).isEqualTo(expectedSystemConfig.getTotalPhysicalMemory());
+    assertThat(actualSystemConfig.getTotalSwapSpace()).isEqualTo(expectedSystemConfig.getTotalSwapSpace());
 
     // tests Equals on obfuscated expected and actual
     String obfuscatedExpectedJson = Obfuscator.DEFAULT.toJsonString(expected);
     PinotAppConfigs obfuscatedExpected = JsonUtils.stringToObject(obfuscatedExpectedJson, PinotAppConfigs.class);
-    Assert.assertEquals(actual.getJvmConfig(), obfuscatedExpected.getJvmConfig());
-    Assert.assertEquals(actual.getPinotConfig(), obfuscatedExpected.getPinotConfig());
+    assertThat(actual.getJvmConfig()).isEqualTo(obfuscatedExpected.getJvmConfig());
+    assertThat(actual.getPinotConfig()).isEqualTo(obfuscatedExpected.getPinotConfig());
   }
 }

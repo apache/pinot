@@ -28,9 +28,7 @@ import static org.apache.pinot.spi.utils.CommonConstants.Server.CONFIG_OF_INSTAN
 import static org.apache.pinot.spi.utils.CommonConstants.Server.CONFIG_OF_INSTANCE_ID;
 import static org.apache.pinot.spi.utils.CommonConstants.Server.INSTANCE_DATA_MANAGER_CONFIG_PREFIX;
 import static org.apache.pinot.spi.utils.CommonConstants.Server.INSTANCE_ID;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class HelixInstanceDataManagerConfigTest {
@@ -39,12 +37,14 @@ public class HelixInstanceDataManagerConfigTest {
   public void testInstanceDataDirFailOnMissingConfig()
       throws ConfigurationException {
     PinotConfiguration serverConfig = new PinotConfiguration(Map.of(CONFIG_OF_INSTANCE_ID, "testInstance"));
-    assertFalse(new HelixInstanceDataManagerConfig(serverConfig.subset(INSTANCE_DATA_MANAGER_CONFIG_PREFIX))
-        .shouldFailOnMissingInstanceDataDir());
+    assertThat(new HelixInstanceDataManagerConfig(serverConfig.subset(INSTANCE_DATA_MANAGER_CONFIG_PREFIX))
+        .shouldFailOnMissingInstanceDataDir())
+        .isFalse();
 
     serverConfig.setProperty(CONFIG_OF_INSTANCE_DATA_DIR_FAIL_ON_MISSING, "true");
-    assertTrue(new HelixInstanceDataManagerConfig(serverConfig.subset(INSTANCE_DATA_MANAGER_CONFIG_PREFIX))
-        .shouldFailOnMissingInstanceDataDir());
+    assertThat(new HelixInstanceDataManagerConfig(serverConfig.subset(INSTANCE_DATA_MANAGER_CONFIG_PREFIX))
+        .shouldFailOnMissingInstanceDataDir())
+        .isTrue();
   }
 
   @Test
@@ -62,18 +62,11 @@ public class HelixInstanceDataManagerConfigTest {
     HelixInstanceDataManagerConfig config = new HelixInstanceDataManagerConfig(pinotConfiguration);
 
     Map<String, Map<String, String>> tierConfigs = config.getTierConfigs();
-    assertEquals(tierConfigs.size(), 2, "Should have exactly two tier configs");
+    assertThat(tierConfigs).hasSize(2);
 
-    Map<String, String> tier1Config = tierConfigs.get("tier1");
-    assertEquals(tier1Config.get("storage"), "local");
-    assertEquals(tier1Config.get("compression"), "gzip");
-    assertEquals(tier1Config.size(), 2, "tier1 should have 2 properties");
-
-    Map<String, String> tier2Config = tierConfigs.get("tier2");
-    assertEquals(tier2Config.get("storage"), "remote");
-    assertEquals(tier2Config.get("compression"), "lz4");
-    assertEquals(tier2Config.get("client"), "s3");
-    assertEquals(tier2Config.size(), 3, "tier2 should have 3 properties");
+    assertThat(tierConfigs.get("tier1")).isEqualTo(Map.of("storage", "local", "compression", "gzip"));
+    assertThat(tierConfigs.get("tier2"))
+        .isEqualTo(Map.of("storage", "remote", "compression", "lz4", "client", "s3"));
   }
 
   @Test
@@ -91,8 +84,9 @@ public class HelixInstanceDataManagerConfigTest {
     Map<String, Map<String, String>> tierConfigs = config.getTierConfigs();
     // tier will get the default value
     Map<String, String> tier1Config = tierConfigs.get("tier1");
-    assertEquals(tier1Config.get("storage"), "s3");
-    assertEquals(tier1Config.get("compression"), "gzip");
+    assertThat(tier1Config)
+        .containsEntry("storage", "s3")
+        .containsEntry("compression", "gzip");
   }
 
   @Test
@@ -114,19 +108,17 @@ public class HelixInstanceDataManagerConfigTest {
     HelixInstanceDataManagerConfig config = new HelixInstanceDataManagerConfig(pinotConfiguration);
 
     Map<String, Map<String, String>> tierConfigs = config.getTierConfigs();
-    assertEquals(tierConfigs.size(), 2, "Should have exactly two tier configs");
+    assertThat(tierConfigs).hasSize(2);
 
     // hotTier should have all default configs
-    Map<String, String> hotTierConfig = tierConfigs.get("hotTier");
-    assertEquals(hotTierConfig.get("storage"), "s3");
-    assertEquals(hotTierConfig.get("compression"), "gzip");
-    assertEquals(hotTierConfig.size(), 2, "hotTier should have 2 default properties");
+    assertThat(tierConfigs.get("hotTier")).isEqualTo(Map.of("storage", "s3", "compression", "gzip"));
 
     // coldTier should have defaults + overrides + additional properties
     Map<String, String> coldTierConfig = tierConfigs.get("coldTier");
-    assertEquals(coldTierConfig.get("storage"), "s3"); // from default
-    assertEquals(coldTierConfig.get("compression"), "lz4"); // overridden
-    assertEquals(coldTierConfig.get("tag"), "remote"); // additional
-    assertEquals(coldTierConfig.size(), 3, "coldTier should have 3 properties");
+    assertThat(coldTierConfig)
+        .containsEntry("storage", "s3") // from default
+        .containsEntry("compression", "lz4") // overridden
+        .containsEntry("tag", "remote") // additional
+        .hasSize(3);
   }
 }
