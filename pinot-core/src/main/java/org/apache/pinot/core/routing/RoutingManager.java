@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.core.routing;
 
+import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -133,6 +134,14 @@ public interface RoutingManager {
   @Nullable
   default Set<String> getPrunedSegments(BrokerRequest brokerRequest) {
     return Set.of();
+  }
+
+  /// Returns the number of segments that the given segment names stand for. Each name is one segment, unless the
+  /// implementation routes several segments under one name.
+  ///
+  /// @param tableName the name of the table with the segments, with or without type.
+  default int getNumSegments(String tableName, Collection<String> segmentNames) {
+    return segmentNames.size();
   }
 
   /// Validate routing exist for a table

@@ -20,6 +20,7 @@ package org.apache.pinot.broker.routing.manager;
 
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -293,6 +294,27 @@ public class BrokerRoutingManagerTest {
     assertEquals(routingTable.getUnavailableSegments(), List.of("alreadyUnavailable", "required"));
     assertEquals(selectionResult.getUnavailableSegments(), List.of("alreadyUnavailable"));
     verify(_brokerMetrics).addMeteredTableValue(TEST_TABLE, BrokerMeter.SERVER_MISSING_FOR_ROUTING, 1L);
+  }
+
+  /// A name that stands for several segments counts as all of them when it is pruned or its server is missing.
+  @Test
+  public void testPrunedAndMissingSegmentsAreCountedWithGetNumSegments()
+      throws Exception {
+    _routingManager = new BrokerRoutingManager(_brokerMetrics, _serverRoutingStatsManager, new PinotConfiguration()) {
+      @Override
+      public int getNumSegments(String tableName, Collection<String> segmentNames) {
+        return segmentNames.stream().mapToInt(name -> name.startsWith("multi") ? 10 : 1).sum();
+      }
+    };
+    _routingManager.init(_helixManager);
+    InstanceSelector instanceSelector = mock(InstanceSelector.class);
+    when(instanceSelector.select(any(), any(), anyLong())).thenReturn(new InstanceSelector.SelectionResult(
+        Map.of("Server_missing_8000", segmentsToQuery(List.of("multi2", "seg2"), List.of())), List.of(), 0));
+    putRoutingEntry(TEST_TABLE, createRoutingEntry(TEST_TABLE, selectorOf("multi1", "multi2", "seg1", "seg2"),
+        List.of(prunerDropping("multi1", "seg1")), instanceSelector));
+
+    assertEquals(_routingManager.getRoutingTable(brokerRequest(TEST_TABLE), 0).getNumPrunedSegments(), 11);
+    verify(_brokerMetrics).addMeteredTableValue(TEST_TABLE, BrokerMeter.SERVER_MISSING_FOR_ROUTING, 11L);
   }
 
   @Test

@@ -23,6 +23,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -42,6 +43,7 @@ import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 import org.apache.commons.collections4.CollectionUtils;
@@ -1376,7 +1378,8 @@ public abstract class BaseBrokerRoutingManager
     }
     String samplerName = extractSamplerName(brokerRequest);
     InstanceSelector.SelectionResult selectionResult =
-        routingEntry.calculateRouting(brokerRequest, requestId, samplerName);
+        routingEntry.calculateRouting(brokerRequest, requestId, samplerName,
+            segments -> getNumSegments(tableNameWithType, segments));
     List<String> unavailableSegments = selectionResult.getUnavailableSegments();
     List<String> unavailableSegmentsWithMissingServers = null;
     Map<String, SegmentsToQuery> instanceToSegmentsMap = selectionResult.getInstanceToSegmentsMap();
@@ -1384,9 +1387,8 @@ public abstract class BaseBrokerRoutingManager
         Maps.newHashMapWithExpectedSize(instanceToSegmentsMap.size());
     for (Map.Entry<String, SegmentsToQuery> entry : instanceToSegmentsMap.entrySet()) {
       SegmentsToQuery segmentsToQuery = entry.getValue();
-      int numSegments = segmentsToQuery.getSegments().size();
       // Query optional segments only on servers with required segments.
-      if (numSegments == 0) {
+      if (segmentsToQuery.getSegments().isEmpty()) {
         continue;
       }
       // The server instance is looked up per query because an instance config change replaces it.
@@ -1394,7 +1396,8 @@ public abstract class BaseBrokerRoutingManager
       if (serverInstance != null) {
         serverInstanceToSegmentsMap.put(serverInstance, segmentsToQuery);
       } else {
-        _brokerMetrics.addMeteredTableValue(tableNameWithType, BrokerMeter.SERVER_MISSING_FOR_ROUTING, numSegments);
+        _brokerMetrics.addMeteredTableValue(tableNameWithType, BrokerMeter.SERVER_MISSING_FOR_ROUTING,
+            getNumSegments(tableNameWithType, segmentsToQuery.getSegments()));
         if (reportMissingServerSegments) {
           if (unavailableSegmentsWithMissingServers == null) {
             unavailableSegmentsWithMissingServers = new ArrayList<>(unavailableSegments);
@@ -1738,12 +1741,14 @@ public abstract class BaseBrokerRoutingManager
     }
 
     InstanceSelector.SelectionResult calculateRouting(BrokerRequest brokerRequest, long requestId,
-        @Nullable String samplerName) {
+        @Nullable String samplerName, ToIntFunction<Collection<String>> segmentCounter) {
       SamplerInfo samplerInfo = getSamplerInfo(samplerName);
       InstanceSelector instanceSelector = samplerInfo != null ? samplerInfo._instanceSelector : _instanceSelector;
       SelectedSegments selectedSegments = selectThenPrune(brokerRequest, samplerInfo);
       Set<String> survivingSegments = selectedSegments._surviving;
-      int numPrunedSegments = selectedSegments.getNumPruned();
+      int numPrunedSegments = selectedSegments.getNumPruned() > 0
+          ? segmentCounter.applyAsInt(selectedSegments._selected) - segmentCounter.applyAsInt(survivingSegments)
+          : 0;
       if (!survivingSegments.isEmpty()) {
         InstanceSelector.SelectionResult selectionResult =
             instanceSelector.select(brokerRequest, survivingSegments, requestId);
