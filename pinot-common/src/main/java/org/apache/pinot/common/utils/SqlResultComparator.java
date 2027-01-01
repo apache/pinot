@@ -65,13 +65,8 @@ public class SqlResultComparator {
   private static final String FIELD_EXCEPTIONS = "exceptions";
   private static final String FIELD_NUM_SERVERS_QUERIED = "numServersQueried";
   private static final String FIELD_NUM_SERVERS_RESPONDED = "numServersResponded";
-  private static final String FIELD_NUM_SEGMENTS_QUERIED = "numSegmentsQueried";
-  private static final String FIELD_NUM_SEGMENTS_PROCESSED = "numSegmentsProcessed";
-  private static final String FIELD_NUM_SEGMENTS_MATCHED = "numSegmentsMatched";
   private static final String FIELD_NUM_CONSUMING_SEGMENTS_QUERIED = "numConsumingSegmentsQueried";
   private static final String FIELD_NUM_ENTRIES_SCANNED_IN_FILTER = "numEntriesScannedInFilter";
-  private static final String FIELD_NUM_ENTRIES_SCANNED_POST_FILTER = "numEntriesScannedPostFilter";
-  private static final String FIELD_NUM_GROUPS_LIMIT_REACHED = "numGroupsLimitReached";
   private static final String FIELD_MULTI_STAGE_STATS = "stageStats";
   private static final String FIELD_MULTI_STAGE_STATS_TYPE = "type";
   private static final String FIELD_MULTI_STAGE_STATS_CHILDREN = "children";
@@ -348,17 +343,6 @@ public class SqlResultComparator {
     return areNumServersQueriedEqual(actual, expected) && areNumServersRespondedEqual(actual, expected);
   }
 
-  private static boolean areNumGroupsLimitReachedEqual(JsonNode actual, JsonNode expected) {
-    boolean actualNumGroupsLimitReached = actual.get(FIELD_NUM_GROUPS_LIMIT_REACHED).asBoolean();
-    boolean expectedNumGroupsLimitReached = expected.get(FIELD_NUM_GROUPS_LIMIT_REACHED).asBoolean();
-    if (actualNumGroupsLimitReached != expectedNumGroupsLimitReached) {
-      LOGGER.error("The numGroupsLimitReached don't match! Actual: {}, Expected: {}", actualNumGroupsLimitReached,
-          expectedNumGroupsLimitReached);
-      return false;
-    }
-    return true;
-  }
-
   private static boolean isNumConsumingSegmentsQueriedPresent(JsonNode expected) {
     return expected.get(FIELD_NUM_CONSUMING_SEGMENTS_QUERIED) != null;
   }
@@ -369,39 +353,6 @@ public class SqlResultComparator {
     if (actualNumConsumingSegmentsQueried != expectedNumConsumingSegmentsQueried) {
       LOGGER.error("The numConsumingSegmentsQueried don't match! Actual: {}, Expected: {}",
           actualNumConsumingSegmentsQueried, expectedNumConsumingSegmentsQueried);
-      return false;
-    }
-    return true;
-  }
-
-  private static boolean areNumSegmentsProcessedEqual(JsonNode actual, JsonNode expected) {
-    long actualNumSegmentsProcessed = actual.get(FIELD_NUM_SEGMENTS_PROCESSED).asLong();
-    long expectedNumSegmentsProcessed = expected.get(FIELD_NUM_SEGMENTS_PROCESSED).asLong();
-    if (actualNumSegmentsProcessed != expectedNumSegmentsProcessed) {
-      LOGGER.error("The numSegmentsProcessed don't match! Actual: {}, Expected: {}", actualNumSegmentsProcessed,
-          expectedNumSegmentsProcessed);
-      return false;
-    }
-    return true;
-  }
-
-  private static boolean areNumSegmentsQueriedEqual(JsonNode actual, JsonNode expected) {
-    long actualNumSegmentsQueried = actual.get(FIELD_NUM_SEGMENTS_QUERIED).asLong();
-    long expectedNumSegmentsQueried = expected.get(FIELD_NUM_SEGMENTS_QUERIED).asLong();
-    if (actualNumSegmentsQueried != expectedNumSegmentsQueried) {
-      LOGGER.error("The numSegmentsQueried don't match! Actual: {}, Expected: {}", actualNumSegmentsQueried,
-          expectedNumSegmentsQueried);
-      return false;
-    }
-    return true;
-  }
-
-  private static boolean areNumSegmentsMatchedEqual(JsonNode actual, JsonNode expected) {
-    long actualNumSegmentsMatched = actual.get(FIELD_NUM_SEGMENTS_MATCHED).asLong();
-    long expectedNumSegmentsMatched = expected.get(FIELD_NUM_SEGMENTS_MATCHED).asLong();
-    if (actualNumSegmentsMatched != expectedNumSegmentsMatched) {
-      LOGGER.error("The numSegmentsMatched don't match! Actual: {}, Expected: {}", actualNumSegmentsMatched,
-          expectedNumSegmentsMatched);
       return false;
     }
     return true;
@@ -440,17 +391,6 @@ public class SqlResultComparator {
       LOGGER
           .error("The numEntriesScannedInFilter is worse. Actual: {}, Expected: {}", actualNumEntriesScannedInFilter,
               expectedNumEntriesScannedInFilter);
-      return false;
-    }
-    return true;
-  }
-
-  private static boolean isNumEntriesScannedPostFilterBetter(JsonNode actual, JsonNode expected) {
-    long actualNumEntriesScannedPostFilter = actual.get(FIELD_NUM_ENTRIES_SCANNED_POST_FILTER).asLong();
-    long expectedNumEntriesScannedPostFilter = expected.get(FIELD_NUM_ENTRIES_SCANNED_POST_FILTER).asLong();
-    if (actualNumEntriesScannedPostFilter > expectedNumEntriesScannedPostFilter) {
-      LOGGER.error("The numEntriesScannedPostFilter is worse. Actual: {}, Expected: {}",
-          actualNumEntriesScannedPostFilter, expectedNumEntriesScannedPostFilter);
       return false;
     }
     return true;

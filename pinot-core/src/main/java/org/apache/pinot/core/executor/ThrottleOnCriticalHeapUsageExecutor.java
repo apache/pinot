@@ -248,31 +248,6 @@ public class ThrottleOnCriticalHeapUsageExecutor extends DecoratorExecutorServic
     return queuedTask.get(timeoutMs, TimeUnit.MILLISECONDS);
   }
 
-  /// Queue a runnable task and wait for its execution
-  private void queueRunnableTask(Runnable task, long timeoutMs) {
-    QueuedRunnableTask queuedTask = new QueuedRunnableTask(task, timeoutMs);
-
-    if (_maxQueueSize > 0 && !_taskQueue.offer(queuedTask)) {
-      // Queue is full
-      throw QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.asException(
-          "Task queue is full (size: " + _maxQueueSize + ") due to high heap usage.");
-    }
-
-    _serverMetrics.addMeteredGlobalValue(ServerMeter.THROTTLE_EXECUTOR_QUEUED_TASKS, 1);
-    LOGGER.debug("Queued runnable task, queue size: {}", _taskQueue.size());
-
-    try {
-      // Wait for the task to complete or timeout
-      queuedTask.get(timeoutMs, TimeUnit.MILLISECONDS);
-    } catch (Exception e) {
-      if (e.getCause() instanceof RuntimeException) {
-        throw (RuntimeException) e.getCause();
-      } else {
-        throw new RuntimeException("Error executing queued task", e);
-      }
-    }
-  }
-
   /// Enqueue a runnable task without waiting for its completion. Used when queuing at submission time.
   private void enqueueRunnableTask(Runnable task, long timeoutMs) {
     QueuedRunnableTask queuedTask = new QueuedRunnableTask(task, timeoutMs);

@@ -408,22 +408,6 @@ public class MemoryEstimator {
     return segmentZKMetadata;
   }
 
-  /// Given the memory required by a completed segment, this method calculates the total memory required by completed
-  /// segments at a time for a partition.
-  /// This calculation takes into account the number of hours the completed segments need to be retained (configured
-  /// retention - numHoursToConsume)
-  /// It also takes into account that a new segment will be created every numHoursToConsume hours, and so we might
-  /// need to keep multiple completed segments in memory at a time
-  /// @param completedSegmentSizeBytes
-  /// @param numHoursToConsume
-  /// @return
-  private long calculateMemoryForCompletedSegmentsPerPartition(long completedSegmentSizeBytes, int numHoursToConsume,
-      int retentionHours) {
-
-    int numSegmentsInMemory = (retentionHours + numHoursToConsume - 1) / numHoursToConsume;
-    return completedSegmentSizeBytes * (numSegmentsInMemory - 1);
-  }
-
   public String[][] getActiveMemoryPerHost() {
     return _activeMemoryPerHost;
   }

@@ -20,7 +20,6 @@ package org.apache.pinot.integration.tests;
 
 import java.io.File;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -39,7 +38,6 @@ import org.apache.pinot.spi.config.table.TableTaskConfig;
 import org.apache.pinot.spi.config.table.UpsertConfig;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
-import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.Enablement;
 import org.apache.pinot.util.TestUtils;
 import org.testng.annotations.AfterClass;
@@ -288,31 +286,6 @@ public class UpsertCompactMergeTaskIntegrationTest extends BaseClusterIntegratio
     return taskConfigs;
   }
 
-  private void waitForSegmentsToBeCompletedAndPersisted() {
-    TestUtils.waitForCondition(input -> {
-      try {
-        List<SegmentZKMetadata> segments = _pinotHelixResourceManager.getSegmentsZKMetadata(REALTIME_TABLE_NAME);
-        if (segments.isEmpty()) {
-          return false;
-        }
-
-        // Check that we have at least some completed segments (Status.DONE)
-        int completedSegments = 0;
-        for (SegmentZKMetadata segment : segments) {
-          // Check if segment is completed (Status.DONE means it's been persisted to deep storage)
-          if (segment.getStatus() == CommonConstants.Segment.Realtime.Status.DONE) {
-            completedSegments++;
-          }
-        }
-
-        // We need at least 2 completed segments to be eligible for merge
-        return completedSegments >= 2;
-      } catch (Exception e) {
-        return false;
-      }
-    }, TIMEOUT_MS, "Failed to wait for segments to be completed and persisted");
-  }
-
   private void waitForTaskToComplete() {
     TestUtils.waitForCondition(input -> {
       // Check task state
@@ -391,65 +364,6 @@ public class UpsertCompactMergeTaskIntegrationTest extends BaseClusterIntegratio
     assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(SCHEMA_NAME), UpsertDedupTestFixtures.GAME_SCORES_WINNERS);
     waitForClusterStateSettled(REALTIME_TABLE_NAME, 600_000L);
     assertRows(UpsertDedupTestFixtures.gameScoresRowsQuery(SCHEMA_NAME), UpsertDedupTestFixtures.GAME_SCORES_WINNERS);
-  }
-
-  private void verifyPartitionHandling() {
-    List<SegmentZKMetadata> segments = _pinotHelixResourceManager.getSegmentsZKMetadata(REALTIME_TABLE_NAME);
-
-    // Verify segments from different partitions were handled correctly
-    Map<Integer, List<String>> partitionSegmentMap = new HashMap<>();
-    for (SegmentZKMetadata segment : segments) {
-      Integer partitionId = extractPartitionId(segment.getSegmentName());
-      if (partitionId != null) {
-        partitionSegmentMap.computeIfAbsent(partitionId, k -> new ArrayList<>()).add(segment.getSegmentName());
-      }
-    }
-
-    // Each partition should have been handled separately
-    assertTrue(partitionSegmentMap.size() > 1, "Should have segments from multiple partitions");
-
-    // Verify that segments in each partition have proper metadata
-    for (Map.Entry<Integer, List<String>> entry : partitionSegmentMap.entrySet()) {
-      assertFalse(entry.getValue().isEmpty(), "Partition " + entry.getKey() + " should have segments");
-      for (String segmentName : entry.getValue()) {
-        assertTrue(segmentName.contains("__"), "Segment should be in realtime format");
-      }
-    }
-  }
-
-  private void verifySegmentSelection(Map<String, String> taskConfigs) {
-    // Verify that segment selection respected the configuration
-    List<SegmentZKMetadata> segments = _pinotHelixResourceManager.getSegmentsZKMetadata(REALTIME_TABLE_NAME);
-
-    // Check custom metadata for merged segments
-    for (SegmentZKMetadata segment : segments) {
-      if (segment.getSegmentName().contains(MERGED_SEGMENT_NAME_PREFIX)) {
-        Map<String, String> customMap = segment.getCustomMap();
-        if (customMap != null) {
-          String mergedSegments = customMap.get(MinionConstants.UpsertCompactMergeTask.TASK_TYPE
-              + MinionConstants.UpsertCompactMergeTask.MERGED_SEGMENTS_ZK_SUFFIX);
-          if (mergedSegments != null) {
-            String[] mergedSegmentNames = mergedSegments.split(",");
-            int maxSegmentsPerTask = Integer.parseInt(
-                taskConfigs.get(MinionConstants.UpsertCompactMergeTask.MAX_NUM_SEGMENTS_PER_TASK_KEY));
-            assertTrue(mergedSegmentNames.length <= maxSegmentsPerTask,
-                "Number of merged segments should not exceed configured limit");
-          }
-        }
-      }
-    }
-  }
-
-  private void verifyAllTasksCompleted() {
-    Map<String, TaskState> taskStates =
-        _helixTaskResourceManager.getTaskStates(MinionConstants.UpsertCompactMergeTask.TASK_TYPE);
-
-    assertFalse(taskStates.isEmpty(), "Should have task states to verify");
-
-    for (Map.Entry<String, TaskState> entry : taskStates.entrySet()) {
-      assertEquals(entry.getValue(), TaskState.COMPLETED,
-          "Task " + entry.getKey() + " should be completed");
-    }
   }
 
   /// Verifies that segments have been processed by the UpsertCompactMerge task.
@@ -576,18 +490,5 @@ public class UpsertCompactMergeTaskIntegrationTest extends BaseClusterIntegratio
         }
       }
     }
-  }
-
-  private Integer extractPartitionId(String segmentName) {
-    // Extract partition ID from segment name (format: tableName__partitionId__sequenceNumber__creationTime)
-    String[] parts = segmentName.split("__");
-    if (parts.length >= 2) {
-      try {
-        return Integer.parseInt(parts[1]);
-      } catch (NumberFormatException e) {
-        return null;
-      }
-    }
-    return null;
   }
 }
