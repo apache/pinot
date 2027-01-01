@@ -197,7 +197,11 @@ public class StringFunctionsTest {
 
   @DataProvider(name = "prefixAndSuffixTestCases")
   public static Object[][] prefixAndSuffixTestCases() {
+    String face = "\uD83D\uDE00";
     return new Object[][]{
+        {face + "a" + face, 2, new String[]{face, face + "a"}, new String[]{face, "a" + face},
+            new String[]{"^" + face, "^" + face + "a"}, new String[]{face + "$", "a" + face + "$"}},
+        {face, 2, new String[]{face}, new String[]{face}, new String[]{"^" + face}, new String[]{face + "$"}},
         {"abcde", 3, new String[]{"a", "ab", "abc"}, new String[]{"e", "de", "cde"}, new String[]{
             "^a", "^ab", "^abc"}, new String[]{"e$", "de$", "cde$"}},
         {"abcde", 0, new String[]{}, new String[]{}, new String[]{}, new String[]{}},
@@ -377,6 +381,8 @@ public class StringFunctionsTest {
       String[] expectedPrefixWithRegexChar, String[] expectedSuffixWithRegexChar) {
     assertEquals(StringFunctions.prefixes(input, length), expectedPrefix);
     assertEquals(StringFunctions.suffixes(input, length), expectedSuffix);
+    assertEquals(StringFunctions.prefixesWithPrefix(input, length, null), expectedPrefix);
+    assertEquals(StringFunctions.suffixesWithSuffix(input, length, null), expectedSuffix);
     assertEquals(StringFunctions.prefixesWithPrefix(input, length, "^"), expectedPrefixWithRegexChar);
     assertEquals(StringFunctions.suffixesWithSuffix(input, length, "$"), expectedSuffixWithRegexChar);
   }
