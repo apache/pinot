@@ -26,12 +26,12 @@ import java.io.InputStream;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
+import org.apache.pinot.plugin.inputformat.json.format.TextJsonDecimals;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.data.readers.RecordFetchException;
 import org.apache.pinot.spi.data.readers.RecordReader;
 import org.apache.pinot.spi.data.readers.RecordReaderConfig;
 import org.apache.pinot.spi.data.readers.RecordReaderUtils;
-import org.apache.pinot.spi.utils.JsonUtils;
 
 
 /// Record reader for JSON file.
@@ -49,7 +49,7 @@ public class JSONRecordReader implements RecordReader {
       throws IOException {
     _inputStream = RecordReaderUtils.getBufferedInputStream(_dataFile);
     try {
-      _iterator = JsonUtils.DEFAULT_READER.forType(new TypeReference<Map<String, Object>>() {
+      _iterator = TextJsonDecimals.READER.forType(new TypeReference<Map<String, Object>>() {
       }).readValues(_inputStream);
     } catch (Exception e) {
       if (_iterator != null) {

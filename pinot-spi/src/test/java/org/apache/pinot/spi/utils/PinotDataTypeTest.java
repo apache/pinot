@@ -35,6 +35,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.pinot.spi.utils.PinotDataType.*;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.fail;
@@ -127,6 +128,48 @@ public class PinotDataTypeTest {
     }
   }
 
+  /// The MV source type is inferred from the first element only, so a mixed-type array such as JSON
+  /// [1.5, 2] (BigDecimal, Integer) must convert each element by its own type instead of casting every
+  /// element to the first element's type.
+  @Test
+  public void testToStringArrayWithMixedTypes() {
+    // First element BigDecimal: casting the Integer element to BigDecimal used to throw ClassCastException.
+    assertEquals(STRING_ARRAY.convert(new Object[]{new BigDecimal("1.5"), 2}, BIG_DECIMAL_ARRAY),
+        new String[]{"1.5", "2"});
+    // First element Integer: the BigDecimal element must still use toPlainString(), not the exponent form
+    // produced by the permissive value.toString() of the inferred source type.
+    assertEquals(STRING_ARRAY.convert(new Object[]{2, new BigDecimal("1E+7")}, INT_ARRAY),
+        new String[]{"2", "10000000"});
+    assertEquals(STRING_ARRAY.convert(new Object[]{new BigDecimal("1E+7"), new BigDecimal("0.0")},
+        BIG_DECIMAL_ARRAY), new String[]{"10000000", "0.0"});
+  }
+
+  @Test
+  public void testToBigDecimalArrayWithMixedNumbers() {
+    BigDecimal decimal = new BigDecimal("1.50");
+    Object[] decimalFirst = {decimal, 2, 9_007_199_254_740_993L};
+    Object[] integerFirst = {2, decimal};
+    BigDecimal[] decimals = {decimal, BigDecimal.ONE};
+
+    assertEquals(BIG_DECIMAL_ARRAY.convert(decimalFirst, BIG_DECIMAL_ARRAY),
+        new BigDecimal[]{decimal, BigDecimal.valueOf(2), new BigDecimal("9007199254740993")});
+    assertEquals(BIG_DECIMAL_ARRAY.convert(integerFirst, INT_ARRAY), new BigDecimal[]{BigDecimal.valueOf(2), decimal});
+    assertSame(BIG_DECIMAL_ARRAY.toBigDecimalArray(decimalFirst)[0], decimal);
+    assertSame(BIG_DECIMAL_ARRAY.convert(decimals, BIG_DECIMAL_ARRAY), decimals);
+  }
+
+  /// A String element falls back to STRING.toBigDecimal, which trims like the other array converters' fallbacks.
+  @Test
+  public void testToBigDecimalArrayWithNumericString() {
+    BigDecimal decimal = new BigDecimal("1.50");
+    assertEquals(BIG_DECIMAL_ARRAY.toBigDecimalArray(new Object[]{decimal, "2.75"}),
+        new BigDecimal[]{decimal, new BigDecimal("2.75")});
+    assertEquals(BIG_DECIMAL_ARRAY.toBigDecimalArray(new Object[]{decimal, " 2.75 "}),
+        new BigDecimal[]{decimal, new BigDecimal("2.75")});
+    assertThrows(NumberFormatException.class,
+        () -> BIG_DECIMAL_ARRAY.toBigDecimalArray(new Object[]{decimal, "bad"}));
+  }
+
   @DataProvider
   public Object[][] numberFormatConversionErrors() {
     return new Object[][] {
@@ -203,6 +246,62 @@ public class PinotDataTypeTest {
 
     assertEquals(BOOLEAN.convert("true", JSON), true);
     assertEquals(BOOLEAN.convert("false", JSON), false);
+  }
+
+  /// JSON floats are decoded as BigDecimal, whose equals() is scale-sensitive: BigDecimal("0.0") must still
+  /// convert to boolean false, like numeric zero of every other type.
+  @Test
+  public void testBigDecimalToBoolean() {
+    assertEquals(BOOLEAN.convert(new BigDecimal("0.0"), BIG_DECIMAL), false);
+    assertEquals(BOOLEAN.convert(new BigDecimal("-0.0"), BIG_DECIMAL), false);
+    assertEquals(BOOLEAN.convert(new BigDecimal("0.00"), BIG_DECIMAL), false);
+    assertEquals(BOOLEAN.convert(new BigDecimal("0E+3"), BIG_DECIMAL), false);
+    assertEquals(BOOLEAN.convert(new BigDecimal("0.1"), BIG_DECIMAL), true);
+    assertEquals(BOOLEAN.convert(new BigDecimal("-1"), BIG_DECIMAL), true);
+    // Non-zero even though doubleValue() would underflow to 0.0
+    assertEquals(BOOLEAN.convert(new BigDecimal("1E-400"), BIG_DECIMAL), true);
+
+    // Mixed-type MV array: the source type is inferred from the first element, so the Integer element is
+    // converted through BIG_DECIMAL as well and must not throw ClassCastException.
+    assertEquals(BOOLEAN_ARRAY.convert(new Object[]{new BigDecimal("0.0"), 1}, BIG_DECIMAL_ARRAY),
+        new Boolean[]{false, true});
+    assertEquals(PRIMITIVE_BOOLEAN_ARRAY.convert(new Object[]{new BigDecimal("0.0"), 1}, BIG_DECIMAL_ARRAY),
+        new boolean[]{false, true});
+  }
+
+  /// `BIG_DECIMAL` narrowing keeps `BigDecimal.intValue()`/`longValue()` semantics, so a constant-folded `CAST`
+  /// matches a column `CAST`, whose dictionary and raw readers narrow the same way. Ingestion saturates out-of-range
+  /// decimals separately, in `DataTypeTransformerUtils`.
+  @Test
+  public void testBigDecimalNarrowingWraps() {
+    assertEquals(BIG_DECIMAL.toInt(new BigDecimal("3000000000")), -1294967296);
+    String[] literals = {"3000000000", "3000000000.0", "-3000000000.0", "1E+19", "-1E+19", "2147483647.9", "-2.5"};
+    for (String literal : literals) {
+      BigDecimal decimal = new BigDecimal(literal);
+      assertEquals(INT.convert(decimal, BIG_DECIMAL), decimal.intValue(), literal);
+      assertEquals(LONG.convert(decimal, BIG_DECIMAL), decimal.longValue(), literal);
+      assertEquals(TIMESTAMP.convert(decimal, BIG_DECIMAL), new Timestamp(decimal.longValue()), literal);
+    }
+  }
+
+  /// The MV source type is inferred from the first element only. An element of another type (e.g. JSON
+  /// `[1e-10001, 1.5]` decodes to `Double` 0.0 and `BigDecimal` 1.5) must convert by its own type instead of
+  /// failing the first element's cast.
+  @Test
+  public void testToBooleanAndTimestampArrayWithMixedNumbers() {
+    BigDecimal decimal = new BigDecimal("1.5");
+    BigDecimal zero = new BigDecimal("0.0");
+    assertEquals(PRIMITIVE_BOOLEAN_ARRAY.convert(new Object[]{0.0, decimal}, DOUBLE_ARRAY), new boolean[]{false, true});
+    assertEquals(PRIMITIVE_BOOLEAN_ARRAY.convert(new Object[]{1.5, zero}, DOUBLE_ARRAY), new boolean[]{true, false});
+    assertEquals(PRIMITIVE_BOOLEAN_ARRAY.convert(new Object[]{0L, decimal, 0}, LONG_ARRAY),
+        new boolean[]{false, true, false});
+    assertEquals(BOOLEAN_ARRAY.convert(new Object[]{0.0, decimal}, DOUBLE_ARRAY), new Boolean[]{false, true});
+    assertEquals(BOOLEAN_ARRAY.convert(new Object[]{1.5, zero}, DOUBLE_ARRAY), new Boolean[]{true, false});
+    assertEquals(BOOLEAN_ARRAY.convert(new Object[]{1, zero, 2.5f}, INT_ARRAY), new Boolean[]{true, false, true});
+    assertEquals(TIMESTAMP_ARRAY.convert(new Object[]{0.0, decimal}, DOUBLE_ARRAY),
+        new Timestamp[]{new Timestamp(0L), new Timestamp(1L)});
+    assertEquals(TIMESTAMP_ARRAY.convert(new Object[]{2.5, new BigDecimal("1E+3")}, DOUBLE_ARRAY),
+        new Timestamp[]{new Timestamp(2L), new Timestamp(1000L)});
   }
 
   @Test

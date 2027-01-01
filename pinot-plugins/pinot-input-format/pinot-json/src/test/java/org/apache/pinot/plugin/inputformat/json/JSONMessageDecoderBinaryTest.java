@@ -22,12 +22,16 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.dataformat.cbor.CBORFactory;
 import com.fasterxml.jackson.dataformat.cbor.CBORGenerator;
 import com.fasterxml.jackson.dataformat.smile.SmileFactory;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.spi.data.readers.GenericRow;
+import org.apache.pinot.spi.stream.StreamMessageDecoder;
+import org.apache.pinot.spi.utils.BigDecimalUtils;
+import org.apache.pinot.spi.utils.PinotDataType;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
@@ -86,7 +90,8 @@ public class JSONMessageDecoderBinaryTest {
   private void assertRich(GenericRow row) {
     assertEquals(row.getValue("name"), "pinot");
     assertEquals(row.getValue("count"), 7);
-    assertEquals(row.getValue("ratio"), 2.5);
+    // Text JSON / PostgreSQL jsonb use BigDecimal; Smile / CBOR keep native Double.
+    assertEquals(((Number) row.getValue("ratio")).doubleValue(), 2.5);
   }
 
   private Map<String, Object> richDoc() {
@@ -97,7 +102,11 @@ public class JSONMessageDecoderBinaryTest {
   @Test
   public void testUnsetFormatIsText()
       throws Exception {
-    assertRich(decode(Map.of(), RICH_FIELDS, TEXT_DOC));
+    GenericRow row = decode(Map.of(), RICH_FIELDS, TEXT_DOC);
+    assertEquals(row.getValue("name"), "pinot");
+    assertEquals(row.getValue("count"), 7);
+    // The default extractor preserves decimal precision on text JSON, so the decimal parses as BigDecimal.
+    assertEquals(row.getValue("ratio"), new BigDecimal("2.5"));
   }
 
   /// The direct streaming path materializes top-level scalars straight off the parser; guard the binary-only
@@ -113,6 +122,36 @@ public class JSONMessageDecoderBinaryTest {
         assertTrue(row.getValue("f") instanceof Float, "expected Float, got " + row.getValue("f").getClass());
         assertEquals(row.getValue("f"), 1.5f);
         assertEquals((byte[]) row.getValue("bin"), new byte[]{1, 2, 3});
+      }
+    }
+  }
+
+  /// Smile and CBOR carry decimals natively, so a native `BigDecimal` keeps its exact value, including a scale
+  /// (10001) that text JSON reads as `Double`; it still fits Pinot's serialized BIG_DECIMAL form. Covers the
+  /// top level, an array and an object, through the streaming path (default extractor) and the map path (an
+  /// extractor subclass), then the conversion to SV and MV BIG_DECIMAL columns.
+  @Test
+  public void testBinaryFormatsKeepNativeDecimals()
+      throws Exception {
+    BigDecimal decimal = new BigDecimal("1E-10001");
+    Map<String, Object> doc = Map.of("v", decimal, "a", List.of(decimal), "m", Map.of("x", decimal));
+    Map<String, byte[]> payloads = Map.of("SMILE", smile(doc), "CBOR", cbor(doc));
+    for (Map.Entry<String, byte[]> entry : payloads.entrySet()) {
+      for (String extractor : List.of(JSONRecordExtractor.class.getName(),
+          JSONMessageDecoderTest.MapPathRecordExtractor.class.getName())) {
+        Map<String, String> props = Map.of(JSONMessageDecoder.JSON_FORMAT_CONFIG_KEY, entry.getKey(),
+            StreamMessageDecoder.RECORD_EXTRACTOR_CONFIG_KEY, extractor);
+        GenericRow row = decode(props, Set.of("v", "a", "m"), entry.getValue());
+        String context = entry.getKey() + " via " + extractor;
+        assertEquals(row.getValue("v"), decimal, context);
+        assertEquals(row.getValue("a"), new Object[]{decimal}, context);
+        assertEquals(row.getValue("m"), Map.of("x", decimal), context);
+
+        BigDecimal singleValue = (BigDecimal) PinotDataType.BIG_DECIMAL.convert(row.getValue("v"),
+            PinotDataType.BIG_DECIMAL);
+        assertEquals(BigDecimalUtils.deserialize(BigDecimalUtils.serialize(singleValue)), decimal, context);
+        assertEquals(PinotDataType.BIG_DECIMAL_ARRAY.convert(row.getValue("a"), PinotDataType.BIG_DECIMAL_ARRAY),
+            new BigDecimal[]{decimal}, context);
       }
     }
   }
@@ -185,7 +224,9 @@ public class JSONMessageDecoderBinaryTest {
   @Test
   public void testAutoStillDecodesText()
       throws Exception {
-    assertRich(decode(AUTO, RICH_FIELDS, TEXT_DOC));
+    GenericRow row = decode(AUTO, RICH_FIELDS, TEXT_DOC);
+    assertRich(row);
+    assertEquals(row.getValue("ratio"), new BigDecimal("2.5"));
   }
 
   @Test

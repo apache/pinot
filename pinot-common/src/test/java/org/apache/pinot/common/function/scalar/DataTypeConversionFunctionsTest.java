@@ -18,6 +18,8 @@
  */
 package org.apache.pinot.common.function.scalar;
 
+import java.math.BigDecimal;
+import java.sql.Timestamp;
 import java.util.UUID;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -90,6 +92,18 @@ public class DataTypeConversionFunctionsTest {
     assertEquals(DataTypeConversionFunctions.cast(10L, "INTEGER"), 10);
     assertEquals(DataTypeConversionFunctions.cast(10L, "INT"), 10);
     assertEquals(DataTypeConversionFunctions.cast("10.0", "INTEGER"), 10);
+  }
+
+  /// A constant `CAST` of a `BIG_DECIMAL` narrows like a column `CAST`, whose readers call
+  /// `BigDecimal.intValue()`/`longValue()`: an out-of-range value keeps its low-order bits, it does not saturate.
+  @Test
+  public void testCastBigDecimalNarrowing() {
+    BigDecimal value = new BigDecimal("3000000000");
+    assertEquals(DataTypeConversionFunctions.cast(value, "INT"), value.intValue());
+    assertEquals(DataTypeConversionFunctions.cast(value, "INT"), -1294967296);
+    BigDecimal tooLarge = new BigDecimal("1E+19");
+    assertEquals(DataTypeConversionFunctions.cast(tooLarge, "LONG"), tooLarge.longValue());
+    assertEquals(DataTypeConversionFunctions.cast(tooLarge, "TIMESTAMP"), new Timestamp(tooLarge.longValue()));
   }
 
   @Test

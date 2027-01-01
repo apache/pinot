@@ -19,6 +19,7 @@
 package org.apache.pinot.queries;
 
 import java.io.File;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -69,6 +70,13 @@ public class CastQueriesTest extends BaseQueriesTest {
   private static final String X_COL = "x";
   private static final String Y_COL = "y";
   private static final String STRING_MV_COL = "stringMvCol";
+  // BIG_DECIMAL values outside the INT (3000000000) and LONG (1E+19) ranges, dictionary-encoded and raw
+  private static final String INT_OVERFLOW_DECIMAL_COL = "intOverflowDecimal";
+  private static final String RAW_INT_OVERFLOW_DECIMAL_COL = "rawIntOverflowDecimal";
+  private static final String LONG_OVERFLOW_DECIMAL_COL = "longOverflowDecimal";
+  private static final String RAW_LONG_OVERFLOW_DECIMAL_COL = "rawLongOverflowDecimal";
+  private static final BigDecimal INT_OVERFLOW_DECIMAL = new BigDecimal("3000000000");
+  private static final BigDecimal LONG_OVERFLOW_DECIMAL = new BigDecimal("1E+19");
 
   private long[][] _expectedLongValues = new long[NUM_RECORDS][];
 
@@ -77,10 +85,15 @@ public class CastQueriesTest extends BaseQueriesTest {
       .addSingleValueDimension(Y_COL, FieldSpec.DataType.DOUBLE)
       .addSingleValueDimension(CLASSIFICATION_COLUMN, FieldSpec.DataType.STRING)
       .addMultiValueDimension(STRING_MV_COL, FieldSpec.DataType.STRING)
+      .addSingleValueDimension(INT_OVERFLOW_DECIMAL_COL, FieldSpec.DataType.BIG_DECIMAL)
+      .addSingleValueDimension(RAW_INT_OVERFLOW_DECIMAL_COL, FieldSpec.DataType.BIG_DECIMAL)
+      .addSingleValueDimension(LONG_OVERFLOW_DECIMAL_COL, FieldSpec.DataType.BIG_DECIMAL)
+      .addSingleValueDimension(RAW_LONG_OVERFLOW_DECIMAL_COL, FieldSpec.DataType.BIG_DECIMAL)
       .build();
 
   private static final TableConfig TABLE_CONFIG =
-      new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).build();
+      new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME)
+          .setNoDictionaryColumns(List.of(RAW_INT_OVERFLOW_DECIMAL_COL, RAW_LONG_OVERFLOW_DECIMAL_COL)).build();
 
   private IndexSegment _indexSegment;
   private List<IndexSegment> _indexSegments;
@@ -119,6 +132,10 @@ public class CastQueriesTest extends BaseQueriesTest {
         mvCol[j] = String.valueOf(longVal);
       }
       record.putValue(STRING_MV_COL, mvCol);
+      record.putValue(INT_OVERFLOW_DECIMAL_COL, INT_OVERFLOW_DECIMAL);
+      record.putValue(RAW_INT_OVERFLOW_DECIMAL_COL, INT_OVERFLOW_DECIMAL);
+      record.putValue(LONG_OVERFLOW_DECIMAL_COL, LONG_OVERFLOW_DECIMAL);
+      record.putValue(RAW_LONG_OVERFLOW_DECIMAL_COL, LONG_OVERFLOW_DECIMAL);
       records.add(record);
     }
 
@@ -203,6 +220,28 @@ public class CastQueriesTest extends BaseQueriesTest {
     for (Object[] row : result) {
       assertEquals(row.length, 1);
       assertEquals(row[0], 0);
+    }
+  }
+
+  /// A constant `CAST` of an out-of-range `BIG_DECIMAL` narrows exactly like a column `CAST` of the same value,
+  /// through both the dictionary and the raw forward index: both keep `BigDecimal.intValue()`/`longValue()`.
+  @Test
+  public void testCastOutOfRangeBigDecimalConstantMatchesColumn() {
+    String query = String.format("select cast(cast('3000000000' as big_decimal) as int), cast(%s as int), "
+            + "cast(%s as int), cast(cast('1E+19' as big_decimal) as long), cast(%s as long), cast(%s as long) "
+            + "from %s limit 10", INT_OVERFLOW_DECIMAL_COL, RAW_INT_OVERFLOW_DECIMAL_COL, LONG_OVERFLOW_DECIMAL_COL,
+        RAW_LONG_OVERFLOW_DECIMAL_COL, RAW_TABLE_NAME);
+    SelectionOnlyOperator selectionOperator = getOperator(query);
+    Collection<Object[]> result = selectionOperator.nextBlock().getRows();
+    assertNotNull(result);
+    assertEquals(result.size(), 10);
+    for (Object[] row : result) {
+      assertEquals(row[0], INT_OVERFLOW_DECIMAL.intValue());
+      assertEquals(row[1], row[0]);
+      assertEquals(row[2], row[0]);
+      assertEquals(row[3], LONG_OVERFLOW_DECIMAL.longValue());
+      assertEquals(row[4], row[3]);
+      assertEquals(row[5], row[3]);
     }
   }
 }
