@@ -453,13 +453,20 @@ public abstract class BaseInstanceSelector implements InstanceSelector {
 
   /// Selects, for every segment, the candidate at index `floorMod(baseIndex, numCandidates)`, so that the segments with
   /// the same number of candidates (e.g. the segments of mirror servers) are selected on the same candidate index.
-  SelectionCollector selectSameCandidateIndex(Collection<String> segments, SegmentStates segmentStates, int baseIndex) {
+  ///
+  /// With a preferred pool filter, the index is taken among the candidates the filter considers instead.
+  SelectionCollector selectSameCandidateIndex(Collection<String> segments, SegmentStates segmentStates, int baseIndex,
+      @Nullable PreferredPoolFilter preferredPoolFilter) {
     SelectionCollector collector = new SelectionCollector(segmentStates, segments.size(), false);
     int numCandidates = 0;
     int candidateIndex = 0;
     for (String segment : segments) {
       GroupRouting routing = collector.resolveRouting(segment);
       if (routing != null) {
+        if (preferredPoolFilter != null) {
+          collector.add(routing, preferredPoolFilter.select(routing, baseIndex), segment);
+          continue;
+        }
         if (routing.getNumCandidates() != numCandidates) {
           numCandidates = routing.getNumCandidates();
           candidateIndex = Math.floorMod(baseIndex, numCandidates);
