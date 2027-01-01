@@ -330,6 +330,25 @@ public class PercentileTDigestAggregationFunction extends BaseSingleInputAggrega
   }
 
   @Override
+  public boolean canShareIntermediateResult(AggregationFunction<?, ?> other) {
+    // Same class only: subclasses (raw, MV, smart) produce or consume a different intermediate shape
+    if (other.getClass() != getClass()) {
+      return false;
+    }
+    PercentileTDigestAggregationFunction that = (PercentileTDigestAggregationFunction) other;
+    return _expression.equals(that._expression) && _compressionFactor == that._compressionFactor
+        && _nullHandlingEnabled == that._nullHandlingEnabled;
+  }
+
+  @Override
+  public TDigest copySharedIntermediateResult(TDigest intermediateResult) {
+    if (intermediateResult instanceof TDigestAccumulator) {
+      return ((TDigestAccumulator) intermediateResult).duplicate();
+    }
+    return TDigestAccumulator.fromBytes(ObjectSerDeUtils.TDIGEST_SER_DE.serialize(intermediateResult));
+  }
+
+  @Override
   public boolean canUseStarTree(Map<String, Object> functionParameters) {
     // Check if compression factor matches
     Object compressionFactor = functionParameters.get(Constants.PERCENTILETDIGEST_COMPRESSION_FACTOR_KEY);

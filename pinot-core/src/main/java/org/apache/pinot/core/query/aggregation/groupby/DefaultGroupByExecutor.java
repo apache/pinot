@@ -65,6 +65,8 @@ public class DefaultGroupByExecutor implements GroupByExecutor {
   protected final boolean _nullHandlingEnabled;
   protected final GroupKeyGenerator _groupKeyGenerator;
   protected final GroupByResultHolder[] _groupByResultHolders;
+  // For each function, the index of the earlier function whose intermediate result it copies, or -1
+  private final int[] _sharesResultOf;
   protected final boolean _hasMVGroupByExpression;
   /// True when this is a grouping-set query that aggregated only the base (union) grouping, so the caller
   /// derives the individual grouping-set records from the base groups. Equivalent to
@@ -150,8 +152,20 @@ public class DefaultGroupByExecutor implements GroupByExecutor {
     int initialCapacity = Math.min(maxNumResults, maxInitialResultHolderCapacity);
     int numAggregationFunctions = _aggregationFunctions.length;
     _groupByResultHolders = new GroupByResultHolder[numAggregationFunctions];
+    _sharesResultOf = new int[numAggregationFunctions];
     for (int i = 0; i < numAggregationFunctions; i++) {
-      _groupByResultHolders[i] = _aggregationFunctions[i].createGroupByResultHolder(initialCapacity, maxNumResults);
+      _sharesResultOf[i] = -1;
+      // A function that builds the same intermediate result as an earlier one reads a copy of that one's result
+      // instead of accumulating again, e.g. several percentiles of the same column
+      for (int j = 0; j < i; j++) {
+        if (_sharesResultOf[j] < 0 && _aggregationFunctions[j].canShareIntermediateResult(_aggregationFunctions[i])) {
+          _sharesResultOf[i] = j;
+          break;
+        }
+      }
+      _groupByResultHolders[i] = _sharesResultOf[i] < 0
+          ? _aggregationFunctions[i].createGroupByResultHolder(initialCapacity, maxNumResults)
+          : new SharedGroupByResultHolder(_groupByResultHolders[_sharesResultOf[i]], _aggregationFunctions[i]);
     }
 
     // Initialize map from document Id to group key
@@ -261,6 +275,9 @@ public class DefaultGroupByExecutor implements GroupByExecutor {
     int length = valueBlock.getNumDocs();
     int numAggregationFunctions = _aggregationFunctions.length;
     for (int i = 0; i < numAggregationFunctions; i++) {
+      if (_sharesResultOf[i] >= 0) {
+        continue;
+      }
       GroupByResultHolder groupByResultHolder = _groupByResultHolders[i];
       groupByResultHolder.ensureCapacity(capacityNeeded);
       aggregate(valueBlock, length, i);

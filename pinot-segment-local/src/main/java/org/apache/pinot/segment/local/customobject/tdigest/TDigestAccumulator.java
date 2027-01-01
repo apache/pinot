@@ -175,6 +175,12 @@ public final class TDigestAccumulator extends TDigest {
     return copy(_rawValues != null ? _rawValues.length : 0);
   }
 
+  /// Returns an independent copy with exactly the same state, so it answers every quantile as this digest does and
+  /// later additions to either digest do not affect the other.
+  public TDigestAccumulator duplicate() {
+    return copy(_numRawValues);
+  }
+
   private TDigestAccumulator copy(int rawBufferSize) {
     TDigestAccumulator copy =
         new TDigestAccumulator(_compression, false, false, _useTwoLevelRawCompression);

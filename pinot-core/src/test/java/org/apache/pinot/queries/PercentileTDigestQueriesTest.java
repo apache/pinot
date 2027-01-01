@@ -31,6 +31,7 @@ import java.util.Random;
 import java.util.UUID;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.response.broker.BrokerResponseNative;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
 import org.apache.pinot.core.operator.blocks.results.GroupByResultsBlock;
@@ -67,7 +68,9 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNotSame;
 import static org.testng.Assert.assertTrue;
 
 
@@ -250,6 +253,57 @@ public class PercentileTDigestQueriesTest extends BaseQueriesTest {
         }
       }
     }
+  }
+
+  @Test
+  public void testSharedDigestMatchesSeparateDigests() {
+    // Several percentiles of the same column share one digest per group; each must equal the percentile computed alone
+    String shared = String.format("SELECT %1$s, PERCENTILETDIGEST(%2$s, 50), PERCENTILETDIGEST(%2$s, 90), "
+        + "PERCENTILETDIGEST(%2$s, 99), COUNT(*) FROM %3$s GROUP BY %1$s ORDER BY %1$s LIMIT 100", GROUP_BY_COLUMN,
+        DOUBLE_COLUMN, TABLE_NAME);
+    List<Object[]> sharedRows = getBrokerResponse(shared).getResultTable().getRows();
+    assertEquals(sharedRows.size(), 3);
+    int[] percentiles = {50, 90, 99};
+    for (int p = 0; p < percentiles.length; p++) {
+      String alone = String.format("SELECT %1$s, PERCENTILETDIGEST(%2$s, %3$d) FROM %4$s GROUP BY %1$s ORDER BY %1$s "
+          + "LIMIT 100", GROUP_BY_COLUMN, DOUBLE_COLUMN, percentiles[p], TABLE_NAME);
+      List<Object[]> aloneRows = getBrokerResponse(alone).getResultTable().getRows();
+      // Across segments the merge order varies between runs, so compare within the usual digest error
+      for (int r = 0; r < sharedRows.size(); r++) {
+        assertEquals(sharedRows.get(r)[0], aloneRows.get(r)[0]);
+        assertEquals((Double) sharedRows.get(r)[p + 1], (Double) aloneRows.get(r)[1], DELTA, ERROR_MESSAGE);
+      }
+    }
+    // Within one segment the copies are exact: every function's digest answers every quantile identically
+    GroupByOperator groupByOperator = getOperator(String.format("SELECT PERCENTILETDIGEST(%1$s, 50), "
+        + "PERCENTILETDIGEST(%1$s, 90), PERCENTILETDIGEST(%1$s, 99) FROM %2$s GROUP BY %3$s", DOUBLE_COLUMN, TABLE_NAME,
+        GROUP_BY_COLUMN));
+    AggregationGroupByResult groupByResult = groupByOperator.nextBlock().getAggregationGroupByResult();
+    Iterator<GroupKeyGenerator.GroupKey> groupKeyIterator = groupByResult.getGroupKeyIterator();
+    while (groupKeyIterator.hasNext()) {
+      int groupId = groupKeyIterator.next()._groupId;
+      TDigest first = (TDigest) groupByResult.getResultForGroupId(0, groupId);
+      for (int f = 1; f < 3; f++) {
+        TDigest other = (TDigest) groupByResult.getResultForGroupId(f, groupId);
+        assertNotSame(other, first);
+        for (double q = 0; q <= 1.0; q += 0.05) {
+          assertEquals(other.quantile(q), first.quantile(q));
+        }
+      }
+    }
+    ExpressionContext column = ExpressionContext.forIdentifier(DOUBLE_COLUMN);
+    PercentileTDigestAggregationFunction p50 = new PercentileTDigestAggregationFunction(column, 50.0, false);
+    assertTrue(p50.canShareIntermediateResult(new PercentileTDigestAggregationFunction(column, 99.0, false)));
+    assertFalse(p50.canShareIntermediateResult(new PercentileTDigestAggregationFunction(column, 99.0, 200, false)));
+    assertFalse(p50.canShareIntermediateResult(
+        new PercentileTDigestAggregationFunction(ExpressionContext.forIdentifier(GROUP_BY_COLUMN), 99.0, false)));
+    TDigestAccumulator digest = new TDigestAccumulator(100);
+    for (int i = 0; i < 1000; i++) {
+      digest.add(i);
+    }
+    TDigest copy = p50.copySharedIntermediateResult(digest);
+    digest.add(1_000_000);
+    assertEquals(copy.quantile(1.0), 999.0);
   }
 
   @Test

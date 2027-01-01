@@ -595,6 +595,42 @@ public class JsonIndexTest implements PinotBuffersAfterMethodCheckRule {
     }
   }
 
+  @Test
+  public void testQuotedBracketKeyMatchesDottedKey()
+      throws Exception {
+    // OpenTelemetry attribute keys contain dots ("host.name"); "$['host.name']" must match like "$.host.name"
+    String[] records = new String[]{
+        "{\"host.name\":\"web-1\",\"http\":{\"status_code\":200},\"tags\":[\"a\",\"b\"]}",
+        "{\"host.name\":\"web-2\",\"http\":{\"status_code\":500},\"tags\":[\"c\"]}"
+    };
+    JsonIndexConfig indexConfig = getIndexConfig();
+    createIndex(true, indexConfig, records);
+    File onHeapIndexFile = new File(INDEX_DIR, ON_HEAP_COLUMN_NAME + V1Constants.Indexes.JSON_INDEX_FILE_EXTENSION);
+    createIndex(false, indexConfig, records);
+    File offHeapIndexFile = new File(INDEX_DIR, OFF_HEAP_COLUMN_NAME + V1Constants.Indexes.JSON_INDEX_FILE_EXTENSION);
+
+    try (PinotDataBuffer onHeapBuffer = PinotDataBuffer.mapReadOnlyBigEndianFile(onHeapIndexFile);
+        PinotDataBuffer offHeapBuffer = PinotDataBuffer.mapReadOnlyBigEndianFile(offHeapIndexFile);
+        JsonIndexReader onHeapReader = new ImmutableJsonIndexReader(onHeapBuffer, records.length);
+        JsonIndexReader offHeapReader = new ImmutableJsonIndexReader(offHeapBuffer, records.length);
+        MutableJsonIndexImpl mutableIndex = new MutableJsonIndexImpl(indexConfig, "table__0__1", "col")) {
+      for (String record : records) {
+        mutableIndex.add(record);
+      }
+      for (JsonIndexReader reader : new JsonIndexReader[]{onHeapReader, offHeapReader, mutableIndex}) {
+        assertEquals(getMatchingDocIds(reader, "\"$.host.name\"='web-2'").toArray(), ids(1));
+        assertEquals(getMatchingDocIds(reader, "\"$['host.name']\"='web-2'").toArray(), ids(1));
+        assertEquals(getMatchingDocIds(reader, "\"$['host.name']\"='web-1'").toArray(), ids(0));
+        assertEquals(getMatchingDocIds(reader, "\"$['http'].status_code\"=500").toArray(), ids(1));
+        assertEquals(getMatchingDocIds(reader, "\"$.http['status_code']\"=200").toArray(), ids(0));
+        // Array indexes keep their meaning next to quoted keys
+        assertEquals(getMatchingDocIds(reader, "\"$['tags'][1]\"='b'").toArray(), ids(0));
+        assertEquals(getMatchingDocIds(reader, "\"$['tags'][*]\"='c'").toArray(), ids(1));
+        assertTrue(getMatchingDocIds(reader, "\"$['host.name']\"='web-3'").isEmpty());
+      }
+    }
+  }
+
   /// Creates a JSON index with the given config and adds the given records
   /// @param createOnHeap Whether to create an on-heap index
   /// @param jsonIndexConfig the JSON index config
