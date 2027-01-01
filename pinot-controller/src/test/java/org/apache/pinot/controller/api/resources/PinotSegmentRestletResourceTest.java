@@ -20,6 +20,7 @@ package org.apache.pinot.controller.api.resources;
 
 import com.google.common.collect.BiMap;
 import com.google.common.collect.HashBiMap;
+import com.google.common.collect.Iterables;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -39,19 +40,32 @@ import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
 import org.apache.helix.model.IdealState;
+import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.restlet.resources.PauseStatusDetails;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
+import org.apache.pinot.controller.helix.core.PinotResourceManagerResponse;
+import org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentManager;
+import org.apache.pinot.spi.config.table.PauseState;
+import org.apache.pinot.spi.config.table.TableConfig;
+import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.UpsertConfig;
+import org.apache.pinot.spi.config.table.ingestion.IngestionConfig;
+import org.apache.pinot.spi.config.table.ingestion.StreamIngestionConfig;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.JsonUtils;
+import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
+import org.testng.Assert.ThrowingRunnable;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -59,6 +73,7 @@ import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -321,6 +336,92 @@ public class PinotSegmentRestletResourceTest {
             mock(HttpHeaders.class)));
     assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
     assertTrue(e.getMessage().contains(expectedMessage), e.getMessage());
+  }
+
+  @DataProvider
+  public Object[][] upsertModeAndForce() {
+    return new Object[][]{
+        {UpsertConfig.Mode.PARTIAL, false, false},
+        {UpsertConfig.Mode.PARTIAL, true, true},
+        {UpsertConfig.Mode.FULL, false, true},
+        {UpsertConfig.Mode.NONE, false, true}
+    };
+  }
+
+  @Test(dataProvider = "upsertModeAndForce")
+  public void testResetAndDeleteSegmentsRequireForceForPartialUpsert(UpsertConfig.Mode mode, boolean force,
+      boolean allowed)
+      throws Throwable {
+    String rawTable = "testTable";
+    String table = "testTable_REALTIME";
+    String segment = new LLCSegmentName(rawTable, 0, 0, System.currentTimeMillis()).getSegmentName();
+    List<String> segments = List.of(segment);
+    HttpHeaders headers = mock(HttpHeaders.class);
+
+    // A paused pauseless table, so that deleteSegmentsFromSequenceNum passes its other checks without force
+    StreamIngestionConfig streamIngestionConfig = new StreamIngestionConfig(List.of(Map.of()));
+    streamIngestionConfig.setPauselessConsumptionEnabled(true);
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setStreamIngestionConfig(streamIngestionConfig);
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(rawTable)
+        .setIngestionConfig(ingestionConfig).setUpsertConfig(new UpsertConfig(mode)).build();
+    PinotLLCRealtimeSegmentManager realtimeSegmentManager = mock(PinotLLCRealtimeSegmentManager.class);
+    when(realtimeSegmentManager.getPauseStatusDetails(table)).thenReturn(
+        new PauseStatusDetails(true, Set.of(), PauseState.ReasonCode.ADMINISTRATIVE, null, ""));
+    IdealState idealState = new IdealState(table);
+    idealState.setPartitionState(segment, "server0", "ONLINE");
+
+    when(_pinotHelixResourceManager.getRealtimeSegmentManager()).thenReturn(realtimeSegmentManager);
+    when(_pinotHelixResourceManager.getTableIdealState(table)).thenReturn(idealState);
+    when(_pinotHelixResourceManager.getTableConfig(table)).thenReturn(tableConfig);
+    when(_pinotHelixResourceManager.getExistingTableNamesWithType(any(), any())).thenReturn(List.of(table));
+    when(_pinotHelixResourceManager.getPropertyStore()).thenReturn(mock(ZkHelixPropertyStore.class));
+    when(_pinotHelixResourceManager.getSegmentsFromPropertyStore(table)).thenReturn(segments);
+    when(_pinotHelixResourceManager.getSegmentsFor(table, false, 0, 1, true)).thenReturn(segments);
+    when(_pinotHelixResourceManager.deleteSegments(table, segments, null)).thenReturn(
+        PinotResourceManagerResponse.SUCCESS);
+
+    List<ThrowingRunnable> resets = List.of(
+        () -> _pinotSegmentRestletResource.resetSegment(table, segment, null, force, headers),
+        () -> _pinotSegmentRestletResource.resetSegments(table, null, false, force, headers),
+        () -> _pinotSegmentRestletResource.resetSegments(table, null, true, force, headers));
+    List<ThrowingRunnable> deletes = List.of(
+        () -> _pinotSegmentRestletResource.deleteSegment(rawTable, segment, null, force, headers),
+        () -> _pinotSegmentRestletResource.deleteMultipleSegments(rawTable, "REALTIME", null, segments, force, headers),
+        () -> _pinotSegmentRestletResource.deleteSegmentsWithTimeWindow(rawTable, "REALTIME", false, "0", "1", true,
+            null, force, headers),
+        () -> _pinotSegmentRestletResource.deleteSegmentsFromSequenceNum(table, segments, false, force, headers));
+    if (allowed) {
+      for (ThrowingRunnable operation : Iterables.concat(resets, deletes)) {
+        operation.run();
+      }
+    } else {
+      assertRejected(resets, "Pause consumption first, then retry with force=true");
+      assertRejected(deletes, "can no longer merge with the deleted rows");
+    }
+    verify(_pinotHelixResourceManager, times(allowed ? 1 : 0)).resetSegment(table, segment, null);
+    verify(_pinotHelixResourceManager, times(allowed ? 1 : 0)).resetSegments(table, null, false);
+    verify(_pinotHelixResourceManager, times(allowed ? 1 : 0)).resetSegments(table, null, true);
+    verify(_pinotHelixResourceManager, times(allowed ? deletes.size() : 0)).deleteSegments(table, segments, null);
+
+    // The deprecated delete API and deleting all segments never need force
+    _pinotSegmentRestletResource.deleteSegments(rawTable, null, segments, headers);
+    _pinotSegmentRestletResource.deleteMultipleSegments(rawTable, "REALTIME", null, List.of(), force, headers);
+    int numDeletes = allowed ? deletes.size() + 2 : 2;
+    verify(_pinotHelixResourceManager, times(numDeletes)).deleteSegments(table, segments, null);
+
+    // Dry run deletes nothing, so it never needs force
+    assertTrue(_pinotSegmentRestletResource.deleteSegmentsFromSequenceNum(table, segments, true, force, headers)
+        .contains(segment));
+    verify(_pinotHelixResourceManager, times(numDeletes)).deleteSegments(any(), any(), any());
+  }
+
+  private static void assertRejected(List<ThrowingRunnable> operations, String expectedMessage) {
+    for (ThrowingRunnable operation : operations) {
+      ControllerApplicationException e = expectThrows(ControllerApplicationException.class, operation);
+      assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode());
+      assertTrue(e.getMessage().contains(expectedMessage), e.getMessage());
+    }
   }
 
   private List<String> getSegmentForPartition(String tableName, int partitionID, int sequenceNumberOffset,

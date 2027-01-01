@@ -18,32 +18,43 @@
  */
 package org.apache.pinot.controller.api;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
+import org.apache.helix.model.ExternalView;
 import org.apache.pinot.client.admin.PinotAdminClient;
 import org.apache.pinot.common.lineage.SegmentLineage;
 import org.apache.pinot.common.lineage.SegmentLineageAccessHelper;
 import org.apache.pinot.controller.helix.ControllerTest;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.utils.SegmentMetadataMockUtils;
+import org.apache.pinot.core.realtime.impl.fakestream.FakeStreamConfigUtils;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableType;
+import org.apache.pinot.spi.config.table.UpsertConfig;
+import org.apache.pinot.spi.utils.CommonConstants.Helix.StateModel.SegmentStateModel;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.apache.pinot.util.TestUtils;
+import org.testng.Assert.ThrowingRunnable;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class PinotSegmentRestletResourceTest {
@@ -238,6 +249,68 @@ public class PinotSegmentRestletResourceTest {
         .deleteMultipleSegments(TEST_RAW_OFFLINE_TABLE_NAME, TableType.OFFLINE.toString(), List.of(),
             null);
     assertTrue(reply.contains("All segments of table offlineTableName1_OFFLINE deleted"));
+  }
+
+  @Test
+  public void testResetAndDeleteSegmentsOfPartialUpsertTableOverHttp()
+      throws Exception {
+    String rawTableName = "partialUpsertTestTable";
+    String tableName = TableNameBuilder.REALTIME.tableNameWithType(rawTableName);
+    TEST_INSTANCE.addSchema(ControllerTest.createDummySchemaWithPrimaryKey(rawTableName));
+    PinotHelixResourceManager resourceManager = TEST_INSTANCE.getHelixResourceManager();
+    resourceManager.addTable(new TableConfigBuilder(TableType.REALTIME).setTableName(rawTableName)
+        .setTimeColumnName("timeColumn").setNumReplicas(1)
+        .setStreamConfigs(FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs(3).getStreamConfigsMap())
+        .setUpsertConfig(new UpsertConfig(UpsertConfig.Mode.PARTIAL)).build());
+    Set<String> segments = Set.copyOf(resourceManager.getTableIdealState(tableName).getPartitionSet());
+    assertEquals(segments.size(), 3);
+    Iterator<String> iterator = segments.iterator();
+    String segment = iterator.next();
+    String otherSegment = iterator.next();
+    TestUtils.waitForCondition(aVoid -> {
+      ExternalView externalView = resourceManager.getTableExternalView(tableName);
+      return externalView != null && segments.stream().allMatch(s -> externalView.getStateMap(s) != null
+          && externalView.getStateMap(s).containsValue(SegmentStateModel.CONSUMING));
+    }, 60_000L, "Segments did not become CONSUMING");
+
+    String baseUrl = TEST_INSTANCE.getControllerBaseApiUrl() + "/segments/";
+    String resetSegmentUrl = baseUrl + tableName + "/" + segment + "/reset";
+    String resetErrorSegmentsUrl = baseUrl + tableName + "/reset?errorSegmentsOnly=true";
+    String deleteSegmentUrl = baseUrl + tableName + "/" + segment;
+    String deleteAllUrl = baseUrl + rawTableName + "?type=REALTIME";
+
+    // Rejected both when force is not set and when it is explicitly false
+    String resetMessage = "Pause consumption first, then retry with force=true";
+    String deleteMessage = "can no longer merge with the deleted rows";
+    assertBadRequest(() -> ControllerTest.sendPostRequest(resetSegmentUrl), resetMessage);
+    assertBadRequest(() -> ControllerTest.sendPostRequest(resetSegmentUrl + "?force=false"), resetMessage);
+    assertBadRequest(() -> ControllerTest.sendPostRequest(baseUrl + tableName + "/reset"), resetMessage);
+    assertBadRequest(() -> ControllerTest.sendPostRequest(resetErrorSegmentsUrl), resetMessage);
+    assertBadRequest(() -> ControllerTest.sendDeleteRequest(deleteSegmentUrl), deleteMessage);
+    assertBadRequest(() -> ControllerTest.sendDeleteRequest(deleteSegmentUrl + "?force=false"), deleteMessage);
+    assertBadRequest(() -> ControllerTest.sendDeleteRequest(deleteAllUrl + "&segments=" + segment), deleteMessage);
+    assertEquals(resourceManager.getTableIdealState(tableName).getPartitionSet(), segments);
+
+    // The deprecated delete API does not need force
+    assertTrue(ControllerTest.sendPostRequest(baseUrl + tableName + "/delete", "[\"" + otherSegment + "\"]")
+        .contains("Deleted segments"));
+    assertFalse(resourceManager.getTableIdealState(tableName).getPartitionSet().contains(otherSegment));
+
+    // Allowed with force
+    assertTrue(ControllerTest.sendPostRequest(resetSegmentUrl + "?force=true").contains("Successfully reset segment"));
+    assertTrue(ControllerTest.sendPostRequest(resetErrorSegmentsUrl + "&force=true")
+        .contains("Successfully reset segments"));
+    assertTrue(ControllerTest.sendDeleteRequest(deleteSegmentUrl + "?force=true").contains("Segment deleted"));
+    assertFalse(resourceManager.getTableIdealState(tableName).getPartitionSet().contains(segment));
+
+    // Deleting all segments does not need force
+    assertTrue(ControllerTest.sendDeleteRequest(deleteAllUrl).contains("All segments of table"));
+    assertTrue(resourceManager.getTableIdealState(tableName).getPartitionSet().isEmpty());
+  }
+
+  private static void assertBadRequest(ThrowingRunnable request, String expectedMessage) {
+    IOException e = expectThrows(IOException.class, request);
+    assertTrue(e.getMessage().contains("400") && e.getMessage().contains(expectedMessage), e.getMessage());
   }
 
   private void checkCrcRequest(PinotAdminClient adminClient, String tableName,
