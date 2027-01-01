@@ -31,8 +31,19 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.sql.FilterKind;
 
 
-/// The `TextMatchFilterOptimizer` merges `TEXT_MATCH` predicates on the same column within an `OR` or `AND`,
-/// maximizing the amount of the query that can be pushed down to Lucene
+/// The `TextMatchFilterOptimizer` merges the `TEXT_MATCH` predicates on the same column within an `AND` or `OR` into
+/// one predicate, so that Lucene evaluates them in a single search.
+///
+/// A query string that analyzes to no term, such as one of only stop words, matches no document as a predicate of its
+/// own, but Lucene drops it when it is a clause of a larger query. Dropping a clause selects the same documents only
+/// where the clause is joined with `OR` or `AND NOT`, so the predicates are only merged in these ways:
+/// - Within an `OR`, the predicates that are not negated are merged into `TEXT_MATCH(col, '(a) OR (b)')`.
+/// - Within an `AND`, negated predicates are merged with at most one predicate that is not negated, into
+///   `TEXT_MATCH(col, '(a) AND NOT (b)')`, or into `NOT TEXT_MATCH(col, '(a) OR (b)')` when there is none.
+///
+/// The other predicates are kept as they are: the negated ones within an `OR`, and all the predicates on a column of
+/// which two or more within an `AND` are not negated. Merging them would join clauses with `AND`, and `(a) AND (b)`
+/// selects the documents matching `a` when `b` analyzes to no term.
 ///
 /// NOTE: This optimizer follows the [FlattenAndOrFilterOptimizer], so all the AND/OR filters are already
 ///       flattened.
@@ -60,153 +71,118 @@ public class TextMatchFilterOptimizer implements FilterOptimizer {
 
     List<Expression> children = function.getOperands();
     children.replaceAll(this::optimize);
+    if (operator.equals(FilterKind.NOT.name())) {
+      return filterExpression;
+    }
 
+    // Collect the TEXT_MATCH filters without options (third parameter) for each identifier, negated or not
     List<Expression> newChildren = new ArrayList<>();
     Map<Expression, List<Expression>> textMatchMap = new HashMap<>();
-    boolean recreateFilter = false;
-
-    // iterate over all child expressions to collect TEXT_MATCH filters for each identifier
     for (Expression child : children) {
-      Function childFunction = child.getFunctionCall();
-      if (childFunction == null) {
+      Function textMatchFunction = getTextMatchFunction(child);
+      if (textMatchFunction != null && textMatchFunction.getOperands().size() == 2) {
+        textMatchMap.computeIfAbsent(textMatchFunction.getOperands().get(0), k -> new ArrayList<>()).add(child);
+      } else {
         newChildren.add(child);
-      } else {
-        String childOperator = childFunction.getOperator();
-        if (childOperator.equals(FilterKind.TEXT_MATCH.name())) {
-          List<Expression> operands = childFunction.getOperands();
-          // Don't optimize TEXT_MATCH expressions that have options (third parameter)
-          if (hasTextMatchOptions(operands)) {
-            newChildren.add(child);
-          } else {
-            Expression identifier = operands.get(0);
-            textMatchMap.computeIfAbsent(identifier, k -> new ArrayList<>()).add(child);
-          }
-        } else if (childOperator.equals(FilterKind.NOT.name())) {
-          assert childFunction.getOperands().size() == 1;
-          Expression operand = childFunction.getOperands().get(0);
-          Function notChildFunction = operand.getFunctionCall();
-          if (notChildFunction == null) {
-            newChildren.add(child);
-            continue;
-          }
-          if (notChildFunction.getOperator().equals(FilterKind.TEXT_MATCH.name())) {
-            List<Expression> operands = notChildFunction.getOperands();
-            // Don't optimize TEXT_MATCH expressions that have options (third parameter)
-            if (hasTextMatchOptions(operands)) {
-              newChildren.add(child);
-            } else {
-              Expression identifier = operands.get(0);
-              textMatchMap.computeIfAbsent(identifier, k -> new ArrayList<>()).add(child);
-            }
-            continue;
-          }
-          newChildren.add(child);
-        } else {
-          Expression newChild = optimize(child);
-          if (!newChild.equals(child)) {
-            recreateFilter = true;
-          }
-          newChildren.add(optimize(child));
-        }
       }
     }
 
-    for (List<Expression> values : textMatchMap.values()) {
-      if (values.size() > 1) {
-        recreateFilter = true;
-        break;
-      }
-    }
-    if (recreateFilter) {
-      return getNewFilter(operator, newChildren, textMatchMap);
-    }
-    return filterExpression;
-  }
-
-  private Expression getNewFilter(String operator, List<Expression> newChildren,
-      Map<Expression, List<Expression>> textMatchMap) {
-    // for each key in textMatchMap, build a TEXT_MATCH expression (merge list of filters)
+    boolean merged = false;
     for (Map.Entry<Expression, List<Expression>> entry : textMatchMap.entrySet()) {
-      List<Expression> expressions = entry.getValue();
-      // If only one TEXT_MATCH for this column, add it as-is
-      if (expressions.size() == 1) {
-        newChildren.add(expressions.get(0));
-        continue;
-      }
-      // special case: if all expressions are NOT, then wrap the merged text match inside a NOT. otherwise, push the
-      // NOT down into the text match expression
-      boolean allNot = true;
-      for (Expression expression : expressions) {
-        if (!expression.getFunctionCall().getOperator().equals(FilterKind.NOT.name())) {
-          allNot = false;
-          break;
-        }
-      }
-
-      List<String> literals = new ArrayList<>();
-      if (allNot) {
-        for (Expression expression : expressions) {
-          Expression operand = expression.getFunctionCall().getOperands().get(0);
-          literals.add(
-              wrapWithParentheses(operand.getFunctionCall().getOperands().get(1).getLiteral().getStringValue()));
-        }
-      } else {
-        for (Expression expression : expressions) {
-          if (expression.getFunctionCall().getOperator().equals(FilterKind.NOT.name())) {
-            Expression operand = expression.getFunctionCall().getOperands().get(0);
-
-            // Lucene special case: if `OR NOT`, skip optimizing as NOT cannot be used with just one term
-            if (operator.equals(FilterKind.OR.name())) {
-              Expression textMatchExpression = RequestUtils.getFunctionExpression(FilterKind.TEXT_MATCH.name(),
-                  operand.getFunctionCall().getOperands().get(0), operand.getFunctionCall().getOperands().get(1));
-              newChildren.add(RequestUtils.getFunctionExpression(FilterKind.NOT.name(), textMatchExpression));
-              continue;
-            }
-
-            literals.add(FilterKind.NOT.name() + SPACE + wrapWithParentheses(
-                operand.getFunctionCall().getOperands().get(1).getLiteral().getStringValue()));
-            continue;
-          }
-          assert expression.getFunctionCall().getOperator().equals(FilterKind.TEXT_MATCH.name());
-          literals.add(
-              wrapWithParentheses(expression.getFunctionCall().getOperands().get(1).getLiteral().getStringValue()));
-        }
-      }
-
-      // build the merged TEXT_MATCH expression
-      String mergedTextMatchFilter;
-      if (allNot) {
-        assert operator.equals(FilterKind.AND.name()) || operator.equals(FilterKind.OR.name());
-        if (operator.equals(FilterKind.AND.name())) {
-          mergedTextMatchFilter = String.join(SPACE + FilterKind.OR.name() + SPACE, literals);
-        } else {
-          mergedTextMatchFilter = String.join(SPACE + FilterKind.AND.name() + SPACE, literals);
-        }
-      } else {
-        mergedTextMatchFilter = String.join(SPACE + operator + SPACE, literals);
-      }
-      Expression mergedTextMatchExpression =
-          RequestUtils.getFunctionExpression(FilterKind.TEXT_MATCH.name(), entry.getKey(),
-              RequestUtils.getLiteralExpression(mergedTextMatchFilter));
-      if (allNot) {
-        newChildren.add(RequestUtils.getFunctionExpression(FilterKind.NOT.name(), mergedTextMatchExpression));
-      } else {
-        newChildren.add(mergedTextMatchExpression);
-      }
+      merged |= operator.equals(FilterKind.AND.name())
+          ? mergeWithinAnd(entry.getKey(), entry.getValue(), newChildren)
+          : mergeWithinOr(entry.getKey(), entry.getValue(), newChildren);
     }
-
-    if (newChildren.size() == 1) {
-      return newChildren.get(0);
+    if (!merged) {
+      return filterExpression;
     }
-    assert operator.equals(FilterKind.OR.name()) || operator.equals(FilterKind.AND.name());
-    return RequestUtils.getFunctionExpression(operator, newChildren);
+    return newChildren.size() == 1 ? newChildren.get(0) : RequestUtils.getFunctionExpression(operator, newChildren);
   }
 
-  private String wrapWithParentheses(String expression) {
+  /// Returns the `TEXT_MATCH` function of a `TEXT_MATCH` filter or of its negation, `null` for any other filter.
+  @Nullable
+  private static Function getTextMatchFunction(Expression filterExpression) {
+    Function function = filterExpression.getFunctionCall();
+    if (function != null && function.getOperator().equals(FilterKind.NOT.name())) {
+      function = function.getOperands().get(0).getFunctionCall();
+    }
+    return function != null && function.getOperator().equals(FilterKind.TEXT_MATCH.name()) ? function : null;
+  }
+
+  /// Adds to `newChildren` the filters replacing the `TEXT_MATCH` filters on one column within an `AND`, and returns
+  /// whether the filters are merged.
+  private static boolean mergeWithinAnd(Expression identifier, List<Expression> textMatches,
+      List<Expression> newChildren) {
+    int numTextMatches = textMatches.size();
+    int numNegated = 0;
+    for (Expression textMatch : textMatches) {
+      if (isNegated(textMatch)) {
+        numNegated++;
+      }
+    }
+    if (numTextMatches == 1 || numTextMatches - numNegated > 1) {
+      newChildren.addAll(textMatches);
+      return false;
+    }
+    List<String> clauses = new ArrayList<>(numTextMatches);
+    if (numNegated == numTextMatches) {
+      for (Expression textMatch : textMatches) {
+        clauses.add(wrapWithParentheses(getSearchQuery(textMatch)));
+      }
+      newChildren.add(RequestUtils.getFunctionExpression(FilterKind.NOT.name(),
+          getTextMatchExpression(identifier, FilterKind.OR, clauses)));
+    } else {
+      for (Expression textMatch : textMatches) {
+        String clause = wrapWithParentheses(getSearchQuery(textMatch));
+        clauses.add(isNegated(textMatch) ? FilterKind.NOT.name() + SPACE + clause : clause);
+      }
+      newChildren.add(getTextMatchExpression(identifier, FilterKind.AND, clauses));
+    }
+    return true;
+  }
+
+  /// Adds to `newChildren` the filters replacing the `TEXT_MATCH` filters on one column within an `OR`, and returns
+  /// whether some of the filters are merged.
+  private static boolean mergeWithinOr(Expression identifier, List<Expression> textMatches,
+      List<Expression> newChildren) {
+    List<String> clauses = new ArrayList<>(textMatches.size());
+    for (Expression textMatch : textMatches) {
+      if (!isNegated(textMatch)) {
+        clauses.add(wrapWithParentheses(getSearchQuery(textMatch)));
+      }
+    }
+    if (clauses.size() < 2) {
+      newChildren.addAll(textMatches);
+      return false;
+    }
+    for (Expression textMatch : textMatches) {
+      if (isNegated(textMatch)) {
+        newChildren.add(textMatch);
+      }
+    }
+    newChildren.add(getTextMatchExpression(identifier, FilterKind.OR, clauses));
+    return true;
+  }
+
+  private static boolean isNegated(Expression textMatch) {
+    return textMatch.getFunctionCall().getOperator().equals(FilterKind.NOT.name());
+  }
+
+  /// Returns the search query of a `TEXT_MATCH` filter or of its negation.
+  private static String getSearchQuery(Expression textMatch) {
+    Function function = textMatch.getFunctionCall();
+    if (isNegated(textMatch)) {
+      function = function.getOperands().get(0).getFunctionCall();
+    }
+    return function.getOperands().get(1).getLiteral().getStringValue();
+  }
+
+  private static Expression getTextMatchExpression(Expression identifier, FilterKind operator, List<String> clauses) {
+    return RequestUtils.getFunctionExpression(FilterKind.TEXT_MATCH.name(), identifier,
+        RequestUtils.getLiteralExpression(String.join(SPACE + operator.name() + SPACE, clauses)));
+  }
+
+  private static String wrapWithParentheses(String expression) {
     return "(" + expression + ")";
-  }
-
-  private boolean hasTextMatchOptions(List<Expression> operands) {
-    return operands.size() > 2;
   }
 }

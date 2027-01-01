@@ -174,9 +174,8 @@ public class QueryOptimizerTest {
 
   @Test
   public void testMergeTextMatchFilter() {
-    String query =
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar') OR TEXT_MATCH(string, "
-            + "'baz')";
+    String query = "SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND NOT TEXT_MATCH(string, 'bar') OR "
+        + "TEXT_MATCH(string, 'baz')";
     PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
     OPTIMIZER.optimize(pinotQuery, SCHEMA);
     Function filterFunction = pinotQuery.getFilterExpression().getFunctionCall();
@@ -184,7 +183,7 @@ public class QueryOptimizerTest {
     List<Expression> operands = filterFunction.getOperands();
     assertEquals(operands.size(), 2);
     assertEquals(operands.get(0), RequestUtils.getIdentifierExpression("string"));
-    assertEquals(operands.get(1), RequestUtils.getLiteralExpression("((foo) AND (bar)) OR (baz)"));
+    assertEquals(operands.get(1), RequestUtils.getLiteralExpression("((foo) AND NOT (bar)) OR (baz)"));
   }
 
   private static Expression getRangeFilterExpression(String column, String rangeString) {
@@ -278,88 +277,102 @@ public class QueryOptimizerTest {
     testCannotOptimizeQuery("SELECT * FROM testTable WHERE startsWith(string, string)");
 
     // TextMatchFilterOptimizer
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(foo) AND (bar)')");
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, '\"foo bar\"') AND TEXT_MATCH(string, 'baz')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(\"foo bar\") AND (baz)')");
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, '\"foo bar\"') AND TEXT_MATCH(string, '/.*ooba.*/')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(\"foo bar\") AND (/.*ooba.*/)')");
-    testQuery("SELECT * FROM testTable WHERE int = 1 AND TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar')",
-        "SELECT * FROM testTable WHERE int = 1 AND TEXT_MATCH(string, '(foo) AND (bar)')");
-    testQuery("SELECT * FROM testTable WHERE int = 1 OR TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar')",
-        "SELECT * FROM testTable WHERE int = 1 OR TEXT_MATCH(string, '(foo) AND (bar)')");
+    // The predicates within an OR that are not negated are merged
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') OR TEXT_MATCH(string, 'bar')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(foo) OR (bar)')");
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, '\"foo bar\"') OR TEXT_MATCH(string, 'baz')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(\"foo bar\") OR (baz)')");
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, '\"foo bar\"') OR TEXT_MATCH(string, '/.*ooba.*/')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(\"foo bar\") OR (/.*ooba.*/)')");
+    testQuery("select * from testTable where text_match(string, 'foo') OR text_match(string, 'bar AND baz')",
+        "select * from testTable where text_match(string, '(foo) OR (bar AND baz)')");
+    testQuery("SELECT * FROM testTable WHERE int = 1 AND (TEXT_MATCH(string, 'foo') OR TEXT_MATCH(string, 'bar'))",
+        "SELECT * FROM testTable WHERE int = 1 AND TEXT_MATCH(string, '(foo) OR (bar)')");
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') OR TEXT_MATCH(string, 'bar') OR NOT "
+            + "TEXT_MATCH(string, 'baz')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(foo) OR (bar)') OR NOT TEXT_MATCH(string, 'baz')");
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo1') OR TEXT_MATCH(string1, 'bar1') OR "
+            + "TEXT_MATCH(string2, 'foo2') OR TEXT_MATCH(string2, 'bar2')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, '(foo1) OR (bar1)') OR TEXT_MATCH(string2, '(foo2) OR "
+            + "(bar2)')");
+    // The negated predicates within an AND are merged, with at most one predicate that is not negated
     testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND NOT TEXT_MATCH(string, 'bar')",
         "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(foo) AND NOT (bar)')");
     testQuery("SELECT * FROM testTable WHERE NOT TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar')",
         "SELECT * FROM testTable WHERE TEXT_MATCH(string, 'NOT (foo) AND (bar)')");
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND NOT TEXT_MATCH(string, 'bar') AND NOT "
+            + "TEXT_MATCH(string, 'baz')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(foo) AND NOT (bar) AND NOT (baz)')");
     testQuery("SELECT * FROM testTable WHERE NOT TEXT_MATCH(string, 'foo') AND NOT TEXT_MATCH(string, 'bar')",
         "SELECT * FROM testTable WHERE NOT TEXT_MATCH(string, '(foo) OR (bar)')");
-    testQuery("SELECT * FROM testTable WHERE NOT TEXT_MATCH(string, 'foo') OR NOT TEXT_MATCH(string, 'bar')",
-        "SELECT * FROM testTable WHERE NOT TEXT_MATCH(string, '(foo) AND (bar)')");
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar') OR "
+    testQuery("SELECT * FROM testTable WHERE int = 1 AND TEXT_MATCH(string, 'foo') AND NOT TEXT_MATCH(string, 'bar')",
+        "SELECT * FROM testTable WHERE int = 1 AND TEXT_MATCH(string, '(foo) AND NOT (bar)')");
+    testQuery("SELECT * FROM testTable WHERE int = 1 OR TEXT_MATCH(string, 'foo') AND NOT TEXT_MATCH(string, 'bar')",
+        "SELECT * FROM testTable WHERE int = 1 OR TEXT_MATCH(string, '(foo) AND NOT (bar)')");
+    // A merged predicate is merged again with the predicates of the enclosing AND / OR
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND NOT TEXT_MATCH(string, 'bar') OR "
             + "TEXT_MATCH(string, 'baz')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '((foo) AND (bar)) OR (baz)')");
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '((foo) AND NOT (bar)) OR (baz)')");
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND NOT (TEXT_MATCH(string, 'bar') OR "
+            + "TEXT_MATCH(string, 'baz'))",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(foo) AND NOT ((bar) OR (baz))')");
     testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND (TEXT_MATCH(string, 'bar') OR "
             + "TEXT_MATCH(string, 'baz'))",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(foo) AND ((bar) OR (baz))')");
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo1') AND TEXT_MATCH(string1, 'bar1') OR "
-            + "TEXT_MATCH(string1, 'baz1') AND TEXT_MATCH(string2, 'foo')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, '(foo1) AND (bar1)') OR TEXT_MATCH(string1, 'baz1') AND "
-            + "TEXT_MATCH(string2, 'foo')");
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo1') AND TEXT_MATCH(string1, 'bar1')"
-            + "AND TEXT_MATCH(string2, 'foo2') AND TEXT_MATCH(string2, 'bar2')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, '(foo1) AND (bar1)') AND TEXT_MATCH(string2, '(foo2) AND "
-            + "(bar2)')");
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') OR NOT TEXT_MATCH(string, 'bar')",
-        "SELECT * FROM testTable WHERE NOT TEXT_MATCH(string, 'bar') OR TEXT_MATCH(string, 'foo')");
-    testQuery(
-        "select * from testTable where intCol > 1 AND (text_match(string, 'foo') OR NOT text_match(string, 'bar'))",
-        "select * from testTable where intCol > 1 AND (NOT text_match(string, 'bar') OR text_match(string, 'foo'))");
-    testQuery(
-        "select * from testTable where text_match(string, 'foo') AND text_match(string, 'bar OR baz')",
-        "select * from testTable where text_match(string, '(foo) AND (bar OR baz)')"
-    );
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, '(bar) OR (baz)')");
+    // The predicates on a column of which two or more within an AND are not negated are kept
+    testCannotOptimizeQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar')");
+    testCannotOptimizeQuery(
+        "SELECT * FROM testTable WHERE int = 1 AND TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar')");
+    testCannotOptimizeQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar') AND "
+        + "NOT TEXT_MATCH(string, 'baz')");
+    testCannotOptimizeQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar') OR "
+        + "TEXT_MATCH(string, 'baz')");
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') AND TEXT_MATCH(string1, 'bar') AND NOT "
+            + "TEXT_MATCH(string2, 'baz') AND NOT TEXT_MATCH(string2, 'qux')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') AND TEXT_MATCH(string1, 'bar') AND NOT "
+            + "TEXT_MATCH(string2, '(baz) OR (qux)')");
+    // The negated predicates within an OR are kept
+    testCannotOptimizeQuery(
+        "SELECT * FROM testTable WHERE NOT TEXT_MATCH(string, 'foo') OR NOT TEXT_MATCH(string, 'bar')");
+    testCannotOptimizeQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') OR NOT TEXT_MATCH(string, 'bar')");
+    testCannotOptimizeQuery(
+        "SELECT * FROM testTable WHERE int = 1 AND (TEXT_MATCH(string, 'foo') OR NOT TEXT_MATCH(string, 'bar'))");
 
     // Test cases for TEXT_MATCH with mixed options scenarios
     // Case 1: Same column with multiple text match - some with options, some without options
     // Text match without options should merge, text match with options should remain separate
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND TEXT_MATCH(string, 'bar') AND "
-            + "TEXT_MATCH(string, 'baz', 'parser=CLASSIC')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(foo) AND (bar)') AND "
-            + "TEXT_MATCH(string, 'baz', 'parser=CLASSIC')");
-
-    testCannotOptimizeQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND "
-        + "TEXT_MATCH(string, 'bar', 'parser=STANDARD') AND TEXT_MATCH(string, 'baz', 'parser=STANDARD')");
-
-    testQuery(
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo', 'parser=CLASSIC') AND TEXT_MATCH(string, 'bar') AND "
-            + "TEXT_MATCH(string, 'baz')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo', 'parser=CLASSIC') AND "
-            + "TEXT_MATCH(string, '(bar) AND (baz)')");
-
-    // Case 2: Different columns with or without text match - should not merge
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') AND TEXT_MATCH(string1, 'bar') AND "
-            + "TEXT_MATCH(string2, 'baz')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, '(foo) AND (bar)') AND TEXT_MATCH(string2, 'baz')");
-
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') AND TEXT_MATCH(string2, 'bar') AND "
-            + "TEXT_MATCH(string2, 'baz')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') AND TEXT_MATCH(string2, '(bar) AND (baz)')");
-
-    testCannotOptimizeQuery(
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo', 'parser=CLASSIC') AND TEXT_MATCH(string1, 'bar') AND "
-            + "TEXT_MATCH(string2, 'baz', 'parser=STANDARD')");
-
-    // Case 3: Complex scenarios with OR operators
     testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') OR TEXT_MATCH(string, 'bar') OR "
             + "TEXT_MATCH(string, 'baz', 'parser=CLASSIC')",
         "SELECT * FROM testTable WHERE TEXT_MATCH(string, '(foo) OR (bar)') OR "
             + "TEXT_MATCH(string, 'baz', 'parser=CLASSIC')");
 
-    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') AND TEXT_MATCH(string1, 'bar') OR "
-            + "TEXT_MATCH(string2, 'baz') AND TEXT_MATCH(string2, 'qux')",
-        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, '(foo) AND (bar)') OR "
-            + "TEXT_MATCH(string2, '(baz) AND (qux)')");
+    testCannotOptimizeQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') OR "
+        + "TEXT_MATCH(string, 'bar', 'parser=STANDARD') OR TEXT_MATCH(string, 'baz', 'parser=STANDARD')");
+
+    testQuery(
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo', 'parser=CLASSIC') OR TEXT_MATCH(string, 'bar') OR "
+            + "TEXT_MATCH(string, 'baz')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo', 'parser=CLASSIC') OR "
+            + "TEXT_MATCH(string, '(bar) OR (baz)')");
+
+    // Case 2: Different columns with or without text match - should not merge
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') OR TEXT_MATCH(string1, 'bar') OR "
+            + "TEXT_MATCH(string2, 'baz')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, '(foo) OR (bar)') OR TEXT_MATCH(string2, 'baz')");
+
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') OR TEXT_MATCH(string2, 'bar') OR "
+            + "TEXT_MATCH(string2, 'baz')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') OR TEXT_MATCH(string2, '(bar) OR (baz)')");
+
+    testCannotOptimizeQuery(
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo', 'parser=CLASSIC') OR TEXT_MATCH(string1, 'bar') OR "
+            + "TEXT_MATCH(string2, 'baz', 'parser=STANDARD')");
+
+    // Case 3: Complex scenarios with AND and OR operators
+    testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string1, 'foo') AND NOT TEXT_MATCH(string1, 'bar') OR "
+            + "TEXT_MATCH(string2, 'baz') AND NOT TEXT_MATCH(string2, 'qux')",
+        "SELECT * FROM testTable WHERE TEXT_MATCH(string1, '(foo) AND NOT (bar)') OR "
+            + "TEXT_MATCH(string2, '(baz) AND NOT (qux)')");
 
     // Case 4: Mixed scenarios with NOT operators
     testQuery("SELECT * FROM testTable WHERE TEXT_MATCH(string, 'foo') AND NOT TEXT_MATCH(string, 'bar') AND "

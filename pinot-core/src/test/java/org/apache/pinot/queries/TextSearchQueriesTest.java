@@ -77,6 +77,7 @@ import org.apache.pinot.spi.data.readers.RecordReader;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.*;
@@ -2347,6 +2348,40 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
     assertTrue(errorMsg.contains("Leading wildcard is not allowed") || errorMsg.contains(
             "Failed while searching the text index"),
         "Expected error related to leading wildcard or text search failure, got: " + errorMsg);
+  }
+
+  /// Returns filters of several `TEXT_MATCH` predicates on one column, one of them with a search query of only stop
+  /// words, and the number of documents each filter selects. A search query of only stop words matches no document.
+  /// The other search queries match, in each of the 4 queried segments of 24150 documents: `Java` 12 documents,
+  /// `Python` 6 documents, and both of them 2 documents.
+  @DataProvider
+  public static Object[][] textMatchFiltersWithStopWordsOnly() {
+    List<Object[]> filters = new ArrayList<>();
+    for (String column : List.of(SKILLS_TEXT_COL_DICT_NAME, SKILLS_TEXT_COL_MULTI_TERM_NAME)) {
+      String java = "TEXT_MATCH(" + column + ", 'Java')";
+      String python = "TEXT_MATCH(" + column + ", 'Python')";
+      String stopWords = "TEXT_MATCH(" + column + ", 'the')";
+      filters.add(new Object[]{java + " AND " + stopWords, 0L});
+      filters.add(new Object[]{stopWords + " AND " + java, 0L});
+      filters.add(new Object[]{java + " AND " + stopWords + " AND NOT " + python, 0L});
+      filters.add(new Object[]{java + " AND NOT " + stopWords, 48L});
+      filters.add(new Object[]{stopWords + " AND NOT " + java, 0L});
+      filters.add(new Object[]{"NOT " + java + " AND NOT " + stopWords, 96552L});
+      filters.add(new Object[]{java + " OR " + stopWords, 48L});
+      filters.add(new Object[]{java + " OR " + python + " OR " + stopWords, 64L});
+      filters.add(new Object[]{java + " OR NOT " + stopWords, 96600L});
+      filters.add(new Object[]{"NOT " + java + " OR NOT " + stopWords, 96600L});
+    }
+    return filters.toArray(new Object[0][]);
+  }
+
+  @Test(dataProvider = "textMatchFiltersWithStopWordsOnly")
+  public void testTextFilterOptimizerWithStopWordsOnly(String filter, long expectedCount) {
+    String query = "SELECT count(*) FROM " + TABLE_NAME + " WHERE " + filter;
+    DataSchema expectedDataSchema = new DataSchema(new String[]{"count(*)"}, new ColumnDataType[]{ColumnDataType.LONG});
+    ResultTable expected = new ResultTable(expectedDataSchema, List.<Object[]>of(new Object[]{expectedCount}));
+    QueriesTestUtils.testInterSegmentsResult(getBrokerResponse(query), expected);
+    QueriesTestUtils.testInterSegmentsResult(getBrokerResponseForOptimizedQuery(query, SCHEMA), expected);
   }
 
   @Test
