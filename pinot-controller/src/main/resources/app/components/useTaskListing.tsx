@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import { Box } from '@material-ui/core';
+import Alert from '@material-ui/lab/Alert';
 import { TableData } from 'Models';
 import CustomizedTables from './Table';
 import TaskStatusFilter, { TaskStatus } from './TaskStatusFilter';
@@ -32,16 +33,24 @@ export default function useTaskListing(props) {
   const [tasks, setTasks] = useState<TableData>({ records: [], columns: [] });
   const [statusFilter, setStatusFilter] = useState<'ALL' | TaskStatus>('ALL');
 
-  const fetchData = useCallback(async () => {
-    setFetching(true);
-    const tasksRes = await PinotMethodUtils.getTasksList(tableName, taskType);
-    setTasks(tasksRes);
-    setFetching(false);
-  }, [tableName, taskType]);
-
   useEffect(() => {
-    fetchData();
-  }, [currentTimezone, fetchData]);
+    let active = true;
+    setFetching(true);
+    PinotMethodUtils.getTasksList(tableName, taskType)
+      .then((result) => {
+        if (active) setTasks(result);
+      })
+      .catch((error) => {
+        if (active) {
+          const message = error.response?.data?.error || error.message || 'Unknown error';
+          setTasks({ records: [], columns: [], error: String(message) });
+        }
+      })
+      .finally(() => {
+        if (active) setFetching(false);
+      });
+    return () => { active = false; };
+  }, [tableName, taskType, currentTimezone]);
 
   const filteredTasks = useMemo(() => {
     if (statusFilter === 'ALL') {
@@ -87,7 +96,9 @@ export default function useTaskListing(props) {
   return {
     tasks,
     setTasks,
-    content: !fetching && (
+    content: !fetching && (tasks.error ? (
+      <Alert severity="error">Failed to load tasks: {tasks.error}</Alert>
+    ) : (
       <CustomizedTables
         title="Tasks"
         data={filteredTasks}
@@ -97,6 +108,6 @@ export default function useTaskListing(props) {
         baseURL={`/task-queue/${taskType}/tables/${tableName}/task/`}
         additionalControls={<Box display="flex" alignItems="center">{statusFilterElement}</Box>}
       />
-    )
+    ))
   };
 }
