@@ -739,7 +739,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       for (int request = 1; request <= 2; request++) {
         assertSingleException(handleRequest(handler, sql, null), QueryErrorCode.QUERY_VALIDATION,
             "Second argument of GROOVY must be a string literal");
-        parser.verify(() -> CalciteSqlParser.compileToPinotQuery(innerSql), times(request));
+        parser.verify(() -> CalciteSqlParser.compileWithoutIntervals(innerSql), times(request));
       }
     }
   }
