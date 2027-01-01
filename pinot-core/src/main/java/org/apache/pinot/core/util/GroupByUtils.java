@@ -99,11 +99,20 @@ public final class GroupByUtils {
   public static GroupByResultsBlock buildGroupingSetsResultsBlock(QueryContext queryContext, DataSchema dataSchema,
       GroupKeyGenerator groupKeyGenerator, GroupByResultHolder[] groupByResultHolders, int numGroups,
       int discriminatorColumnIndex, boolean numGroupsLimitReached, boolean numGroupsWarningLimitReached) {
+    return buildGroupingSetsResultsBlock(queryContext, dataSchema, queryContext.getAggregationFunctions(),
+        groupKeyGenerator, groupByResultHolders, numGroups, discriminatorColumnIndex, numGroupsLimitReached,
+        numGroupsWarningLimitReached);
+  }
+
+  public static GroupByResultsBlock buildGroupingSetsResultsBlock(QueryContext queryContext, DataSchema dataSchema,
+      AggregationFunction[] aggregationFunctions, GroupKeyGenerator groupKeyGenerator,
+      GroupByResultHolder[] groupByResultHolders, int numGroups, int discriminatorColumnIndex,
+      boolean numGroupsLimitReached, boolean numGroupsWarningLimitReached) {
     GroupByResultsBlock resultsBlock;
     int perSetTrimSize = queryContext.getGroupingSetSegmentTrimSize();
     int numGroupingSets = queryContext.getGroupingSets().size();
     if (perSetTrimSize > 0 && numGroups > (long) perSetTrimSize * numGroupingSets) {
-      TableResizer tableResizer = new TableResizer(dataSchema, queryContext);
+      TableResizer tableResizer = new TableResizer(dataSchema, false, queryContext, aggregationFunctions);
       List<IntermediateRecord> intermediateRecords =
           tableResizer.trimInSegmentResultsByGroupingSet(groupKeyGenerator, groupByResultHolders, perSetTrimSize,
               discriminatorColumnIndex);
@@ -113,7 +122,7 @@ public final class GroupByUtils {
       resultsBlock.setGroupsTrimmed(true);
     } else {
       AggregationGroupByResult aggregationGroupByResult =
-          new AggregationGroupByResult(groupKeyGenerator, queryContext.getAggregationFunctions(), groupByResultHolders);
+          new AggregationGroupByResult(groupKeyGenerator, aggregationFunctions, groupByResultHolders);
       resultsBlock = new GroupByResultsBlock(dataSchema, aggregationGroupByResult, queryContext);
     }
     resultsBlock.setNumGroupsLimitReached(numGroupsLimitReached);

@@ -182,7 +182,8 @@ public class PinotQueryRuleSets {
 
       // Must run after AGGREGATE_CASE_TO_FILTER and before PinotAggregateExchangeNodeInsertRule (POST_LOGICAL). The
       // rule's class doc says why.
-      PinotApproximateAggregateRewriteRule.INSTANCE
+      PinotApproximateAggregateRewriteRule.INSTANCE,
+      PinotXXH128DistinctCountRule.INSTANCE
   );
 
   // Filter pushdown rules run using a RuleCollection since we want to push down a filter as much as possible in a

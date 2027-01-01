@@ -83,7 +83,7 @@ public class AggregationOperator extends BaseOperator<AggregationResultsBlock> {
   public AggregationOperator(QueryContext queryContext, AggregationInfo aggregationInfo, int numTotalDocs,
       @Nullable boolean[] nonScanResolvable, @Nullable DataSource[] dataSources) {
     _queryContext = queryContext;
-    _aggregationFunctions = queryContext.getAggregationFunctions();
+    _aggregationFunctions = aggregationInfo.getFunctions();
     _projectOperator = aggregationInfo.getProjectOperator();
     _starTreeFunctionColumnPairs = aggregationInfo.getStarTreeFunctionColumnPairs();
     _numTotalDocs = numTotalDocs;

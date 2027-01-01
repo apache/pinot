@@ -58,8 +58,13 @@ public class FilteredAggregationOperator extends BaseOperator<AggregationResults
 
   public FilteredAggregationOperator(QueryContext queryContext, List<AggregationInfo> aggregationInfos,
       long numTotalDocs) {
+    this(queryContext, queryContext.getAggregationFunctions(), aggregationInfos, numTotalDocs);
+  }
+
+  public FilteredAggregationOperator(QueryContext queryContext, AggregationFunction[] aggregationFunctions,
+      List<AggregationInfo> aggregationInfos, long numTotalDocs) {
     _queryContext = queryContext;
-    _aggregationFunctions = queryContext.getAggregationFunctions();
+    _aggregationFunctions = aggregationFunctions;
     _aggregationInfos = aggregationInfos;
     _numTotalDocs = numTotalDocs;
   }
