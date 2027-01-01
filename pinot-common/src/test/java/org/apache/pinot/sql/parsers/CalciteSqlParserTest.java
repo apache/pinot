@@ -582,4 +582,17 @@ public class CalciteSqlParserTest {
     assertTrue(e.getMessage().contains("QUALIFY is not supported by the single-stage query engine"),
         "Unexpected message for query '" + query + "': " + e.getMessage());
   }
+
+  @Test
+  public void testStandardSqlAggregateAliasesAreRewritten() {
+    // STDDEV and VARIANCE are rewritten to Pinot's names when compiled, so servers never receive the alias.
+    PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(
+        "SELECT STDDEV(a), VARIANCE(b), stddev(c), variance(d), STDDEV_SAMP(e) FROM t");
+    List<Expression> selectList = pinotQuery.getSelectList();
+    assertEquals(selectList.get(0).getFunctionCall().getOperator(), "stddevsamp");
+    assertEquals(selectList.get(1).getFunctionCall().getOperator(), "varsamp");
+    assertEquals(selectList.get(2).getFunctionCall().getOperator(), "stddevsamp");
+    assertEquals(selectList.get(3).getFunctionCall().getOperator(), "varsamp");
+    assertEquals(selectList.get(4).getFunctionCall().getOperator(), "stddevsamp");
+  }
 }

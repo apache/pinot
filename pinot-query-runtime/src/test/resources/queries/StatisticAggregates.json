@@ -150,6 +150,11 @@
         "sql": "SELECT AVG(val), COVAR_POP(val, val), COVAR_SAMP(val, val), VAR_POP(val), VAR_SAMP(val), STDDEV_POP(val), STDDEV_SAMP(val) FROM {tbl} WHERE groupingCol='a'"
       },
       {
+        "description": "STDDEV and VARIANCE are standard SQL names for the sample variants",
+        "sql": "SELECT groupingCol, STDDEV(val), VARIANCE(val) FROM {tbl} GROUP BY groupingCol",
+        "h2Sql": "SELECT groupingCol, STDDEV_SAMP(val), VAR_SAMP(val) FROM {tbl} GROUP BY groupingCol"
+      },
+      {
         "sql": "SELECT t1.groupingCol, AVG(t1.val), COVAR_POP(t1.val, t2.val), COVAR_SAMP(t1.val, t2.val), VAR_POP(t1.val + t2.val), VAR_SAMP(t1.val + t2.val), STDDEV_POP(t1.val + t2.val), STDDEV_SAMP(t1.val + t2.val) FROM {tbl} AS t1 LEFT JOIN {tbl2} AS t2 USING (partitionCol) GROUP BY t1.groupingCol"
       }
     ]
