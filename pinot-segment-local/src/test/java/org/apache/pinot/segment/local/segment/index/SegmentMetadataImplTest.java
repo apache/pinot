@@ -773,16 +773,19 @@ public class SegmentMetadataImplTest {
           assertEquals(mapped.getSchema(), eager.getSchema());
         }
       }
-      // An unsupported sidecar version must rebuild from canonical metadata.
-      byte[] unsupportedVersion = Files.readAllBytes(sidecar.toPath());
-      ByteBuffer header = ByteBuffer.wrap(unsupportedVersion).order(ByteOrder.BIG_ENDIAN);
-      header.putInt(4, 3);
-      header.putInt(40, sidecarCrc(unsupportedVersion));
-      Files.write(sidecar.toPath(), unsupportedVersion);
-      try (SegmentMetadataImpl mapped = SegmentMetadataImpl.loadMapped(segmentDir)) {
-        assertEquals(mapped.getSchema(), eager.getSchema());
+      // An unsupported sidecar version must rebuild from canonical metadata. An earlier release left 2, whose field
+      // specs lack the default of a COMPLEX column; 4 stands for a later release, after a rollback.
+      for (int version : new int[]{2, 4}) {
+        byte[] unsupportedVersion = Files.readAllBytes(sidecar.toPath());
+        ByteBuffer header = ByteBuffer.wrap(unsupportedVersion).order(ByteOrder.BIG_ENDIAN);
+        header.putInt(4, version);
+        header.putInt(40, sidecarCrc(unsupportedVersion));
+        Files.write(sidecar.toPath(), unsupportedVersion);
+        try (SegmentMetadataImpl mapped = SegmentMetadataImpl.loadMapped(segmentDir)) {
+          assertEquals(mapped.getSchema(), eager.getSchema());
+        }
+        assertEquals(ByteBuffer.wrap(Files.readAllBytes(sidecar.toPath())).order(ByteOrder.BIG_ENDIAN).getInt(4), 3);
       }
-      assertEquals(ByteBuffer.wrap(Files.readAllBytes(sidecar.toPath())).order(ByteOrder.BIG_ENDIAN).getInt(4), 2);
     } finally {
       FileUtils.deleteQuietly(segmentDir);
     }

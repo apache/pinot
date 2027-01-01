@@ -637,10 +637,42 @@ public class ColumnMetadataImpl implements ColumnMetadata {
           }
         }
         // Deliberately not interned (see the method doc): only the children above are shared.
-        return new ComplexFieldSpec(fieldName, dataType, true, childFieldSpecs);
+        ComplexFieldSpec complexFieldSpec = new ComplexFieldSpec(fieldName, dataType, true, childFieldSpecs);
+        Object complexDefaultNullValue = extractComplexDefaultNullValue(column, dataType, config);
+        if (complexDefaultNullValue != null) {
+          complexFieldSpec.setDefaultNullValue(complexDefaultNullValue);
+        }
+        return complexFieldSpec;
       default:
         throw new IllegalStateException("Unsupported field type: " + fieldType);
     }
+  }
+
+  /// Returns the custom default null value of a COMPLEX column, or `null` when the metadata holds none or holds the
+  /// type default, which a new [ComplexFieldSpec] already has. Without this the column reads back with the type
+  /// default, and a column added with a custom default never matches the schema, so every load rebuilds it.
+  ///
+  /// The segment creator writes the default as JSON, escaped like a STRING default. Older segments hold it unescaped,
+  /// which the legacy list delimiter splits on its commas, so the raw property is rejoined first; a backslash before a
+  /// comma is lost in that form, and a default that no longer parses reads as the type default, as it did before
+  /// COMPLEX defaults were read, rather than fail to load the segment.
+  @Nullable
+  private static Object extractComplexDefaultNullValue(String column, DataType dataType,
+      PropertiesConfiguration config) {
+    Object rawDefaultNullValue = config.getProperty(Column.getKeyFor(column, Column.DEFAULT_NULL_VALUE));
+    if (rawDefaultNullValue == null) {
+      return null;
+    }
+    String defaultNullValueString =
+        CommonsConfigurationUtils.recoverSpecialCharacterInPropertyValue(rejoinJson(rawDefaultNullValue));
+    Object defaultNullValue;
+    try {
+      defaultNullValue = FieldSpec.getDefaultNullValue(FieldType.COMPLEX, dataType, defaultNullValueString);
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
+    return defaultNullValue.equals(FieldSpec.getDefaultNullValue(FieldType.COMPLEX, dataType, null)) ? null
+        : defaultNullValue;
   }
 
   /// Returns the `defaultNullValue` literal to hand to the [FieldSpec] constructor: `null` when the literal parses to

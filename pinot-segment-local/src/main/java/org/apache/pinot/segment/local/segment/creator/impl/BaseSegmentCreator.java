@@ -734,9 +734,14 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
     properties.setProperty(getKeyFor(column, IS_SINGLE_VALUED), String.valueOf(fieldSpec.isSingleValueField()));
     DataType storedType = dataType.getStoredType();
     String defaultNullValueStr = fieldSpec.getDefaultNullValueString();
-    if (storedType == DataType.STRING) {
+    if (fieldType == FieldType.COMPLEX) {
+      defaultNullValueStr = escapeSurrogates(defaultNullValueStr);
+    }
+    if (storedType == DataType.STRING || fieldType == FieldType.COMPLEX) {
       // NOTE: Do not limit length of default null value because we need exact value to determine whether the default
       //       null value changes
+      // A COMPLEX default is JSON: escaped like a STRING one, so the list delimiter neither splits it on its commas nor
+      // drops a backslash before one.
       defaultNullValueStr = CommonsConfigurationUtils.replaceSpecialCharacterInPropertyValue(defaultNullValueStr);
     }
     if (defaultNullValueStr != null) {
@@ -766,6 +771,23 @@ public abstract class BaseSegmentCreator implements SegmentCreator {
         addFieldSpec(properties, ComplexFieldSpec.getFullChildName(column, entry.getKey()), entry.getValue());
       }
     }
+  }
+
+  /// Writes the surrogate characters of a JSON text, such as the two that make up an emoji, as JSON unicode escapes.
+  /// They only occur inside its strings, so it still parses to the same value, whereas
+  /// [CommonsConfigurationUtils#replaceSpecialCharacterInPropertyValue(String)] rejects a value holding them and the
+  /// default would not be recorded.
+  private static String escapeSurrogates(String json) {
+    StringBuilder escaped = new StringBuilder(json.length());
+    for (int i = 0; i < json.length(); i++) {
+      char c = json.charAt(i);
+      if (Character.isSurrogate(c)) {
+        escaped.append(String.format("\\u%04x", (int) c));
+      } else {
+        escaped.append(c);
+      }
+    }
+    return escaped.toString();
   }
 
   /// Adds column min/max value information to the properties configuration.
