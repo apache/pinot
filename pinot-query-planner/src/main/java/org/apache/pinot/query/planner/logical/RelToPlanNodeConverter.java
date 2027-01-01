@@ -1134,6 +1134,26 @@ public final class RelToPlanNodeConverter {
         return isArray ? ColumnDataType.UUID_ARRAY : ColumnDataType.UUID;
       case MAP:
         return ColumnDataType.MAP;
+      // An interval of weeks to seconds is a number of milliseconds, as in Calcite and in the single-stage engine.
+      case INTERVAL_DAY:
+      case INTERVAL_DAY_HOUR:
+      case INTERVAL_DAY_MINUTE:
+      case INTERVAL_DAY_SECOND:
+      case INTERVAL_HOUR:
+      case INTERVAL_HOUR_MINUTE:
+      case INTERVAL_HOUR_SECOND:
+      case INTERVAL_MINUTE:
+      case INTERVAL_MINUTE_SECOND:
+      case INTERVAL_SECOND:
+        return isArray ? ColumnDataType.LONG_ARRAY : ColumnDataType.LONG;
+      // Years, quarters and months have no fixed number of milliseconds. RexExpressionUtils adds them to a time with
+      // calendar arithmetic, and no other use of them has a value that Pinot could compute.
+      case INTERVAL_YEAR:
+      case INTERVAL_YEAR_MONTH:
+      case INTERVAL_MONTH:
+        throw new IllegalArgumentException(
+            "Unsupported use of an interval of months, quarters or years: they have no fixed length, so only a "
+                + "constant number of them can be added to or subtracted from a time value.");
       case OTHER:
       case ANY:
         return ColumnDataType.OBJECT;
