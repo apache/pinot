@@ -407,6 +407,21 @@ public class MultiColumnLuceneTextIndexReader implements MultiColumnTextIndexRea
   }
 
   @Override
+  public DocScorer createDocScorer(String column, String searchQuery, @Nullable String optionsString,
+      @Nullable TextScoreStats globalStats, int numDocs) {
+    try {
+      Query query = parseQuery(column, searchQuery, optionsString);
+      IndexSearcher searcher = LuceneTextScoreStatsUtils.scoringSearcher(_indexSearcher, query, column, globalStats);
+      return new LuceneDocScorer(searcher, query, _docIdTranslator, column, searchQuery);
+    } catch (QueryException e) {
+      throw e;
+    } catch (Exception e) {
+      throw new RuntimeException(
+          "Caught exception while scoring the text index for column: " + column + " search query:" + searchQuery, e);
+    }
+  }
+
+  @Override
   public TextScoreStats getTextScoreStats(String column, String searchQuery, @Nullable String optionsString) {
     try {
       return LuceneTextScoreStatsUtils.collect(_indexSearcher, parseQuery(column, searchQuery, optionsString), column);

@@ -88,6 +88,20 @@ public interface MultiColumnTextIndexReader extends TextIndexReader {
             + getClass().getSimpleName());
   }
 
+  /// Column-aware counterpart of [TextIndexReader#createDocScorer(String, String, TextScoreStats, int)].
+  ///
+  /// The default implementation eagerly calls [#getDocScores(String, String, String, TextScoreStats, int)] so existing
+  /// implementations keep their current behavior (including single-snapshot consistency for consuming segments).
+  default DocScorer createDocScorer(String column, String searchQuery, @Nullable String optionsString,
+      @Nullable TextScoreStats globalStats, int numDocs) {
+    Int2FloatMap scores = getDocScores(column, searchQuery, optionsString, globalStats, numDocs);
+    return (docIds, length, output) -> {
+      for (int i = 0; i < length; i++) {
+        output[i] = scores.getOrDefault(docIds[i], 0f);
+      }
+    };
+  }
+
   /// Column-aware counterpart of [TextIndexReader#getTextScoreStats].
   default TextScoreStats getTextScoreStats(String column, String searchQuery, @Nullable String optionsString) {
     throw new UnsupportedOperationException(
@@ -102,6 +116,12 @@ public interface MultiColumnTextIndexReader extends TextIndexReader {
 
   @Override
   default Int2FloatMap getDocScores(String searchQuery, @Nullable String optionsString,
+      @Nullable TextScoreStats globalStats, int numDocs) {
+    throw new UnsupportedOperationException("Multi-column text index requires column name to score!");
+  }
+
+  @Override
+  default DocScorer createDocScorer(String searchQuery, @Nullable String optionsString,
       @Nullable TextScoreStats globalStats, int numDocs) {
     throw new UnsupportedOperationException("Multi-column text index requires column name to score!");
   }

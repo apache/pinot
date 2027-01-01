@@ -74,6 +74,34 @@ public class LuceneDocScoreCollectorTest {
         LuceneDocScoreCollector cancelled = LuceneDocScoreCollector.forConsumingSegment(10);
         cancelled.markShouldCancel();
         expectThrows(CancellationException.class, () -> cancelled.collectScores(searcher, query));
+
+        // Filtered collection: contiguous range, sparse sorted, unsorted with duplicates, single, empty
+        Int2FloatMap contiguous = new LuceneDocScoreCollector(docId -> 9 - docId,
+            LuceneDocScoreCollector.allowedDocIdsPredicate(new int[]{0, 1, 2, 3}, 4)).collectScores(searcher, query);
+        assertEquals(contiguous.keySet(), Set.of(1, 3));
+        assertEquals(contiguous.get(1), scores.get(1));
+        assertEquals(contiguous.get(3), scores.get(3));
+
+        Int2FloatMap sparse = new LuceneDocScoreCollector(docId -> 9 - docId,
+            LuceneDocScoreCollector.allowedDocIdsPredicate(new int[]{2, 5, 9}, 3)).collectScores(searcher, query);
+        assertEquals(sparse.keySet(), Set.of(5, 9));
+        assertEquals(sparse.get(5), scores.get(5));
+        assertEquals(sparse.get(9), scores.get(9));
+
+        Int2FloatMap unsortedWithDuplicates = new LuceneDocScoreCollector(docId -> 9 - docId,
+            LuceneDocScoreCollector.allowedDocIdsPredicate(new int[]{9, 3, 3, 2}, 4)).collectScores(searcher, query);
+        assertEquals(unsortedWithDuplicates.keySet(), Set.of(3, 9));
+        assertEquals(unsortedWithDuplicates.get(3), scores.get(3));
+        assertEquals(unsortedWithDuplicates.get(9), scores.get(9));
+
+        Int2FloatMap single = new LuceneDocScoreCollector(docId -> 9 - docId,
+            LuceneDocScoreCollector.allowedDocIdsPredicate(new int[]{7}, 1)).collectScores(searcher, query);
+        assertEquals(single.keySet(), Set.of(7));
+        assertEquals(single.get(7), scores.get(7));
+
+        Int2FloatMap empty = new LuceneDocScoreCollector(docId -> 9 - docId,
+            LuceneDocScoreCollector.allowedDocIdsPredicate(new int[]{1, 3}, 0)).collectScores(searcher, query);
+        assertEquals(empty.keySet(), Set.of());
       }
     }
   }
