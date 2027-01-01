@@ -146,6 +146,10 @@ public class ArithmeticFunctions {
   // when multiplying by Math.pow(10, scale) for rounding
   @ScalarFunction
   public static double truncate(double a, int scale) {
+    if (Double.isNaN(a) || Double.isInfinite(a)) {
+      // Same as roundDecimal: NaN and +/- Inf are returned as is, BigDecimal cannot represent them
+      return a;
+    }
     return BigDecimal.valueOf(a).setScale(scale, RoundingMode.DOWN).doubleValue();
   }
 

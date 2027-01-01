@@ -80,12 +80,29 @@ public class TruncateDecimalTransformFunctionTest extends BaseTransformFunctionT
 
   @Test
   public void testTruncateNaNAndInfinity() {
-    testTruncateLiteralNoScale(
+    testTruncateNonFinite(
         String.format("truncate((%s - %s) / (%s - %s))", INT_SV_COLUMN, INT_SV_COLUMN, INT_SV_COLUMN, INT_SV_COLUMN),
         Double.NaN);
-    testTruncateLiteralNoScale(String.format("truncate(1.0 / (%s - %s))", INT_SV_COLUMN, INT_SV_COLUMN),
+    testTruncateNonFinite(String.format("truncate(1.0 / (%s - %s))", INT_SV_COLUMN, INT_SV_COLUMN),
         Double.POSITIVE_INFINITY);
-    testTruncateLiteralNoScale(String.format("truncate(-1.0 / (%s - %s))", INT_SV_COLUMN, INT_SV_COLUMN),
+    testTruncateNonFinite(String.format("truncate(-1.0 / (%s - %s))", INT_SV_COLUMN, INT_SV_COLUMN),
+        Double.NEGATIVE_INFINITY);
+  }
+
+  @Test
+  public void testTruncateNaNAndInfinityWithScale() {
+    String nan = String.format("(%s - %s) / (%s - %s)", INT_SV_COLUMN, INT_SV_COLUMN, INT_SV_COLUMN, INT_SV_COLUMN);
+    String positiveInfinity = String.format("1.0 / (%s - %s)", INT_SV_COLUMN, INT_SV_COLUMN);
+    String negativeInfinity = String.format("-1.0 / (%s - %s)", INT_SV_COLUMN, INT_SV_COLUMN);
+    // literal scale
+    testTruncateNonFinite(String.format("truncate(%s, 2)", nan), Double.NaN);
+    testTruncateNonFinite(String.format("truncate(%s, 2)", positiveInfinity), Double.POSITIVE_INFINITY);
+    testTruncateNonFinite(String.format("truncate(%s, 2)", negativeInfinity), Double.NEGATIVE_INFINITY);
+    // scale from a column
+    testTruncateNonFinite(String.format("truncate(%s, %s)", nan, INT_SV_COLUMN), Double.NaN);
+    testTruncateNonFinite(String.format("truncate(%s, %s)", positiveInfinity, INT_SV_COLUMN),
+        Double.POSITIVE_INFINITY);
+    testTruncateNonFinite(String.format("truncate(%s, %s)", negativeInfinity, INT_SV_COLUMN),
         Double.NEGATIVE_INFINITY);
   }
 
@@ -93,7 +110,7 @@ public class TruncateDecimalTransformFunctionTest extends BaseTransformFunctionT
     return BigDecimal.valueOf(a).setScale(b, RoundingMode.DOWN).doubleValue();
   }
 
-  private void testTruncateLiteralNoScale(String expressionString, double expectedValue) {
+  private void testTruncateNonFinite(String expressionString, double expectedValue) {
     ExpressionContext expression = RequestContextUtils.getExpression(expressionString);
     TransformFunction transformFunction = TransformFunctionFactory.get(expression, _dataSourceMap);
     Assert.assertTrue(transformFunction instanceof TruncateDecimalTransformFunction);
