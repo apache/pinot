@@ -1079,9 +1079,9 @@ public class DateTimeFunctions {
 
   private static long dateTrunc(String unit, long timeValue, String inputTimeUnit, ISOChronology chronology,
       String outputTimeUnit) {
-    return TimeUnit.valueOf(outputTimeUnit.toUpperCase()).convert(DateTimeUtils.getTimestampField(chronology, unit)
-            .roundFloor(TimeUnit.MILLISECONDS.convert(timeValue, TimeUnit.valueOf(inputTimeUnit.toUpperCase()))),
-        TimeUnit.MILLISECONDS);
+    long millis = TimeUnit.MILLISECONDS.convert(timeValue, TimeUnit.valueOf(inputTimeUnit.toUpperCase()));
+    long start = DateTimeUtils.truncateMillis(DateTimeUtils.getTimestampField(chronology, unit), millis);
+    return TimeUnit.valueOf(outputTimeUnit.toUpperCase()).convert(start, TimeUnit.MILLISECONDS);
   }
 
   /// Aligns a given timestamp to the bin boundary at or before it, where bins are defined by the specified duration

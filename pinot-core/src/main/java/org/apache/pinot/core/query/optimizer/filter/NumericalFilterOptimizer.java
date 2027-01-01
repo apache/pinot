@@ -538,7 +538,7 @@ public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
 
   /// @return field data type extracted from the expression. null if we can't determine the type.
   @Nullable
-  private static DataType getDataType(Expression expression, Schema schema) {
+  static DataType getDataType(Expression expression, Schema schema) {
     if (expression.getType() == ExpressionType.IDENTIFIER) {
       String column = expression.getIdentifier().getName();
       FieldSpec fieldSpec = schema.getFieldSpecFor(column);

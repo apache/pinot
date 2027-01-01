@@ -19,14 +19,17 @@
 package org.apache.pinot.core.operator.transform.function;
 
 import com.google.common.base.Preconditions;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.apache.pinot.common.function.DateTimeUtils;
 import org.apache.pinot.common.function.TimeZoneKey;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.core.operator.ColumnContext;
 import org.apache.pinot.core.operator.blocks.ValueBlock;
 import org.apache.pinot.core.operator.transform.TransformResultMetadata;
+import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.joda.time.DateTimeField;
 import org.roaringbitmap.RoaringBitmap;
 
@@ -109,13 +112,31 @@ public class DateTruncTransformFunction extends BaseTransformFunction {
   public long[] transformToLongValuesSV(ValueBlock valueBlock) {
     int length = valueBlock.getNumDocs();
     initLongValuesSV(length);
+    if (_nullHandlingEnabled && _mainTransformFunction.getResultMetadata().getDataType() == DataType.STRING) {
+      RoaringBitmap nulls = _mainTransformFunction.getNullBitmap(valueBlock);
+      if (nulls != null && !nulls.isEmpty()) {
+        // The default null placeholder ("null") cannot be parsed as a long.
+        // Column readers require integral strings. BaseTransformFunction uses BigDecimal for expressions.
+        boolean column = _mainTransformFunction instanceof IdentifierTransformFunction;
+        String[] values = _mainTransformFunction.transformToStringValuesSV(valueBlock);
+        RoaringBitmapUtils.forEachUnset(length, nulls.getIntIterator(), (from, to) -> {
+          for (int i = from; i < to; i++) {
+            _longValuesSV[i] = truncate(column ? Long.parseLong(values[i]) : new BigDecimal(values[i]).longValue());
+          }
+        });
+        return _longValuesSV;
+      }
+    }
     long[] input = _mainTransformFunction.transformToLongValuesSV(valueBlock);
     for (int i = 0; i < length; i++) {
-      _longValuesSV[i] =
-          _outputTimeUnit.convert(_field.roundFloor(TimeUnit.MILLISECONDS.convert(input[i], _inputTimeUnit)),
-              TimeUnit.MILLISECONDS);
+      _longValuesSV[i] = truncate(input[i]);
     }
     return _longValuesSV;
+  }
+
+  private long truncate(long value) {
+    long millis = TimeUnit.MILLISECONDS.convert(value, _inputTimeUnit);
+    return _outputTimeUnit.convert(DateTimeUtils.truncateMillis(_field, millis), TimeUnit.MILLISECONDS);
   }
 
   @Override

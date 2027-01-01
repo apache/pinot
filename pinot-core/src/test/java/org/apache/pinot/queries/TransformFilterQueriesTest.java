@@ -56,6 +56,7 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
 
   private static final int NUM_ROWS = 4;
 
+  private Schema _schema;
   private IndexSegment _indexSegment;
   private List<IndexSegment> _indexSegments;
 
@@ -78,7 +79,10 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
     GenericRow record = new GenericRow();
     record.putValue(INT_COLUMN, intValue);
     record.putValue(STRING_COLUMN, stringValue);
+    record.putValue("ts", intValue == 1 ? "1700000000" : null);
 
+    record.putValue("valDouble", intValue == 1 ? 1.5 : null);
+    record.putValue("valLong", intValue == 1 ? 1L : null);
     return record;
   }
 
@@ -93,11 +97,15 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
     rows.add(createRecord(3, "carrot"));
     rows.add(createRecord(4, "fruit"));
 
-    Schema schema = new Schema.SchemaBuilder().addSingleValueDimension(INT_COLUMN, FieldSpec.DataType.INT)
-        .addSingleValueDimension(STRING_COLUMN, FieldSpec.DataType.STRING).build();
+    _schema = new Schema.SchemaBuilder().addSingleValueDimension(INT_COLUMN, FieldSpec.DataType.INT)
+        .addSingleValueDimension(STRING_COLUMN, FieldSpec.DataType.STRING)
+        .addSingleValueDimension("ts", FieldSpec.DataType.STRING)
+        .addSingleValueDimension("valDouble", FieldSpec.DataType.DOUBLE)
+        .addSingleValueDimension("valLong", FieldSpec.DataType.LONG).build();
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(TABLE_NAME)
         .setNoDictionaryColumns(List.of(STRING_COLUMN, INT_COLUMN)).build();
-    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, schema);
+    SegmentGeneratorConfig config = new SegmentGeneratorConfig(tableConfig, _schema);
+    config.setDefaultNullHandlingEnabled(true);
     config.setOutDir(INDEX_DIR.getPath());
     config.setTableName(TABLE_NAME);
     config.setSegmentName(SEGMENT_NAME);
@@ -116,6 +124,45 @@ public class TransformFilterQueriesTest extends BaseQueriesTest {
   public void tearDown() {
     _indexSegment.destroy();
     FileUtils.deleteQuietly(INDEX_DIR);
+  }
+
+  @Test
+  public void testDateTruncNullableString() {
+    String query = "SELECT COUNT(*) FROM testTable WHERE dateTrunc('SECOND', ts, 'SECONDS') = 1700000000 "
+        + "OPTION(enableNullHandling=true)";
+    assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], 4L);
+    for (String condition : List.of("", "intColumn = 1 AND ")) {
+      query = "SELECT COUNT(*) FROM testTable WHERE " + condition
+          + "dateTrunc('SECOND', CAST(valDouble AS VARCHAR), 'SECONDS') = 1 OPTION(enableNullHandling=true)";
+      assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], 4L);
+    }
+  }
+
+  @Test
+  public void testDateTruncImpossibleRange() {
+    for (String comparison : List.of("< '-9223372036854775808'", "> 9223372036854775807")) {
+      String filter = "dateTrunc('DAY', valLong) " + comparison;
+      String query = "SELECT COUNT(*) FROM testTable WHERE " + filter + " OPTION(enableNullHandling=true)";
+      assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], 0L);
+      query = "SELECT COUNT(*) FROM testTable WHERE NOT (" + filter + ") OPTION(enableNullHandling=true)";
+      assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], 4L);
+    }
+  }
+
+  @Test
+  public void testDateTruncInputTypes() {
+    // Exercise the actual input evaluators. The four rows have intColumn values 1..4.
+    for (String filter : List.of(
+        "dateTrunc('SECOND', CAST(intColumn + 1699999999 AS FLOAT), 'SECONDS') = 1700000000",
+        "dateTrunc('SECOND', CAST(CAST(intColumn + 999999998 AS INT) AS VARCHAR), 'SECONDS') = 999999999",
+        "dateTrunc('SECOND', COALESCE(intColumn, intColumn), 'SECONDS') = 2147483647",
+        "dateTrunc('SECOND', CAST(intColumn AS INT), 'SECONDS') < -2147483648",
+        "dateTrunc('SECOND', CAST(intColumn + 2147483642 AS INT), 'SECONDS') = 2147483646")) {
+      String query = "SELECT COUNT(*) FROM testTable WHERE " + filter;
+      Object expected = getBrokerResponse(query).getResultTable().getRows().get(0)[0];
+      assertEquals(getBrokerResponseForOptimizedQuery(query, _schema).getResultTable().getRows().get(0)[0], expected,
+          filter);
+    }
   }
 
   @Test
