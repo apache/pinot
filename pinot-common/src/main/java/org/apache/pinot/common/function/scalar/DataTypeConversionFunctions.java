@@ -19,6 +19,7 @@
 package org.apache.pinot.common.function.scalar;
 
 import com.google.common.base.Preconditions;
+import com.google.common.primitives.Ints;
 import java.math.BigDecimal;
 import java.util.Base64;
 import org.apache.pinot.spi.annotations.ScalarFunction;
@@ -85,20 +86,37 @@ public class DataTypeConversionFunctions {
         try {
           return Integer.parseInt(stringValue);
         } catch (NumberFormatException e) {
-          // If the value is not parseable as an integer, try to parse it as a double.
-          return (int) Double.parseDouble(stringValue);
+          return Ints.saturatedCast(parseDecimalAsLong(stringValue));
         }
       } else {
         try {
           // This step will try to parse the string as a timestamp or a long.
           return TimestampUtils.toMillisSinceEpoch(stringValue);
         } catch (Exception e) {
-          // If the value is not parseable as a timestamp or a long, try to parse it as a double.
-          return (long) Double.parseDouble(stringValue);
+          return parseDecimalAsLong(stringValue);
         }
       }
     }
     return targetDataType.convert(value, sourceType);
+  }
+
+  // Truncate decimal text before it can round across an integer boundary in double precision.
+  // Clamp out-of-range values to preserve the narrowing behavior of the previous double cast.
+  private static long parseDecimalAsLong(String value) {
+    BigDecimal decimal;
+    try {
+      decimal = new BigDecimal(value);
+    } catch (NumberFormatException e) {
+      // Keep support for floating-point literals such as NaN, Infinity and hexadecimal floats.
+      return (long) Double.parseDouble(value);
+    }
+    if (decimal.compareTo(BigDecimal.valueOf(Long.MAX_VALUE)) > 0) {
+      return Long.MAX_VALUE;
+    }
+    if (decimal.compareTo(BigDecimal.valueOf(Long.MIN_VALUE)) < 0) {
+      return Long.MIN_VALUE;
+    }
+    return decimal.longValue();
   }
 
   /// Converts [BigDecimal] to bytes.
