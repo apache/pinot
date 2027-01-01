@@ -60,6 +60,13 @@ import org.apache.pinot.common.utils.config.QueryOptionsUtils;
 public class ReplicaGroupInstanceSelector extends BaseInstanceSelector {
   private static final int UNRANKED = Integer.MAX_VALUE;
 
+  /// Spreads the fail-open segments over the number of replica groups to query, as the normal selection does.
+  @Override
+  protected int getFailOpenRotation(Map<String, String> queryOptions) {
+    Integer numReplicaGroupsToQuery = QueryOptionsUtils.getNumReplicaGroupsToQuery(queryOptions);
+    return numReplicaGroupsToQuery != null && numReplicaGroupsToQuery > 1 ? numReplicaGroupsToQuery : 1;
+  }
+
   @Override
   public SelectionResult select(Collection<String> segments, int requestId, SegmentStates segmentStates,
       Map<String, String> queryOptions) {
