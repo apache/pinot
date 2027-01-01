@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 import org.apache.pinot.broker.routing.adaptiveserverselector.ServerSelectionContext;
+import org.apache.pinot.core.transport.ServerInstance;
 
 
 /// Narrows the candidates of each segment to the ones in the query's ordered preferred pools (the
@@ -38,19 +39,29 @@ import org.apache.pinot.broker.routing.adaptiveserverselector.ServerSelectionCon
 /// All the segments of a group share the same candidates, so they get the same considered candidates. In particular,
 /// strict replica-group routing still selects the same instance for all the segments of a partition.
 ///
+/// A candidate's pool is read from the live enabled servers (the routing manager refreshes them on every instance
+/// config change), not from the pool that [SegmentInstanceCandidate] cached when the segment groups were built. The
+/// cached pool can be stale: a server that is ONLINE in the external view before it is enabled gets the fallback pool,
+/// and a pool that is added or changed on a running server does not rebuild the groups. Reading it live keeps the
+/// preference right without waiting for the table's next assignment change.
+///
 /// Not thread safe. One instance per query.
 final class PreferredPoolFilter {
   // Marks a group where no candidate is in a preferred pool, so all the candidates are considered
   private static final int[] ALL_CANDIDATES = new int[0];
 
   private final int[] _preferredPools;
+  @Nullable
+  private final Map<String, ServerInstance> _enabledServers;
   // Considered candidate indexes per routing; the routings of a query are few as they are shared by the groups
   private final Map<GroupRouting, int[]> _candidateIndexesByRouting = new IdentityHashMap<>();
   // Last looked up routing, as consecutive segments often belong to the same group
   private GroupRouting _lastRouting;
   private int[] _lastCandidateIndexes;
 
-  private PreferredPoolFilter(List<Integer> orderedPreferredPools) {
+  private PreferredPoolFilter(List<Integer> orderedPreferredPools,
+      @Nullable Map<String, ServerInstance> enabledServers) {
+    _enabledServers = enabledServers;
     int numPools = orderedPreferredPools.size();
     _preferredPools = new int[numPools];
     for (int i = 0; i < numPools; i++) {
@@ -59,10 +70,14 @@ final class PreferredPoolFilter {
   }
 
   /// Returns the filter for the ordered preferred pools of the given query, or `null` when the query has none.
+  ///
+  /// @param enabledServers the live enabled servers by instance id, which give the candidates' current pools, or
+  ///     `null` to use the cached pools (only selectors built without the routing manager's servers, in tests)
   @Nullable
-  static PreferredPoolFilter forQuery(ServerSelectionContext ctx) {
+  static PreferredPoolFilter forQuery(ServerSelectionContext ctx,
+      @Nullable Map<String, ServerInstance> enabledServers) {
     List<Integer> orderedPreferredPools = ctx.getOrderedPreferredPools();
-    return orderedPreferredPools.isEmpty() ? null : new PreferredPoolFilter(orderedPreferredPools);
+    return orderedPreferredPools.isEmpty() ? null : new PreferredPoolFilter(orderedPreferredPools, enabledServers);
   }
 
   /// Returns the number of considered candidates of the given routing, which must have candidates.
@@ -92,10 +107,14 @@ final class PreferredPoolFilter {
   private int[] computeCandidateIndexes(GroupRouting routing) {
     List<SegmentInstanceCandidate> candidates = routing.getCandidates();
     int numCandidates = candidates.size();
+    int[] candidatePools = new int[numCandidates];
+    for (int i = 0; i < numCandidates; i++) {
+      candidatePools[i] = getPool(candidates.get(i));
+    }
     for (int pool : _preferredPools) {
       int numInPool = 0;
-      for (int i = 0; i < numCandidates; i++) {
-        if (candidates.get(i).getPool() == pool) {
+      for (int candidatePool : candidatePools) {
+        if (candidatePool == pool) {
           numInPool++;
         }
       }
@@ -103,7 +122,7 @@ final class PreferredPoolFilter {
         int[] candidateIndexes = new int[numInPool];
         int index = 0;
         for (int i = 0; i < numCandidates; i++) {
-          if (candidates.get(i).getPool() == pool) {
+          if (candidatePools[i] == pool) {
             candidateIndexes[index++] = i;
           }
         }
@@ -111,5 +130,12 @@ final class PreferredPoolFilter {
       }
     }
     return ALL_CANDIDATES;
+  }
+
+  /// Returns the pool of the live enabled server of the candidate, or the cached pool when the server is not enabled
+  /// (such a candidate is not selected anyway).
+  private int getPool(SegmentInstanceCandidate candidate) {
+    ServerInstance server = _enabledServers != null ? _enabledServers.get(candidate.getInstance()) : null;
+    return server != null ? server.getPool() : candidate.getPool();
   }
 }

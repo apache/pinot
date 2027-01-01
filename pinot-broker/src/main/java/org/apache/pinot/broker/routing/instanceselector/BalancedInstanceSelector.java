@@ -52,9 +52,10 @@ public class BalancedInstanceSelector extends BaseInstanceSelector {
       collector = selectAdaptive(segments, segmentStates, ctx);
     } else if (ctx.isUseFixedReplica()) {
       collector = selectSameCandidateIndex(segments, segmentStates, _tableNameHashForFixedReplicaRouting,
-          PreferredPoolFilter.forQuery(ctx));
+          PreferredPoolFilter.forQuery(ctx, _enabledServerStore));
     } else {
-      collector = selectRoundRobin(segments, requestId, segmentStates, PreferredPoolFilter.forQuery(ctx));
+      collector = selectRoundRobin(segments, requestId, segmentStates,
+          PreferredPoolFilter.forQuery(ctx, _enabledServerStore));
     }
     collector.emitPoolSegQueries(_brokerMetrics, queryOptions);
     return collector.build();

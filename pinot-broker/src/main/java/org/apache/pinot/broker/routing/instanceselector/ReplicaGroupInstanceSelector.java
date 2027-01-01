@@ -92,7 +92,7 @@ public class ReplicaGroupInstanceSelector extends BaseInstanceSelector {
     // With fixed replica routing, the candidate index is derived from the raw table name instead of the request id
     int baseIndex = ctx.isUseFixedReplica() ? _tableNameHashForFixedReplicaRouting : requestId;
     // Without the adaptive server selection, the preferred pools narrow the candidates the rule below applies to
-    PreferredPoolFilter preferredPoolFilter = PreferredPoolFilter.forQuery(ctx);
+    PreferredPoolFilter preferredPoolFilter = PreferredPoolFilter.forQuery(ctx, _enabledServerStore);
     SelectionCollector collector = numReplicaGroupsToQuery != null && numReplicaGroupsToQuery > 1
         ? selectRotatingCandidateIndex(segments, segmentStates, baseIndex, numReplicaGroupsToQuery, preferredPoolFilter)
         : selectSameCandidateIndex(segments, segmentStates, baseIndex, preferredPoolFilter);

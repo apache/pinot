@@ -192,6 +192,45 @@ public class PreferredPoolSelectionTest {
     assertEquals(poolsUsed, Set.of(0, 1));
   }
 
+  /// The filter reads each candidate's pool from the live enabled servers, not from the pool cached in the segment
+  /// groups. The cache can be stale: after a restart, a server that is ONLINE in the external view before it is
+  /// enabled is cached with the fallback pool, and a pool added or changed on a running server does not rebuild the
+  /// groups until the table's next assignment change.
+  @Test(dataProvider = "selectorTypes")
+  public void testPoolsAreReadFromTheLiveServers(String selectorType) {
+    Map<String, ServerInstance> liveServers = liveServers(POOLS);
+    BaseInstanceSelector selector = newSelector(selectorType, liveServers);
+    Map<String, Integer> fallbackPools = new HashMap<>();
+    for (String instance : POOLS.keySet()) {
+      fallbackPools.put(instance, -1);
+    }
+
+    // Restart: the cached pools are the fallback pool, the live servers have their pools
+    for (int requestId = 0; requestId < 4; requestId++) {
+      Map<String, String> segmentToInstance = select(selector, MIRROR_SEGMENTS, requestId,
+          Map.of(QueryOptionKey.ORDERED_PREFERRED_POOLS, "0"), segmentStates(fallbackPools));
+      for (Map.Entry<String, String> entry : segmentToInstance.entrySet()) {
+        assertEquals((int) POOLS.get(entry.getValue()), 0,
+            selectorType + " request " + requestId + " read " + entry.getKey() + " outside pool 0");
+      }
+    }
+
+    // Pool changed on running servers: the live pools are swapped, the cached pools are the old ones
+    Map<String, Integer> swappedPools = new HashMap<>();
+    for (Map.Entry<String, Integer> entry : POOLS.entrySet()) {
+      swappedPools.put(entry.getKey(), 1 - entry.getValue());
+    }
+    liveServers.putAll(liveServers(swappedPools));
+    for (int requestId = 0; requestId < 4; requestId++) {
+      Map<String, String> segmentToInstance = select(selector, MIRROR_SEGMENTS, requestId,
+          Map.of(QueryOptionKey.ORDERED_PREFERRED_POOLS, "0"), segmentStates(POOLS));
+      for (Map.Entry<String, String> entry : segmentToInstance.entrySet()) {
+        assertEquals((int) swappedPools.get(entry.getValue()), 0,
+            selectorType + " request " + requestId + " read " + entry.getKey() + " outside the new pool 0");
+      }
+    }
+  }
+
   @Test
   public void testPreferredPoolFilter() {
     SegmentInstanceCandidate a0 = new SegmentInstanceCandidate(S3A, true, 0, 0);
@@ -217,18 +256,34 @@ public class PreferredPoolSelectionTest {
     assertEquals(pool9.select(routing, 4), 1);
 
     assertNull(PreferredPoolFilter.forQuery(
-        new ServerSelectionContext(Map.of(), new InstanceSelectorConfig(false, 300, false))));
+        new ServerSelectionContext(Map.of(), new InstanceSelectorConfig(false, 300, false)), liveServers(POOLS)));
   }
 
   private static PreferredPoolFilter newFilter(String pools) {
     Map<String, String> queryOptions = Map.of(QueryOptionKey.ORDERED_PREFERRED_POOLS, pools);
     return PreferredPoolFilter.forQuery(
-        new ServerSelectionContext(queryOptions, new InstanceSelectorConfig(false, 300, false)));
+        new ServerSelectionContext(queryOptions, new InstanceSelectorConfig(false, 300, false)), liveServers(POOLS));
   }
 
   private static Map<String, String> select(BaseInstanceSelector selector, List<String> segments, int requestId,
       Map<String, String> queryOptions) {
-    return getSegmentToInstanceMap(selector.select(segments, requestId, segmentStates(), new HashMap<>(queryOptions)));
+    return select(selector, segments, requestId, queryOptions, segmentStates());
+  }
+
+  private static Map<String, String> select(BaseInstanceSelector selector, List<String> segments, int requestId,
+      Map<String, String> queryOptions, SegmentStates segmentStates) {
+    return getSegmentToInstanceMap(selector.select(segments, requestId, segmentStates, new HashMap<>(queryOptions)));
+  }
+
+  /// Returns enabled servers, by instance id, in the given pools.
+  private static Map<String, ServerInstance> liveServers(Map<String, Integer> pools) {
+    Map<String, ServerInstance> servers = new HashMap<>();
+    for (Map.Entry<String, Integer> entry : pools.entrySet()) {
+      ServerInstance serverInstance = mock(ServerInstance.class);
+      when(serverInstance.getPool()).thenReturn(entry.getValue());
+      servers.put(entry.getKey(), serverInstance);
+    }
+    return servers;
   }
 
   /// The candidates of every segment, in instance order. Segments sharing a list share a group.
@@ -249,13 +304,18 @@ public class PreferredPoolSelectionTest {
   }
 
   private static SegmentStates segmentStates() {
+    return segmentStates(POOLS);
+  }
+
+  /// The segment states of [#layout()], with the given pools cached in the candidates.
+  private static SegmentStates segmentStates(Map<String, Integer> cachedPools) {
     Map<List<String>, List<SegmentInstanceCandidate>> groups = new HashMap<>();
     Map<String, List<SegmentInstanceCandidate>> candidatesMap = new HashMap<>();
     for (Map.Entry<String, List<String>> entry : layout().entrySet()) {
       candidatesMap.put(entry.getKey(), groups.computeIfAbsent(entry.getValue(), instances -> {
         List<SegmentInstanceCandidate> candidates = new ArrayList<>();
         for (int i = 0; i < instances.size(); i++) {
-          candidates.add(new SegmentInstanceCandidate(instances.get(i), true, POOLS.get(instances.get(i)), i));
+          candidates.add(new SegmentInstanceCandidate(instances.get(i), true, cachedPools.get(instances.get(i)), i));
         }
         return candidates;
       }));
@@ -264,6 +324,10 @@ public class PreferredPoolSelectionTest {
   }
 
   private static BaseInstanceSelector newSelector(String selectorType) {
+    return newSelector(selectorType, liveServers(POOLS));
+  }
+
+  private static BaseInstanceSelector newSelector(String selectorType, Map<String, ServerInstance> serverMap) {
     TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName("testTable")
         .setRoutingConfig(new RoutingConfig(null, null, selectorType, false)).build();
     Map<String, List<Pair<String, String>>> segmentState = new HashMap<>();
@@ -276,12 +340,6 @@ public class PreferredPoolSelectionTest {
     }
     IdealState idealState = ReplicaGroupSelectorTest.createIdealState(segmentState);
     ExternalView externalView = ReplicaGroupSelectorTest.createExternalView(segmentState);
-    Map<String, ServerInstance> serverMap = new HashMap<>();
-    for (Map.Entry<String, Integer> entry : POOLS.entrySet()) {
-      ServerInstance serverInstance = mock(ServerInstance.class);
-      when(serverInstance.getPool()).thenReturn(entry.getValue());
-      serverMap.put(entry.getKey(), serverInstance);
-    }
     // No adaptive server selector: the default NO_OP routing
     return (BaseInstanceSelector) InstanceSelectorFactory.getInstanceSelector(tableConfig,
         mock(ZkHelixPropertyStore.class), mock(BrokerMetrics.class), null, new PinotConfiguration(Map.of()),
