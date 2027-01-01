@@ -19,10 +19,12 @@
 package org.apache.pinot.segment.local.segment.creator.impl.stats;
 
 import com.clearspring.analytics.stream.cardinality.HyperLogLogPlus;
+import com.google.common.base.Preconditions;
 import java.math.BigDecimal;
 import java.util.HashSet;
 import java.util.Set;
 import javax.annotation.Nullable;
+import org.apache.pinot.segment.local.segment.creator.impl.stats.StringColumnPreIndexStatsCollector.CLPStatsCollector;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.config.table.FieldConfig;
@@ -45,8 +47,10 @@ import org.slf4j.LoggerFactory;
 ///   At this point in the Pinot process, the type consistency of a key should already be enforced.
 ///   So if such a case is encountered, it will be raised as an exception during collect()
 /// Doesn't handle MAP data type as MapColumnPreIndexStatsCollector is optimized for no-dictionary collection
+/// For a CLP-compressed column, also collects the CLP stats the CLP forward index writer needs. Those grow with the
+/// distinct log types and dictionary variables, not with the distinct values.
 @SuppressWarnings({"rawtypes", "unchecked"})
-public class NoDictColumnStatisticsCollector extends AbstractColumnStatisticsCollector {
+public class NoDictColumnStatisticsCollector extends AbstractColumnStatisticsCollector implements CLPStatsProvider {
   private static final Logger LOGGER = LoggerFactory.getLogger(NoDictColumnStatisticsCollector.class);
   // Track exact uniques up to a threshold to avoid small-N underestimation and test flakiness
   private static final int EXACT_UNIQUE_TRACKING_THRESHOLD = 2048;
@@ -64,6 +68,9 @@ public class NoDictColumnStatisticsCollector extends AbstractColumnStatisticsCol
   private final HyperLogLogPlus _hllPlus;
   // Single-threaded: simple Set is sufficient; set to null once threshold exceeded to cap memory
   private Set<Object> _exactUniques = new HashSet<>();
+  // Set only for CLP-compressed columns
+  @Nullable
+  private final CLPStatsCollector _clpStatsCollector;
 
   public NoDictColumnStatisticsCollector(String column, StatsCollectorConfig statsCollectorConfig) {
     super(column, statsCollectorConfig);
@@ -73,6 +80,7 @@ public class NoDictColumnStatisticsCollector extends AbstractColumnStatisticsCol
     _hllPlus = new HyperLogLogPlus(
         CommonConstants.Helix.DEFAULT_HYPERLOGLOG_PLUS_P,
         CommonConstants.Helix.DEFAULT_HYPERLOGLOG_PLUS_SP);
+    _clpStatsCollector = createCLPStatsCollector(_fieldConfig);
     LOGGER.info("Initialized NoDictColumnStatisticsCollector for column: {}", column);
   }
 
@@ -88,7 +96,15 @@ public class NoDictColumnStatisticsCollector extends AbstractColumnStatisticsCol
     _hllPlus = new HyperLogLogPlus(
         CommonConstants.Helix.DEFAULT_HYPERLOGLOG_PLUS_P,
         CommonConstants.Helix.DEFAULT_HYPERLOGLOG_PLUS_SP);
+    _clpStatsCollector = createCLPStatsCollector(_fieldConfig);
     LOGGER.info("Initialized NoDictColumnStatisticsCollector for column: {}", fieldSpec.getName());
+  }
+
+  @Nullable
+  private static CLPStatsCollector createCLPStatsCollector(@Nullable FieldConfig fieldConfig) {
+    return fieldConfig != null && fieldConfig.getCompressionCodec() == FieldConfig.CompressionCodec.CLP
+        ? new CLPStatsCollector()
+        : null;
   }
 
   @Override
@@ -104,6 +120,7 @@ public class NoDictColumnStatisticsCollector extends AbstractColumnStatisticsCol
         updateMinMax(comparable);
         updateHllPlus(value);
         trackExactUnique(value);
+        collectCLPStats(value);
         if (!_isFixedWidth) {
           int length = getValueLength(value);
           _minLength = Math.min(_minLength, length);
@@ -162,6 +179,7 @@ public class NoDictColumnStatisticsCollector extends AbstractColumnStatisticsCol
       updateMinMax(comparable);
       updateHllPlus(entry);
       trackExactUnique(entry);
+      collectCLPStats(entry);
       if (!_isFixedWidth) {
         int length = getValueLength(entry);
         _minLength = Math.min(_minLength, length);
@@ -280,8 +298,24 @@ public class NoDictColumnStatisticsCollector extends AbstractColumnStatisticsCol
   }
 
   @Override
+  public CLPStats getCLPStats() {
+    Preconditions.checkState(_sealed, "The collector must be sealed before calling getCLPStats");
+    Preconditions.checkState(_clpStatsCollector != null, "Column: %s is not CLP compressed", _fieldSpec.getName());
+    return _clpStatsCollector.getCLPStats();
+  }
+
+  @Override
   public void seal() {
+    if (!_sealed && _clpStatsCollector != null) {
+      _clpStatsCollector.seal();
+    }
     _sealed = true;
+  }
+
+  private void collectCLPStats(Object value) {
+    if (_clpStatsCollector != null) {
+      _clpStatsCollector.collect((String) value);
+    }
   }
 
   private void updateHllPlus(Object value) {
