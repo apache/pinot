@@ -286,6 +286,7 @@ public class PinotQueryRuleSets {
       PinotAggregateExchangeNodeInsertRule.WithoutSort.INSTANCE,
       PinotWindowSplitRule.INSTANCE,
       PinotWindowExchangeNodeInsertRule.INSTANCE,
+      PinotMatchExchangeNodeInsertRule.INSTANCE,
       PinotSetOpExchangeNodeInsertRule.INSTANCE,
 
       // remove exchanges when there's duplicates
