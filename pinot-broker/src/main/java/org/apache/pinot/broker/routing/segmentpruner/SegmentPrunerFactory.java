@@ -163,6 +163,9 @@ public class SegmentPrunerFactory {
           tableNameWithType, timeColumn);
       return null;
     }
+    if (!TimeSegmentPruner.isEligible(timeFieldSpec)) {
+      return null;
+    }
     LOGGER.info("Using TimeRangePruner on time column: {} for table: {} with DateTimeFieldSpec: {}", timeColumn,
         tableNameWithType, timeFieldSpec);
     return new TimeSegmentPruner(tableConfig, timeFieldSpec);
