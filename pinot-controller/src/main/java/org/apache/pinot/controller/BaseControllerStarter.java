@@ -37,9 +37,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import javax.inject.Singleton;
 import javax.net.ssl.SSLContext;
+import javax.ws.rs.container.ContainerRequestContext;
+import javax.ws.rs.container.ContainerRequestFilter;
+import javax.ws.rs.container.PreMatching;
+import javax.ws.rs.core.Response;
 import nl.altindag.ssl.SSLFactory;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -82,6 +87,7 @@ import org.apache.pinot.common.metrics.ValidationMetrics;
 import org.apache.pinot.common.minion.InMemoryTaskManagerStatusCache;
 import org.apache.pinot.common.minion.TaskGeneratorMostRecentRunInfo;
 import org.apache.pinot.common.minion.TaskManagerStatusCache;
+import org.apache.pinot.common.utils.ExceptionUtils;
 import org.apache.pinot.common.utils.PinotAppConfigs;
 import org.apache.pinot.common.utils.ServiceStartableUtils;
 import org.apache.pinot.common.utils.ServiceStatus;
@@ -245,6 +251,8 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   protected DefaultClusterConfigChangeHandler _clusterConfigChangeHandler;
   private final Object _ingestionGroovyPolicyLock = new Object();
   private boolean _ingestionGroovyPolicyActive;
+  @Nullable
+  private ControllerAdminApiApplication _drainingAdminApp;
   @Nullable
   private ContinuousJfrStarter _continuousJfrStarter;
   protected MaterializedViewConsistencyManager _materializedViewConsistencyManager;
@@ -500,27 +508,119 @@ public abstract class BaseControllerStarter implements ServiceStartable {
     try {
       startController();
     } catch (Throwable t) {
-      try {
-        stopAdminApp();
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-      } catch (Exception e) {
-        t.addSuppressed(e);
-      }
+      cleanupFailedStart(t);
       throw t;
+    }
+  }
+
+  /// A failed starter is never registered with the service manager, so it cannot rely on a later stop().
+  /// Release the resources this instance acquired without shutting down shared registries or PinotFS.
+  private void cleanupFailedStart(Throwable failure) {
+    // Stop accepting requests immediately. Scheduler shutdown can block on running jobs.
+    boolean interrupted = false;
+    try {
+      stopAdminApp();
+    } catch (InterruptedException e) {
+      interrupted = true;
+    } catch (Exception e) {
+      ExceptionUtils.suppress(e, failure);
+    }
+    cleanup(failure, _continuousJfrStarter, ContinuousJfrStarter::close);
+    cleanup(failure, _periodicTaskScheduler, PeriodicTaskScheduler::stop);
+    cleanup(failure, _taskManager, PinotTaskManager::stopScheduler);
+    cleanup(failure, _leadControllerManager, LeadControllerManager::stop);
+    cleanup(failure, _pinotLLCRealtimeSegmentManager, PinotLLCRealtimeSegmentManager::stop);
+    cleanup(failure, _materializedViewConsistencyManager, MaterializedViewConsistencyManager::stop);
+    cleanup(failure, _helixResourceManager, manager -> {
+      if (manager.getSegmentDeletionManager() != null) {
+        manager.stop();
+      }
+    });
+    // Even if another cleanup failed, the closed API must no longer own lead-controller partitions.
+    cleanup(failure, _helixParticipantManager, HelixManager::disconnect);
+    cleanup(failure, _helixControllerManager, HelixManager::disconnect);
+    cleanup(failure, _connectionManager, PoolingHttpClientConnectionManager::close);
+    cleanup(failure, _executorService, this::shutdownControllerExecutor);
+    cleanup(failure, _rebalancerExecutorService, ExecutorService::shutdownNow);
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static <T> void cleanup(Throwable failure, @Nullable T resource, Consumer<T> action) {
+    if (resource != null) {
+      try {
+        action.accept(resource);
+      } catch (Exception e) {
+        ExceptionUtils.suppress(e, failure);
+      }
     }
   }
 
   private void stopAdminApp()
       throws InterruptedException {
-    if (_adminApp != null) {
-      _adminApp.stop();
-      if (!_adminApp.awaitRequests(10L, TimeUnit.SECONDS)) {
-        LOGGER.warn("Admin API requests are still running, keeping the ingestion Groovy setting of this controller");
-        return;
+    if (_adminApp == null) {
+      return;
+    }
+    _adminApp.stop();
+    boolean drained = false;
+    try {
+      drained = _adminApp.awaitRequests(10L, TimeUnit.SECONDS);
+    } finally {
+      if (drained) {
+        setIngestionGroovyPolicyActive(false);
+      } else {
+        releasePolicyAfterRequests(_adminApp);
       }
     }
-    setIngestionGroovyPolicyActive(false);
+  }
+
+  private void shutdownControllerExecutor(ExecutorService executor) {
+    boolean draining;
+    synchronized (_ingestionGroovyPolicyLock) {
+      draining = _drainingAdminApp != null;
+    }
+    if (draining) {
+      // MultiHttpRequest waits for one completion per submitted task. Dropping queued tasks would strand the
+      // request and prevent the controller from releasing its Groovy policy.
+      executor.shutdown();
+    } else {
+      executor.shutdownNow();
+    }
+  }
+
+  /// The service manager drops the starter after stop() returns. If the bounded wait timed out or was interrupted,
+  /// keep the policy until the last request exits, independently of the controller's own executors.
+  private void releasePolicyAfterRequests(ControllerAdminApiApplication adminApp) {
+    synchronized (_ingestionGroovyPolicyLock) {
+      if (_drainingAdminApp == adminApp) {
+        return;
+      }
+      _drainingAdminApp = adminApp;
+    }
+    LOGGER.warn("Deferring release of the controller's ingestion Groovy setting until admin API requests finish");
+    Thread.startVirtualThread(() -> {
+      adminApp.awaitRequestsUninterruptibly();
+      synchronized (_ingestionGroovyPolicyLock) {
+        if (_drainingAdminApp == adminApp) {
+          setIngestionGroovyPolicyActive(false);
+        }
+      }
+    });
+  }
+
+  /// Grizzly opens its listeners before startup finishes. Reject requests until the controller can commit writes
+  /// without losing pending MV invalidations on rollback. The startup thread publishes readiness to Jersey workers.
+  @PreMatching
+  private static final class StartupFilter implements ContainerRequestFilter {
+    private volatile boolean _ready;
+
+    @Override
+    public void filter(ContainerRequestContext request) {
+      if (!_ready) {
+        request.abortWith(Response.status(Response.Status.SERVICE_UNAVAILABLE).build());
+      }
+    }
   }
 
   private void startController()
@@ -532,6 +632,11 @@ public abstract class BaseControllerStarter implements ServiceStartable {
 
     // Set up controller metrics
     initControllerMetrics();
+
+    StartupFilter startupFilter = new StartupFilter();
+    if (_adminApp != null) {
+      _adminApp.register(startupFilter);
+    }
 
     switch (_controllerMode) {
       case DUAL:
@@ -554,10 +659,11 @@ public abstract class BaseControllerStarter implements ServiceStartable {
         _config.getProperty(CommonConstants.Groovy.GROOVY_INGESTION_STATIC_ANALYZER_CONFIG,
             _config.getProperty(CommonConstants.Groovy.GROOVY_ALL_STATIC_ANALYZER_CONFIG)));
 
-    ServiceStatus.setServiceStatusCallback(_helixParticipantInstanceId,
-        new ServiceStatus.MultipleCallbackServiceStatusCallback(_serviceStatusCallbackList));
     _controllerMetrics.addTimedValue(ControllerTimer.STARTUP_SUCCESS_DURATION_MS,
         System.currentTimeMillis() - startTimeMs, TimeUnit.MILLISECONDS);
+    ServiceStatus.setServiceStatusCallback(_helixParticipantInstanceId,
+        new ServiceStatus.MultipleCallbackServiceStatusCallback(_serviceStatusCallbackList));
+    startupFilter._ready = true;
   }
 
   private void setUpHelixController() {
@@ -1091,6 +1197,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
   @VisibleForTesting
   void setIngestionGroovyPolicyActive(boolean active) {
     synchronized (_ingestionGroovyPolicyLock) {
+      _drainingAdminApp = null;
       _ingestionGroovyPolicyActive = active;
       GroovyFunctionEvaluator.setControllerIngestionGroovyDisabled(this,
           active && _config.isDisableIngestionGroovy());
@@ -1323,8 +1430,6 @@ public abstract class BaseControllerStarter implements ServiceStartable {
       try {
         stopAdminApp();
       } catch (InterruptedException e) {
-        LOGGER.warn("Interrupted while waiting for admin API requests, keeping the ingestion Groovy setting of this "
-            + "controller");
         interrupted = true;
       }
 
@@ -1343,7 +1448,7 @@ public abstract class BaseControllerStarter implements ServiceStartable {
       _connectionManager.close();
 
       LOGGER.info("Shutting down executor service");
-      _executorService.shutdownNow();
+      shutdownControllerExecutor(_executorService);
       _executorService.awaitTermination(10L, TimeUnit.SECONDS);
       _rebalancerExecutorService.shutdownNow();
       _rebalancerExecutorService.awaitTermination(10L, TimeUnit.SECONDS);

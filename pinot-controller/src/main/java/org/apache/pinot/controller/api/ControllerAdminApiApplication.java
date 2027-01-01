@@ -20,6 +20,7 @@ package org.apache.pinot.controller.api;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.common.util.concurrent.Uninterruptibles;
 import io.swagger.jaxrs.listing.SwaggerSerializers;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -174,6 +175,11 @@ public class ControllerAdminApiApplication extends ResourceConfig {
       }
     }
     return true;
+  }
+
+  /// Waits for all request executors captured by [#stop] to terminate, including after a bounded wait expires.
+  public void awaitRequestsUninterruptibly() {
+    _stoppedRequestExecutors.forEach(Uninterruptibles::awaitTerminationUninterruptibly);
   }
 
   private class CorsFilter implements ContainerResponseFilter {

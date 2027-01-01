@@ -106,7 +106,7 @@ public class PinotTaskManager extends ControllerPeriodicTask<Void> {
   protected final ResourceUtilizationManager _resourceUtilizationManager;
 
   // For cron-based scheduling
-  protected final Scheduler _scheduler;
+  protected volatile Scheduler _scheduler;
   protected final boolean _skipLateCronSchedule;
   protected final int _maxCronScheduleDelayInSeconds;
   protected final Map<String, Map<String, String>> _tableTaskTypeToCronExpressionMap = new ConcurrentHashMap<>();
@@ -172,15 +172,6 @@ public class PinotTaskManager extends ControllerPeriodicTask<Void> {
     _skipLateCronSchedule = controllerConf.isSkipLateCronSchedule();
     _maxCronScheduleDelayInSeconds = controllerConf.getMaxCronScheduleDelayInSeconds();
     _isPinotTaskManagerSchedulerEnabled = controllerConf.isPinotTaskManagerSchedulerEnabled();
-    if (_isPinotTaskManagerSchedulerEnabled) {
-      try {
-        _scheduler = new StdSchedulerFactory().getScheduler();
-      } catch (SchedulerException e) {
-        throw new RuntimeException("Caught exception while setting up the scheduler", e);
-      }
-    } else {
-      _scheduler = null;
-    }
 
     _taskQueueMaxSize = controllerConf.getPinotTaskQueueMaxSize();
     int rawMaxDeletes = controllerConf.getPinotTaskQueueMaxDeletesPerCycle();
@@ -212,23 +203,46 @@ public class PinotTaskManager extends ControllerPeriodicTask<Void> {
     }
   }
 
+  private static Scheduler createScheduler()
+      throws SchedulerException {
+    // Quartz shares schedulers by name within a JVM. Give each task manager its own scheduler after Quartz
+    // loads the configured properties and system overrides.
+    StdSchedulerFactory factory = new StdSchedulerFactory() {
+      @Override
+      public void initialize(Properties properties) {
+        String name = properties.getProperty(PROP_SCHED_INSTANCE_NAME, "PinotTaskManager");
+        properties.setProperty(PROP_SCHED_INSTANCE_NAME, name + "-" + UUID.randomUUID());
+        super.initialize(properties);
+      }
+    };
+    return factory.getScheduler();
+  }
+
   public void init() {
-    if (_isPinotTaskManagerSchedulerEnabled) {
+    if (!_isPinotTaskManagerSchedulerEnabled) {
+      return;
+    }
+    synchronized (_zkTableConfigChangeListener) {
+      if (_scheduler != null) {
+        return;
+      }
+      // A plugin constructor can fail after super() returns. Allocate Quartz workers only once the controller
+      // owns this manager and can shut them down even if start() fails.
       try {
+        _scheduler = createScheduler();
         _scheduler.start();
-        synchronized (_zkTableConfigChangeListener) {
-          // Subscribe child changes before reading the data to avoid missing changes
-          LOGGER.info("Check and subscribe to tables change under PropertyStore path: {}", TABLE_CONFIG_PARENT_PATH);
-          _pinotHelixResourceManager.getPropertyStore()
-              .subscribeChildChanges(TABLE_CONFIG_PARENT_PATH, _zkTableConfigChangeListener);
-          List<String> tables = _pinotHelixResourceManager.getPropertyStore()
-              .getChildNames(TABLE_CONFIG_PARENT_PATH, AccessOption.PERSISTENT);
-          if (CollectionUtils.isNotEmpty(tables)) {
-            checkTableConfigChanges(tables);
-          }
-        }
       } catch (SchedulerException e) {
         throw new RuntimeException("Caught exception while setting up the scheduler", e);
+      }
+
+      // Subscribe child changes before reading the data to avoid missing changes
+      LOGGER.info("Check and subscribe to tables change under PropertyStore path: {}", TABLE_CONFIG_PARENT_PATH);
+      _pinotHelixResourceManager.getPropertyStore()
+          .subscribeChildChanges(TABLE_CONFIG_PARENT_PATH, _zkTableConfigChangeListener);
+      List<String> tables = _pinotHelixResourceManager.getPropertyStore()
+          .getChildNames(TABLE_CONFIG_PARENT_PATH, AccessOption.PERSISTENT);
+      if (CollectionUtils.isNotEmpty(tables)) {
+        checkTableConfigChanges(tables);
       }
     }
   }
