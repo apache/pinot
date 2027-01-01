@@ -642,21 +642,56 @@ public class ArrayFunctions {
   }
 
   /// Length of the `float` sequence `start, start + inc, ...` bounded by `end`, inclusive. The step count is computed
-  /// in `float` arithmetic, as the single-stage engine always did.
+  /// in `float` arithmetic, as the single-stage engine always did, and snapped up to the nearest integer when
+  /// floating-point rounding leaves `(end - start) / inc` slightly below an integer that still stays within `end` in
+  /// exact decimal arithmetic (using the shortest decimal representation of each `float` argument).
   private static int generatedArrayLength(float start, float end, float inc) {
     checkFloatingPointArguments(start, end, inc);
-    // TODO: decimal steps such as 0.1 are not exact in binary, so this can drop the end; see apache/pinot#19814
-    return checkGeneratedArrayLength((long) ((end - start) / inc + 1) - 1);
+    float rawSteps = (end - start) / inc;
+    if (Float.isFinite(rawSteps) && rawSteps < MAX_GENERATED_ARRAY_LENGTH) {
+      float nearest = (float) Math.rint(rawSteps);
+      if (nearest > rawSteps && Float.isFinite(start + nearest * inc)) {
+        float tolerance =
+            (Math.ulp(start) + Math.ulp(end) + nearest * Math.ulp(inc)) / Math.abs(inc) + Math.ulp(rawSteps);
+        if (nearest - rawSteps <= tolerance) {
+          long nearestSteps = (long) nearest;
+          BigDecimal endpoint = new BigDecimal(Float.toString(start))
+              .add(new BigDecimal(Float.toString(inc)).multiply(BigDecimal.valueOf(nearestSteps)));
+          int cmp = endpoint.compareTo(new BigDecimal(Float.toString(end)));
+          if (inc > 0 ? cmp <= 0 : cmp >= 0) {
+            return checkGeneratedArrayLength(nearestSteps);
+          }
+        }
+      }
+    }
+    return checkGeneratedArrayLength((long) rawSteps);
   }
 
-  /// Length of the `double` sequence `start, start + inc, ...` bounded by `end`, inclusive.
+  /// Length of the `double` sequence `start, start + inc, ...` bounded by `end`, inclusive. The step count is snapped
+  /// up to the nearest integer when floating-point rounding leaves `(end - start) / inc` slightly below an integer
+  /// that still stays within `end` in exact decimal arithmetic (using the shortest decimal representation of each
+  /// `double` argument).
   private static int generatedArrayLength(double start, double end, double inc) {
     checkFloatingPointArguments(start, end, inc);
-    // Adding 1 before truncating matches the length the single-stage engine always computed. It absorbs part of the
-    // rounding error of decimal steps, so 0.1 to 0.3 by 0.1 keeps its end.
-    // TODO: it does not absorb all of it, so 0.1 to 0.7 by 0.1 still drops its end; see apache/pinot#19814
+    double rawSteps = (end - start) / inc;
+    if (Double.isFinite(rawSteps) && rawSteps < MAX_GENERATED_ARRAY_LENGTH) {
+      double nearest = Math.rint(rawSteps);
+      if (nearest > rawSteps && Double.isFinite(start + nearest * inc)) {
+        double tolerance =
+            (Math.ulp(start) + Math.ulp(end) + nearest * Math.ulp(inc)) / Math.abs(inc) + Math.ulp(rawSteps);
+        if (nearest - rawSteps <= tolerance) {
+          long nearestSteps = (long) nearest;
+          BigDecimal endpoint = BigDecimal.valueOf(start)
+              .add(BigDecimal.valueOf(inc).multiply(BigDecimal.valueOf(nearestSteps)));
+          int cmp = endpoint.compareTo(BigDecimal.valueOf(end));
+          if (inc > 0 ? cmp <= 0 : cmp >= 0) {
+            return checkGeneratedArrayLength(nearestSteps);
+          }
+        }
+      }
+    }
     // A span too wide for a long saturates the cast at Long.MAX_VALUE, which the length check below rejects.
-    return checkGeneratedArrayLength((long) ((end - start) / inc + 1) - 1);
+    return checkGeneratedArrayLength((long) rawSteps);
   }
 
   private static void checkFloatingPointArguments(double start, double end, double inc) {
