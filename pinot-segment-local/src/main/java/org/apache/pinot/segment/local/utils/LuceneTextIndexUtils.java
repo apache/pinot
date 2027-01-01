@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.local.utils;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
@@ -40,6 +41,7 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.Collector;
+import org.apache.lucene.search.DocIdStream;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.PrefixQuery;
@@ -407,12 +409,24 @@ public class LuceneTextIndexUtils {
   }
 
   /// Counts matches without recording them, taking [Weight#count] where a leaf can answer from index
-  /// metadata and collecting otherwise.
+  /// metadata and counting what the bulk scorer hands over otherwise.
+  ///
+  /// Lucene's bulk scorers (`DenseConjunctionBulkScorer`, `BooleanScorer`) hand over a window of matches at a time as
+  /// a [DocIdStream], with deleted documents already masked out. Each window is counted with one call, as
+  /// [org.apache.lucene.search.TotalHitCountCollector] does, instead of the [LeafCollector] default that replays it
+  /// doc by doc. Ranges reach the same method through the [LeafCollector#collectRange] default.
   ///
   /// Mirrors [LuceneDocIdCollector]'s termination handling: a termination is converted to
   /// [CollectionTerminatedException] so Lucene unwinds cleanly, and the real reason is read back later from
-  /// [QueryThreadContext#getTerminateException].
-  private static final class CountingCollector implements Collector {
+  /// [QueryThreadContext#getTerminateException]. As on the per-document path, termination is checked on the first
+  /// document of a leaf and each time the leaf's count crosses a multiple of the check interval
+  /// ([QueryThreadContext#CHECK_TERMINATION_AND_SAMPLE_USAGE_RECORD_MASK] + 1); a window that crosses several is
+  /// checked once, since counting it does no per-document work. A window that hits termination is not counted, so a
+  /// terminated count is partial, as it was before.
+  @VisibleForTesting
+  static final class CountingCollector implements Collector {
+    private static final int CHECK_MASK = QueryThreadContext.CHECK_TERMINATION_AND_SAMPLE_USAGE_RECORD_MASK;
+
     private Weight _weight;
     private int _totalHits;
 
@@ -440,7 +454,7 @@ public class LuceneTextIndexUtils {
         throw new CollectionTerminatedException();
       }
       return new LeafCollector() {
-        private int _numCollected;
+        private int _numCounted;
 
         @Override
         public void setScorer(Scorable scorer) {
@@ -449,12 +463,28 @@ public class LuceneTextIndexUtils {
 
         @Override
         public void collect(int doc) {
-          try {
-            QueryThreadContext.checkTerminationAndSampleUsagePeriodically(_numCollected++, "LuceneCountCollector");
-          } catch (RuntimeException e) {
-            throw new CollectionTerminatedException();
+          add(1);
+        }
+
+        @Override
+        public void collect(DocIdStream stream)
+            throws IOException {
+          add(stream.count());
+        }
+
+        private void add(int numDocs) {
+          int numCounted = _numCounted + numDocs;
+          // Check when the interval index of the last counted document, (n - 1) / (CHECK_MASK + 1), changes. It
+          // starts at -1, so the first document is always checked.
+          if (((_numCounted - 1) & ~CHECK_MASK) != ((numCounted - 1) & ~CHECK_MASK)) {
+            try {
+              QueryThreadContext.checkTerminationAndSampleUsage("LuceneCountCollector");
+            } catch (RuntimeException e) {
+              throw new CollectionTerminatedException();
+            }
           }
-          _totalHits++;
+          _numCounted = numCounted;
+          _totalHits += numDocs;
         }
       };
     }
