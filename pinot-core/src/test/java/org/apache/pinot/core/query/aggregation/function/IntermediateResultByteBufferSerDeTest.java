@@ -415,6 +415,7 @@ public class IntermediateResultByteBufferSerDeTest {
         {DISTINCT_COUNT_BITMAP, denseBitmap, 14},
         {new DistinctCountBitmapMVAggregationFunction(List.of(COLUMN), false), sparseBitmap, 14},
         {new DistinctCountHLLAggregationFunction(List.of(COLUMN), false), hyperLogLog, 6},
+        {new DistinctCountHLLXXH3AggregationFunction(List.of(COLUMN), false), hyperLogLog, 6},
         {new DistinctCountHLLMVAggregationFunction(List.of(COLUMN), false), hyperLogLog, 6},
         {new DistinctCountRawHLLAggregationFunction(List.of(COLUMN), false), hyperLogLog, 6},
         {new DistinctCountRawHLLMVAggregationFunction(List.of(COLUMN), false), hyperLogLog, 6},
