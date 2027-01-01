@@ -3646,6 +3646,20 @@ public class TableConfigUtilsTest {
   }
 
   @Test
+  public void testValidatePartialUpsertBigDecimal() {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
+        .addSingleValueDimension("pk", DataType.STRING)
+        .addMetric("amount", DataType.BIG_DECIMAL)
+        .addDateTime("myTimeCol", DataType.LONG, "1:DAYS:EPOCH", "1:DAYS")
+        .setPrimaryKeyColumns(List.of("pk")).build();
+    UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
+    upsertConfig.setPartialUpsertStrategies(Map.of("amount", UpsertConfig.Strategy.INCREMENT));
+    TableConfig tableConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(TABLE_NAME)
+        .setTimeColumnName("myTimeCol").setNullHandlingEnabled(true).setUpsertConfig(upsertConfig).build();
+    TableConfigUtils.validatePartialUpsertStrategies(tableConfig, schema);
+  }
+
+  @Test
   public void testValidatePartialUpsertConfig() {
     Schema schema = new Schema.SchemaBuilder().setSchemaName(TABLE_NAME)
         .addSingleValueDimension("myCol1", DataType.LONG)

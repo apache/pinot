@@ -18,6 +18,9 @@
  */
 package org.apache.pinot.segment.local.upsert.merger.columnar;
 
+import java.math.BigDecimal;
+
+
 /// Merges 2 records and returns the merged record.
 /// Add the new value from incoming row to the existing value from numeric field. Then return the merged record.
 public class IncrementMerger implements PartialUpsertColumnMerger {
@@ -35,6 +38,8 @@ public class IncrementMerger implements PartialUpsertColumnMerger {
       return (Long) a + (Long) b;
     } else if (a instanceof Float) {
       return (Float) a + (Float) b;
+    } else if (a instanceof BigDecimal) {
+      return ((BigDecimal) a).add((BigDecimal) b);
     } else {
       return (Double) a + (Double) b;
     }

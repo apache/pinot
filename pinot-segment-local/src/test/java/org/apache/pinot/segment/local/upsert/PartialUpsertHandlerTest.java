@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.segment.local.upsert;
 
+import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -43,6 +44,7 @@ import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.internal.util.collections.Sets;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.*;
@@ -124,6 +126,50 @@ public class PartialUpsertHandlerTest {
     testMerge(true, 2, false, 8, "field2", 8, false);
     testMerge(false, 8, true, 2, "field2", 8, false);
     testMerge(false, 3, false, 5, "field2", 3, false);
+  }
+
+  @DataProvider
+  public Object[][] decimalIncrements() {
+    return new Object[][]{
+        {"10.25", "0.50", "10.75"},
+        {"9007199254740993.01", "0.01", "9007199254740993.02"},
+        {"-1.25", "0.250", "-1.000"},
+        {"1.0", "-1.00", "0.00"},
+        {null, "0.50", "0.50"},
+        {"10.25", null, "10.25"},
+        {null, null, null}
+    };
+  }
+
+  @Test(dataProvider = "decimalIncrements")
+  public void testIncrementBigDecimal(String previous, String increment, String expected) {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("testTable")
+        .addSingleValueDimension("pk", FieldSpec.DataType.STRING)
+        .addMetric("amount", FieldSpec.DataType.BIG_DECIMAL)
+        .addDateTime("hoursSinceEpoch", FieldSpec.DataType.LONG, "1:HOURS:EPOCH", "1:HOURS")
+        .setPrimaryKeyColumns(List.of("pk")).build();
+    UpsertConfig upsertConfig = new UpsertConfig(UpsertConfig.Mode.PARTIAL);
+    upsertConfig.setPartialUpsertStrategies(Map.of("amount", UpsertConfig.Strategy.INCREMENT));
+    upsertConfig.setComparisonColumns(List.of("hoursSinceEpoch"));
+    TableConfig tableConfig = createTableConfig(schema, upsertConfig);
+    PartialUpsertHandler handler = new PartialUpsertHandler(tableConfig, schema, List.of("hoursSinceEpoch"),
+        upsertConfig);
+
+    Map<String, Object> previousValues = new HashMap<>(Map.of("pk", "pk1", "hoursSinceEpoch", 1L));
+    previousValues.put("amount", previous == null ? null : new BigDecimal(previous));
+    LazyRow previousRow = mockLazyRow(mock(LazyRow.class), previousValues);
+    GenericRow newRow = initGenericRow(new GenericRow(), Map.of("pk", "pk1", "hoursSinceEpoch", 2L));
+    Object defaultNullValue = schema.getFieldSpecFor("amount").getDefaultNullValue();
+    if (increment == null) {
+      newRow.putDefaultNullValue("amount", defaultNullValue);
+    } else {
+      newRow.putValue("amount", new BigDecimal(increment));
+    }
+
+    handler.merge(previousRow, newRow, new HashMap<>());
+    assertEquals(newRow.getValue("amount"), expected == null ? defaultNullValue : new BigDecimal(expected));
+    assertEquals(newRow.isNullValue("amount"), expected == null);
+    assertEquals(newRow.getValue("hoursSinceEpoch"), 2L);
   }
 
   @Test
