@@ -28,6 +28,11 @@ public class GroupIdGeneratorFactory {
   public static GroupIdGenerator getGroupIdGenerator(ColumnDataType[] keyTypes, int numKeyColumns,
       int numGroupsLimit, int maxInitialResultHolderCapacity) {
     int initialCapacity = Math.min(maxInitialResultHolderCapacity, numGroupsLimit);
+    for (int i = 0; i < numKeyColumns; i++) {
+      if (keyTypes[i].isArray()) {
+        return new ArrayKeyGroupIdGenerator(numKeyColumns, numGroupsLimit, initialCapacity);
+      }
+    }
     if (numKeyColumns == 1) {
       switch (keyTypes[0]) {
         case INT:
