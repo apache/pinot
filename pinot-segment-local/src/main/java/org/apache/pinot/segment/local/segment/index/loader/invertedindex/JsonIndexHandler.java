@@ -186,8 +186,12 @@ public class JsonIndexHandler extends BaseIndexHandler {
         ForwardIndexReaderContext readerContext = forwardIndexReader.createContext();
         JsonIndexCreator jsonIndexCreator = StandardIndexes.json().createIndexCreator(context, config)) {
       int numDocs = columnMetadata.getTotalDocs();
+      // A MAP value is stored as a serialized frame, so reading it as a string does not give its JSON
+      boolean isMap = columnMetadata.getDataType() == DataType.MAP;
       for (int i = 0; i < numDocs; i++) {
-        jsonIndexCreator.add(forwardIndexReader.getString(i, readerContext));
+        jsonIndexCreator.add(isMap
+            ? forwardIndexReader.getMapAsJsonString(i, readerContext)
+            : forwardIndexReader.getString(i, readerContext));
       }
       jsonIndexCreator.seal();
     }
