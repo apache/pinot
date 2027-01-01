@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.pinot.common.config.provider.TableCache;
+import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.core.routing.MultiClusterRoutingContext;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.query.context.PlannerContext;
@@ -33,13 +34,15 @@ import org.apache.pinot.query.planner.PlanFragment;
 import org.apache.pinot.query.planner.SubPlan;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.planner.physical.v2.PlanFragmentAndMailboxAssignment;
-import org.apache.pinot.query.planner.plannode.MailboxReceiveNode;
+import org.apache.pinot.query.planner.plannode.BaseMailboxReceiveNode;
+import org.apache.pinot.query.planner.plannode.MailboxMergeReceiveNode;
 import org.apache.pinot.query.planner.plannode.MailboxSendNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.ProjectNode;
 import org.apache.pinot.query.planner.plannode.TableScanNode;
 import org.apache.pinot.query.planner.plannode.ValueNode;
 import org.apache.pinot.query.planner.validation.ArrayToMvValidationVisitor;
+import org.apache.pinot.query.routing.QueryServerInstance;
 import org.apache.pinot.query.routing.WorkerManager;
 import org.apache.pinot.query.routing.WorkerMetadata;
 
@@ -51,6 +54,7 @@ public class PinotDispatchPlanner {
   private final PlannerContext _plannerContext;
 
   private final TableCache _tableCache;
+  private boolean _kWayMergeWorkersSupported = true;
 
   public PinotDispatchPlanner(PlannerContext plannerContext, WorkerManager workerManager, long requestId,
       TableCache tableCache) {
@@ -77,6 +81,7 @@ public class PinotDispatchPlanner {
     context.getDispatchablePlanStageRootMap().put(0, rootNode);
     // 3. add worker assignment after the dispatchable plan context is fulfilled after the visit.
     context.getWorkerManager().assignWorkers(rootFragment, context);
+    validateKWayMergeWorkers(context);
     // 4. compute the mailbox assignment for each stage.
     rootNode.visit(new MailboxAssignmentVisitor(), context);
     // 5. Run validations
@@ -113,9 +118,45 @@ public class PinotDispatchPlanner {
     // The physical optimizer assigns the leaf stage segments on its own, so the leaf-stage segment filter of the
     // worker manager is applied here.
     _workerManager.applyLeafStageSegmentFilter(context, result._lookupDimensionMetadataMap);
+    validateKWayMergeWorkers(context);
     trackEmptyLeafStages(context);
     runValidations(rootFragment, context, ArrayToMvValidationVisitor.hasMvAggregate(rootFragment));
     return finalizeDispatchableSubPlan(rootFragment, context);
+  }
+
+  /// Whether every assigned merge sender and receiver advertised support before address-based worker grouping.
+  public boolean areKWayMergeWorkersSupported() {
+    return _kWayMergeWorkersSupported;
+  }
+
+  private void validateKWayMergeWorkers(DispatchablePlanContext context) {
+    Set<Integer> stages = new HashSet<>();
+    for (PlanNode root : context.getDispatchablePlanStageRootMap().values()) {
+      collectMergeStages(root, stages);
+    }
+    for (int stageId : stages) {
+      if (stageId == 0) {
+        continue; // The broker runs stage zero locally using this implementation.
+      }
+      for (QueryServerInstance worker : context.getDispatchablePlanMetadataMap().get(stageId)
+          .getWorkerIdToServerInstanceMap().values()) {
+        if (worker.getCapabilityRevision(InstanceCapability.MSE_WINDOW_K_WAY_MERGE)
+            < InstanceCapability.MSE_WINDOW_K_WAY_MERGE.revision()) {
+          _kWayMergeWorkersSupported = false;
+          return;
+        }
+      }
+    }
+  }
+
+  private static void collectMergeStages(PlanNode node, Set<Integer> stages) {
+    if (node instanceof MailboxMergeReceiveNode) {
+      stages.add(node.getStageId());
+      stages.add(((MailboxMergeReceiveNode) node).getSenderStageId());
+    }
+    for (PlanNode input : node.getInputs()) {
+      collectMergeStages(input, stages);
+    }
   }
 
   /// Records empty leaf stages so that [DispatchablePlanContext#isAllNonReplicatedLeafStagesEmpty()] works for
@@ -233,8 +274,8 @@ public class PinotDispatchPlanner {
     if (node instanceof TableScanNode) {
       return new ValueNode(node.getStageId(), node.getDataSchema(), node.getNodeHint(), List.of(), List.of());
     }
-    if (node instanceof MailboxReceiveNode) {
-      MailboxReceiveNode mailboxReceiveNode = (MailboxReceiveNode) node;
+    if (node instanceof BaseMailboxReceiveNode) {
+      BaseMailboxReceiveNode mailboxReceiveNode = (BaseMailboxReceiveNode) node;
       MailboxSendNode sender = mailboxReceiveNode.getSender();
       List<PlanNode> senderInputs = sender.getInputs();
       Preconditions.checkState(!senderInputs.isEmpty(),

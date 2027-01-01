@@ -77,9 +77,13 @@ public final class InstanceCapability {
   public static final InstanceCapability MSE_RECEIVER_SPECS =
       new InstanceCapability("MSE_RECEIVER_SPECS", InstanceType.SERVER, 1);
 
+  /// Supports merge receives and a single sorted run across all physical requests of a hybrid sender.
+  public static final InstanceCapability MSE_WINDOW_K_WAY_MERGE =
+      new InstanceCapability("MSE_WINDOW_K_WAY_MERGE", InstanceType.SERVER, 1);
+
   // Declare the constants above this field: it reads them when the class initializes.
   private static final List<InstanceCapability> VALUES =
-      checkUniqueNames(List.of(SSE_LOGICAL_TABLE_RLS, MSE_RECEIVER_SPECS));
+      checkUniqueNames(List.of(SSE_LOGICAL_TABLE_RLS, MSE_RECEIVER_SPECS, MSE_WINDOW_K_WAY_MERGE));
 
   private final String _name;
   private final InstanceType _instanceType;

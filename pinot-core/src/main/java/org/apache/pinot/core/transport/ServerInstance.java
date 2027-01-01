@@ -26,6 +26,7 @@ import java.util.Set;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.utils.config.InstanceUtils;
+import org.apache.pinot.common.utils.helix.InstanceCapabilityTracker;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.CommonConstants.Helix;
@@ -56,6 +57,7 @@ public final class ServerInstance {
   private final int _queryMailboxPort;
   private final String _adminEndpoint;
   private final int _pool;
+  private final Map<String, Integer> _capabilityRevisions;
 
   /// By default (auto joined instances), server instance name is of format: `Server_<hostname>_<port>`, e.g.
   /// `Server_localhost_12345`, hostname is of format: `Server_<hostname>`, e.g. `Server_localhost`.
@@ -76,6 +78,7 @@ public final class ServerInstance {
         INVALID_PORT);
     _adminEndpoint = InstanceUtils.getServerAdminEndpoint(instanceConfig, _hostname, CommonConstants.HTTP_PROTOCOL);
     _pool = extractPool(instanceConfig);
+    _capabilityRevisions = Map.copyOf(InstanceCapabilityTracker.readRevisions(instanceConfig.getRecord()));
   }
 
   /// Extracts the raw hostname from an InstanceConfig, stripping the "Server\_" prefix if present.
@@ -127,6 +130,12 @@ public final class ServerInstance {
     _queryMailboxPort = INVALID_PORT;
     _adminEndpoint = null;
     _pool = FALLBACK_POOL_ID;
+    _capabilityRevisions = Map.of();
+  }
+
+  /// Capabilities from the same immutable instance-config snapshot as this server address.
+  public Map<String, Integer> getCapabilityRevisions() {
+    return _capabilityRevisions;
   }
 
   /// Returns the interned instance id.

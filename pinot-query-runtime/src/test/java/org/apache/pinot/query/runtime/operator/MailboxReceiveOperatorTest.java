@@ -300,6 +300,27 @@ public class MailboxReceiveOperatorTest {
   }
 
   @Test
+  public void shouldDetachRunningMailboxAfterCompletedMailboxAndDataRead() {
+    ReceivingMailbox completed = new ReceivingMailbox(MAILBOX_ID_1);
+    ReceivingMailbox running = new ReceivingMailbox(MAILBOX_ID_2);
+    when(_mailboxService.getReceivingMailbox(eq(MAILBOX_ID_1))).thenReturn(completed);
+    when(_mailboxService.getReceivingMailbox(eq(MAILBOX_ID_2))).thenReturn(running);
+    MailboxReceiveOperator operator;
+    try (QueryThreadContext ignore = QueryThreadContext.openForMseTest()) {
+      operator = getOperator(_stageMetadataBoth, RelDistribution.Type.HASH_DISTRIBUTED);
+    }
+    completed.offer(SuccessMseBlock.INSTANCE, List.of(), 1000L);
+    running.offer(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{1, 1}), List.of(), 1000L);
+    assertTrue(operator.nextBlock().isData());
+    // No second read clears the completed-stream list, and the other sender has not finished.
+    operator.close();
+    assertTrue(running.isReaderDetached(), "Cached running mailbox must not retain the consumer or completed stream");
+    assertNull(running.getReceiveOperatorThreadContext());
+    verify(_mailboxService).releaseReceivingMailbox(completed);
+    verify(_mailboxService, never()).releaseReceivingMailbox(running);
+  }
+
+  @Test
   public void shouldReleaseMailboxesOfFinishedSendersAfterAnError() {
     ReceivingMailbox mailbox1 = new ReceivingMailbox(MAILBOX_ID_1);
     ReceivingMailbox mailbox2 = new ReceivingMailbox(MAILBOX_ID_2);

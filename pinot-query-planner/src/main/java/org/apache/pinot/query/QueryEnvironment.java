@@ -43,6 +43,9 @@ import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
+import org.apache.calcite.rel.RelShuttleImpl;
+import org.apache.calcite.rel.core.Sort;
+import org.apache.calcite.rel.logical.LogicalSort;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexExecutor;
 import org.apache.calcite.runtime.CalciteContextException;
@@ -57,6 +60,8 @@ import org.apache.calcite.tools.Frameworks;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.tuple.Pair;
+import org.apache.pinot.calcite.rel.logical.PinotKWayMergeSortExchange;
+import org.apache.pinot.calcite.rel.logical.PinotLogicalSortExchange;
 import org.apache.pinot.calcite.rel.rules.ImmutablePinotSortExchangeCopyRule;
 import org.apache.pinot.calcite.rel.rules.PinotAggregateTypeArgumentRewriteRule;
 import org.apache.pinot.calcite.rel.rules.PinotImplicitTableHintRule;
@@ -571,30 +576,6 @@ public class QueryEnvironment {
     }
   }
 
-  private DispatchableSubPlan toDispatchableSubPlan(RelRoot relRoot, PlannerContext plannerContext) {
-    return toDispatchableSubPlan(relRoot, plannerContext, null);
-  }
-
-  private DispatchableSubPlan toDispatchableSubPlan(RelRoot relRoot, PlannerContext plannerContext,
-      @Nullable TransformationTracker.Builder<PlanNode, RelNode> tracker) {
-    long requestId = _envConfig.getRequestId();
-    if (plannerContext.isUsePhysicalOptimizer()) {
-      Pair<SubPlan, PlanFragmentAndMailboxAssignment.Result> plan = PinotLogicalQueryPlanner.makePlanV2(relRoot,
-          plannerContext.getPhysicalPlannerContext());
-      PinotDispatchPlanner pinotDispatchPlanner = new PinotDispatchPlanner(plannerContext,
-          _envConfig.getWorkerManager(), requestId, _envConfig.getTableCache());
-      return pinotDispatchPlanner.createDispatchableSubPlanV2(plan.getLeft(), plan.getRight());
-    }
-    Map<String, String> options = plannerContext.getOptions();
-    SubPlan plan = PinotLogicalQueryPlanner.makePlan(relRoot, tracker, getSpoolMode(options),
-        isSpoolsFeedback(options), _envConfig.defaultHashFunction(), pruneUnnestColumns(options),
-        serversSupportReceiverSpecs());
-    PinotDispatchPlanner pinotDispatchPlanner =
-        new PinotDispatchPlanner(plannerContext, _envConfig.getWorkerManager(), _envConfig.getRequestId(),
-            _envConfig.getTableCache());
-    return pinotDispatchPlanner.createDispatchableSubPlan(plan, _multiClusterRoutingContext);
-  }
-
   // --------------------------------------------------------------------------
   // utils
   // --------------------------------------------------------------------------
@@ -1063,6 +1044,18 @@ public class QueryEnvironment {
     default boolean meterGroupByAliasShadowedByColumn() {
       return false;
     }
+
+    /// Whether the broker verified all cluster workers support the merge receive wire node.
+    @Value.Default
+    default boolean isKWayMergeSupported() {
+      return false;
+    }
+
+    /// See [CommonConstants.Broker#CONFIG_OF_WINDOW_K_WAY_MERGE]
+    @Value.Default
+    default boolean defaultWindowKWayMerge() {
+      return CommonConstants.Broker.DEFAULT_WINDOW_K_WAY_MERGE;
+    }
   }
 
   /// A query that have been parsed, validates, transformed into a [RelNode] and optimized with Calcite.
@@ -1078,7 +1071,7 @@ public class QueryEnvironment {
   public class CompiledQuery implements Closeable {
     private final String _database;
     private final String _textQuery;
-    private final RelRoot _relRoot;
+    private RelRoot _relRoot;
     private final PlannerContext _plannerContext;
     private final SqlNodeAndOptions _sqlNodeAndOptions;
     private final Set<String> _tableNames;
@@ -1121,7 +1114,7 @@ public class QueryEnvironment {
         SqlExplainFormat format = _plannerContext.getSqlExplainFormat();
         if (explain instanceof SqlPhysicalExplain) {
           // get the physical plan for query.
-          DispatchableSubPlan dispatchableSubPlan = toDispatchableSubPlan(_relRoot, _plannerContext);
+          DispatchableSubPlan dispatchableSubPlan = toDispatchableSubPlan(null);
           return getQueryPlannerResult(_plannerContext, dispatchableSubPlan,
               PhysicalExplainPlanVisitor.explain(dispatchableSubPlan), dispatchableSubPlan.getTableNames());
         } else {
@@ -1137,7 +1130,7 @@ public class QueryEnvironment {
             // Build the dispatchable subplan even though only the logical plan is rendered: some planning errors are
             // raised while converting the plan or assigning workers (e.g. a `tableOptions` partition hint that
             // disagrees with the table's actual partitioning), and EXPLAIN must fail wherever execution would.
-            DispatchableSubPlan dispatchableSubPlan = toDispatchableSubPlan(_relRoot, _plannerContext);
+            DispatchableSubPlan dispatchableSubPlan = toDispatchableSubPlan(null);
             return getQueryPlannerResult(_plannerContext, dispatchableSubPlan,
                 PlannerUtils.explainPlan(_relRoot.rel, format, level), dispatchableSubPlan.getTableNames());
           } else {
@@ -1149,7 +1142,7 @@ public class QueryEnvironment {
                 new TransformationTracker.ByIdentity.Builder<>();
             // Transform RelNodes into DispatchableSubPlan
             DispatchableSubPlan dispatchableSubPlan =
-                toDispatchableSubPlan(_relRoot, _plannerContext, nodeTracker);
+                toDispatchableSubPlan(nodeTracker);
 
             AskingServerStageExplainer serversExplainer = new AskingServerStageExplainer(
                 onServerExplainer, explainPlanVerbose, RelBuilder.create(_config));
@@ -1168,13 +1161,57 @@ public class QueryEnvironment {
       }
     }
 
+    private DispatchableSubPlan toDispatchableSubPlan(
+        @Nullable TransformationTracker.Builder<PlanNode, RelNode> tracker) {
+      for (int attempt = 0; attempt < 2; attempt++) {
+        PinotDispatchPlanner dispatchPlanner = new PinotDispatchPlanner(_plannerContext, _envConfig.getWorkerManager(),
+            _envConfig.getRequestId(), _envConfig.getTableCache());
+        DispatchableSubPlan result;
+        if (_plannerContext.isUsePhysicalOptimizer()) {
+          Pair<SubPlan, PlanFragmentAndMailboxAssignment.Result> plan = PinotLogicalQueryPlanner.makePlanV2(_relRoot,
+              _plannerContext.getPhysicalPlannerContext());
+          result = dispatchPlanner.createDispatchableSubPlanV2(plan.getLeft(), plan.getRight());
+        } else {
+          Map<String, String> options = _plannerContext.getOptions();
+          SubPlan plan = PinotLogicalQueryPlanner.makePlan(_relRoot, tracker, getSpoolMode(options),
+              isSpoolsFeedback(options), _envConfig.defaultHashFunction(), pruneUnnestColumns(options),
+              serversSupportReceiverSpecs());
+          result = dispatchPlanner.createDispatchableSubPlan(plan, _multiClusterRoutingContext);
+        }
+        if (dispatchPlanner.areKWayMergeWorkersSupported()) {
+          return result;
+        }
+        // Routing can change after compilation. Rebuild the existing receiver-sort path before any dispatch.
+        _relRoot = _relRoot.withRel(_relRoot.rel.accept(new RelShuttleImpl() {
+          @Override
+          public RelNode visit(RelNode other) {
+            RelNode visited = super.visit(other);
+            if (!(visited instanceof PinotKWayMergeSortExchange)) {
+              return visited;
+            }
+            PinotKWayMergeSortExchange exchange = (PinotKWayMergeSortExchange) visited;
+            RelNode input = exchange.getInput();
+            if (input instanceof Sort) {
+              Sort sort = (Sort) input;
+              if (sort.fetch == null && sort.offset == null && sort.getCollation().equals(exchange.getCollation())) {
+                input = sort.getInput();
+              }
+            }
+            return LogicalSort.create(PinotLogicalSortExchange.create(input, exchange.getDistribution(),
+                exchange.getCollation(), false, false), exchange.getCollation(), null, null);
+          }
+        }));
+      }
+      throw new IllegalStateException("Receiver-sort fallback must not require merge capabilities");
+    }
+
     /// Plan the query, returning a [QueryPlannerResult] that can be then sent to the workers to execute the query.
     public QueryPlannerResult planQuery(long requestId) {
       try {
         // TODO: current code only assume one SubPlan per query, but we should support multiple SubPlans per query.
         // Each SubPlan should be able to run independently from Broker then set the results into the dependent
         // SubPlan for further processing.
-        DispatchableSubPlan dispatchableSubPlan = toDispatchableSubPlan(_relRoot, _plannerContext);
+        DispatchableSubPlan dispatchableSubPlan = toDispatchableSubPlan(null);
         return getQueryPlannerResult(_plannerContext, dispatchableSubPlan, null, dispatchableSubPlan.getTableNames());
       } catch (QueryException e) {
         throw e;

@@ -21,7 +21,9 @@ package org.apache.pinot.query.routing;
 
 import com.google.common.hash.Hashing;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.Objects;
+import org.apache.pinot.common.utils.helix.InstanceCapability;
 import org.apache.pinot.core.transport.ServerInstance;
 
 
@@ -35,12 +37,20 @@ public class QueryServerInstance {
   private final int _queryServicePort;
   private final int _queryMailboxPort;
   private final long _instanceIdHash;
+  private final Map<String, Integer> _capabilityRevisions;
 
   public QueryServerInstance(ServerInstance server) {
-    this(server.getInstanceId(), server.getHostname(), server.getQueryServicePort(), server.getQueryMailboxPort());
+    this(server.getInstanceId(), server.getHostname(), server.getQueryServicePort(), server.getQueryMailboxPort(),
+        server.getCapabilityRevisions());
   }
 
   public QueryServerInstance(String instanceId, String hostName, int servicePort, int mailboxPort) {
+    this(instanceId, hostName, servicePort, mailboxPort, Map.of());
+  }
+
+  private QueryServerInstance(String instanceId, String hostName, int servicePort, int mailboxPort,
+      Map<String, Integer> capabilityRevisions) {
+    _capabilityRevisions = capabilityRevisions;
     _instanceId = instanceId;
     _hostname = hostName;
     _queryServicePort = servicePort;
@@ -57,6 +67,11 @@ public class QueryServerInstance {
   public static long hashInstanceId(String instanceId) {
     long hash = Hashing.farmHashFingerprint64().hashString(instanceId, StandardCharsets.UTF_8).asLong();
     return hash != 0 ? hash : 1;
+  }
+
+  /// Revision advertised by this assigned worker; missing or stale advertisements are unsupported.
+  public int getCapabilityRevision(InstanceCapability capability) {
+    return _capabilityRevisions.getOrDefault(capability.name(), 0);
   }
 
   public String getInstanceId() {

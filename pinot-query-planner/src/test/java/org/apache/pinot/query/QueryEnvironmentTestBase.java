@@ -338,6 +338,14 @@ public class QueryEnvironmentTestBase {
       Map<String, Schema> schemaMap, Map<String, List<String>> segmentMap1, Map<String, List<String>> segmentMap2,
       @Nullable Map<String, Pair<String, List<List<String>>>> partitionedSegmentsMap,
       UnaryOperator<RoutingManager> routingManagerDecorator, boolean caseSensitive) {
+    return getQueryEnvironment(reducerPort, port1, port2, schemaMap, segmentMap1, segmentMap2, partitionedSegmentsMap,
+        routingManagerDecorator, caseSensitive, false);
+  }
+
+  protected static QueryEnvironment getQueryEnvironment(int reducerPort, int port1, int port2,
+      Map<String, Schema> schemaMap, Map<String, List<String>> segmentMap1, Map<String, List<String>> segmentMap2,
+      @Nullable Map<String, Pair<String, List<List<String>>>> partitionedSegmentsMap,
+      UnaryOperator<RoutingManager> routingManagerDecorator, boolean caseSensitive, boolean mergeSupported) {
     MockRoutingManagerFactory factory = new MockRoutingManagerFactory(port1, port2);
     for (Map.Entry<String, Schema> entry : schemaMap.entrySet()) {
       factory.registerTable(entry.getValue(), entry.getKey());
@@ -375,16 +383,17 @@ public class QueryEnvironmentTestBase {
     }
     RoutingManager routingManager = routingManagerDecorator.apply(factory.buildRoutingManager(partitionInfoMap));
     WorkerManager workerManager = new WorkerManager("Broker_localhost", "localhost", reducerPort, routingManager);
-    if (!caseSensitive) {
+    if (!caseSensitive && !mergeSupported) {
       return new QueryEnvironment(CommonConstants.DEFAULT_DATABASE, factory.buildTableCache(), workerManager);
     }
     return new QueryEnvironment(QueryEnvironment.configBuilder()
         .requestId(-1L)
         .database(CommonConstants.DEFAULT_DATABASE)
-        .tableCache(factory.buildTableCache(false))
+        .tableCache(factory.buildTableCache(!caseSensitive))
         .workerManager(workerManager)
         .isNullHandlingEnabled(true)
-        .isCaseSensitive(true)
+        .isCaseSensitive(caseSensitive)
+        .isKWayMergeSupported(mergeSupported)
         .build());
   }
 
