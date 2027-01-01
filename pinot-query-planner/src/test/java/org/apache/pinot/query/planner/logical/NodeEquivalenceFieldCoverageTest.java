@@ -102,7 +102,7 @@ public class NodeEquivalenceFieldCoverageTest {
           "_ordinalityIndex", "_passthroughInputIndexes", "_prunedPassthrough")),
       Map.entry(ValueNode.class, List.of("_literalRows")),
       Map.entry(WindowNode.class, List.of("_keys", "_collations", "_aggCalls", "_windowFrameType", "_lowerBound",
-          "_upperBound", "_exclude", "_constants")),
+          "_upperBound", "_exclude", "_lowerBoundOffset", "_upperBoundOffset", "_constants")),
       Map.entry(RexExpression.InputRef.class, List.of("_index")),
       Map.entry(RexExpression.Literal.class, List.of("_dataType", "_value")),
       Map.entry(RexExpression.FunctionCall.class, List.of("_dataType", "_functionName", "_functionOperands",

@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.query.runtime.operator.window;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import javax.annotation.Nullable;
@@ -58,8 +59,10 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   /// Note, the input and output list size should be the same.
   ///
   /// @param rows List of rows to process
+  /// @param rangeFrames The base frame of each row when the frame is a RANGE frame with an offset bound, null for any
+  ///                    other frame. The operator computes it once per partition for all its window functions.
   /// @return List of rows with the window function applied
-  public abstract List<Object> processRows(List<Object[]> rows);
+  public abstract List<Object> processRows(List<Object[]> rows, @Nullable RangeWindowFrameBounds.Frames rangeFrames);
 
   @Nullable
   protected Object extractValueFromRow(Object[] row) {
@@ -67,22 +70,22 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   }
 
   /// Returns whether peer-group information is required to apply the given EXCLUDE clause. `CURRENT_ROW` only
-  /// touches the current row, so callers can skip the O(n) peer-boundary computation when the frame doesn't otherwise
-  /// depend on peer bounds (i.e. ROWS frames).
+  /// touches the current row, so callers can skip the O(n) peer-boundary computation when the base frame doesn't
+  /// depend on peer bounds (ROWS frames and RANGE frames with an offset bound).
   protected static boolean needsPeerBoundaries(WindowNode.WindowExclusion exclude) {
     return exclude == WindowNode.WindowExclusion.GROUP || exclude == WindowNode.WindowExclusion.TIES;
   }
 
   /// Fills `peerStart` and `peerEnd` with the inclusive bounds of each row's peer group based on the
   /// ORDER BY keys. Rows are peers iff they share the same ORDER BY values. With no ORDER BY clause every row is a peer
-  /// of every other row in the partition.
-  protected void computePeerBoundaries(List<Object[]> rows, int[] peerStart, int[] peerEnd) {
+  /// of every other row in the partition. `peerStart` can be null when the caller only needs the ends.
+  protected void computePeerBoundaries(List<Object[]> rows, @Nullable int[] peerStart, int[] peerEnd) {
     int numRows = rows.size();
     if (_orderKeys.length == 0) {
-      for (int i = 0; i < numRows; i++) {
-        peerStart[i] = 0;
-        peerEnd[i] = numRows - 1;
+      if (peerStart != null) {
+        Arrays.fill(peerStart, 0, numRows, 0);
       }
+      Arrays.fill(peerEnd, 0, numRows, numRows - 1);
       return;
     }
     int groupStart = 0;
@@ -90,7 +93,9 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
       if (i == numRows || !samePeerKey(rows.get(i - 1), rows.get(i))) {
         int peerLast = i - 1;
         for (int j = groupStart; j < i; j++) {
-          peerStart[j] = groupStart;
+          if (peerStart != null) {
+            peerStart[j] = groupStart;
+          }
           peerEnd[j] = peerLast;
         }
         groupStart = i;
@@ -136,7 +141,8 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   }
 
   /// Returns the inclusive lower index of the base frame for the row at index `i` given its peer group
-  /// `[pStart, pEnd]` and the total `numRows` in the partition.
+  /// `[pStart, pEnd]` and the total `numRows` in the partition. Not valid for a RANGE frame with an offset bound, whose
+  /// base frames come from [RangeWindowFrameBounds].
   protected int frameStartForRow(int i, int pStart, int numRows) {
     if (_windowFrame.isRowType()) {
       int lb = _windowFrame.getLowerBound();
@@ -146,7 +152,8 @@ public abstract class WindowFunction extends AggregationUtils.Accumulator {
   }
 
   /// Returns the inclusive upper index of the base frame for the row at index `i` given its peer group
-  /// `[pStart, pEnd]` and the total `numRows` in the partition.
+  /// `[pStart, pEnd]` and the total `numRows` in the partition. Not valid for a RANGE frame with an offset bound, whose
+  /// base frames come from [RangeWindowFrameBounds].
   protected int frameEndForRow(int i, int pEnd, int numRows) {
     if (_windowFrame.isRowType()) {
       int ub = _windowFrame.getUpperBound();

@@ -24,6 +24,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 import org.apache.pinot.common.datatable.StatMap;
@@ -38,6 +39,7 @@ import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.query.runtime.blocks.RowHeapDataBlock;
 import org.apache.pinot.query.runtime.operator.utils.AggregationUtils;
 import org.apache.pinot.query.runtime.operator.utils.TypeUtils;
+import org.apache.pinot.query.runtime.operator.window.RangeWindowFrameBounds;
 import org.apache.pinot.query.runtime.operator.window.WindowFrame;
 import org.apache.pinot.query.runtime.operator.window.WindowFunction;
 import org.apache.pinot.query.runtime.operator.window.WindowFunctionFactory;
@@ -90,6 +92,9 @@ public class WindowAggregateOperator extends MultiStageOperator {
   private final DataSchema _resultSchema;
   private final int[] _keys;
   private final WindowFunction[] _windowFunctions;
+  /// Computes the base frame of each row for a RANGE frame with an offset bound, null for any other frame.
+  @Nullable
+  private final RangeWindowFrameBounds _rangeFrameBounds;
   private final StatMap<StatKey> _statMap = new StatMap<>(StatKey.class);
 
   // Below are specific parameters to protect the window cache from growing too large.
@@ -117,15 +122,27 @@ public class WindowAggregateOperator extends MultiStageOperator {
     for (int i = 0; i < numKeys; i++) {
       _keys[i] = keys.get(i);
     }
-    WindowFrame windowFrame =
-        new WindowFrame(node.getWindowFrameType(), node.getLowerBound(), node.getUpperBound(), node.getExclude());
-    Preconditions.checkState(
-        windowFrame.isRowType() || ((windowFrame.isUnboundedPreceding() || windowFrame.isLowerBoundCurrentRow()) && (
-            windowFrame.isUnboundedFollowing() || windowFrame.isUpperBoundCurrentRow())),
-        "RANGE window frame with offset PRECEDING / FOLLOWING is not supported");
-    Preconditions.checkState(windowFrame.getLowerBound() <= windowFrame.getUpperBound(),
+    RexExpression.Literal lowerBoundOffset = node.getLowerBoundOffset();
+    RexExpression.Literal upperBoundOffset = node.getUpperBoundOffset();
+    WindowFrame windowFrame = new WindowFrame(node.getWindowFrameType(), node.getLowerBound(), node.getUpperBound(),
+        node.getExclude(), lowerBoundOffset != null ? (Number) lowerBoundOffset.getValue() : null,
+        upperBoundOffset != null ? (Number) upperBoundOffset.getValue() : null);
+    // This check is only for a ROWS frame, whose bounds are row offsets. The bounds of a RANGE frame are validated
+    // during planning (see PinotRuleUtils.WindowUtils).
+    Preconditions.checkState(!windowFrame.isRowType() || windowFrame.getLowerBound() <= windowFrame.getUpperBound(),
         "Window frame lower bound can't be greater than upper bound");
     List<RelFieldCollation> collations = node.getCollations();
+    if (windowFrame.isRangeOffsetFrame()) {
+      Preconditions.checkState(collations.size() == 1,
+          "RANGE window frame with offset PRECEDING / FOLLOWING requires exactly one ORDER BY key, got: %s",
+          collations.size());
+      RelFieldCollation collation = collations.get(0);
+      int orderKeyIndex = collation.getFieldIndex();
+      _rangeFrameBounds = RangeWindowFrameBounds.create(windowFrame, orderKeyIndex,
+          inputSchema.getColumnDataType(orderKeyIndex).getStoredType(), !collation.getDirection().isDescending());
+    } else {
+      _rangeFrameBounds = null;
+    }
     List<RexExpression.FunctionCall> aggCalls = node.getAggCalls();
     int numAggCalls = aggCalls.size();
     _windowFunctions = new WindowFunction[numAggCalls];
@@ -250,10 +267,13 @@ public class WindowAggregateOperator extends MultiStageOperator {
     for (Map.Entry<Key, List<Object[]>> e : partitionRows.entrySet()) {
       List<Object[]> rowList = e.getValue();
 
+      // All the window functions have the same frame and ORDER BY key, so they share the base frames of the partition
+      RangeWindowFrameBounds.Frames rangeFrames = _rangeFrameBounds != null ? _rangeFrameBounds.compute(rowList) : null;
+
       // Each window function will return a list of results for each row in the input set
       List<List<Object>> windowFunctionResults = new ArrayList<>();
       for (WindowFunction windowFunction : _windowFunctions) {
-        List<Object> processRows = windowFunction.processRows(rowList);
+        List<Object> processRows = windowFunction.processRows(rowList, rangeFrames);
         assert processRows.size() == rowList.size();
         checkTerminationAndSampleUsagePeriodically(windowFunctionResults.size(), EXPLAIN_NAME);
         windowFunctionResults.add(processRows);
