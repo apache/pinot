@@ -71,8 +71,12 @@ import org.slf4j.LoggerFactory;
 /// - A primary key column can be constrained by a constant (`dim.col = 'x'`) instead of by an equi-join key. Calcite
 ///   classifies such a condition as a non-equi condition, so it is absent from the join keys.
 ///
-/// The constructor therefore compiles a key plan that maps every primary key column to its value source, and rejects
-/// join conditions that cannot produce a complete key. See [#compileKeyPlan].
+/// - An equi-join key can name a dimension column that is not a primary key column, or a primary key column that
+///   another equi-join key already binds. The lookup key has no place for such a key.
+///
+/// The constructor therefore compiles a key plan that maps every primary key column to its value source, turns the
+/// equi-join keys that the lookup key cannot hold into residual equality conditions, and rejects join conditions that
+/// cannot produce a complete key. See [#compileKeyPlan].
 public class LookupJoinOperator extends MultiStageOperator {
   private static final Logger LOGGER = LoggerFactory.getLogger(LookupJoinOperator.class);
   private static final String EXPLAIN_NAME = "LOOKUP_JOIN";
@@ -125,19 +129,6 @@ public class LookupJoinOperator extends MultiStageOperator {
     _dimensionColumns = resolveDimensionColumns(node.getInputs().get(1), rightTableName);
     _resultSchema = node.getDataSchema();
     _resultColumnSize = _resultSchema.size();
-    List<RexExpression> nonEquiConditions = node.getNonEquiConditions();
-    // SEMI and ANTI joins project the left columns only, so an evaluator built over the join result schema cannot
-    // reference a dimension table column. Reject the combination here, otherwise the loop below fails with an index
-    // error that says nothing about the cause.
-    Preconditions.checkState(nonEquiConditions.isEmpty() || _joinType.projectsRight(),
-        "Lookup join type: %s does not support non-equi join conditions, got: %s", _joinType, nonEquiConditions);
-    _nonEquiEvaluators = new ArrayList<>(nonEquiConditions.size());
-    boolean nullHandlingEnabled = QueryOptionsUtils.isNullHandlingEnabled(context.getOpChainMetadata());
-    for (RexExpression nonEquiCondition : nonEquiConditions) {
-      _nonEquiEvaluators.add(
-          TransformOperandFactory.getTransformOperand(nonEquiCondition, _resultSchema, nullHandlingEnabled));
-    }
-
     KeyPlan keyPlan =
         compileKeyPlan(node, rightTableName, _rightTable.getPrimaryKeyColumns(), _rightInput.getDataSchema(),
             _dimensionColumns, _leftColumnSize);
@@ -145,6 +136,23 @@ public class LookupJoinOperator extends MultiStageOperator {
     _keySources = keyPlan._sources;
     _keyConstants = keyPlan._constants;
     _neverMatches = keyPlan._neverMatches;
+
+    List<RexExpression> nonEquiConditions = node.getNonEquiConditions();
+    // SEMI and ANTI joins project the left columns only, so an evaluator built over the join result schema cannot
+    // reference a dimension table column. Reject the combination here, otherwise the loop below fails with an index
+    // error that says nothing about the cause.
+    Preconditions.checkState(nonEquiConditions.isEmpty() || _joinType.projectsRight(),
+        "Lookup join type: %s does not support non-equi join conditions, got: %s", _joinType, nonEquiConditions);
+    _nonEquiEvaluators = new ArrayList<>(nonEquiConditions.size() + keyPlan._residualConditions.size());
+    boolean nullHandlingEnabled = QueryOptionsUtils.isNullHandlingEnabled(context.getOpChainMetadata());
+    for (RexExpression nonEquiCondition : nonEquiConditions) {
+      _nonEquiEvaluators.add(
+          TransformOperandFactory.getTransformOperand(nonEquiCondition, _resultSchema, nullHandlingEnabled));
+    }
+    for (RexExpression residualCondition : keyPlan._residualConditions) {
+      _nonEquiEvaluators.add(
+          TransformOperandFactory.getTransformOperand(residualCondition, _resultSchema, nullHandlingEnabled));
+    }
   }
 
   /// Returns the dimension table column that each column of the right input reads.
@@ -183,15 +191,24 @@ public class LookupJoinOperator extends MultiStageOperator {
   /// them. Each position is bound in two passes:
   ///
   /// 1. Equi-join keys. `rightKeys[i]` names a dimension column, and that column's position in the primary key decides
-  ///    where `leftKeys[i]` lands. This is what makes the key independent of the order of the join condition.
+  ///    where `leftKeys[i]` lands. This is what makes the key independent of the order of the join condition. An
+  ///    equi-join key that the lookup key cannot hold becomes a residual condition instead: a key on a dimension column
+  ///    that is not a primary key column, or a second key on a primary key column that an earlier key already binds.
+  ///    The residual condition `left_column = dim_column` runs as a filter after the lookup, together with the non-equi
+  ///    conditions, so the join keeps every equality of the join condition. A join key on a non-primary key BYTES
+  ///    column is rejected, because the dimension table returns its values as raw `byte[]`, which the residual
+  ///    condition cannot compare.
   /// 2. Constants. A non-equi condition of the form `dim_column = literal` binds a position that pass 1 left open.
   ///    A constant never replaces an equi-join key, because the equi-join key is not kept anywhere else and dropping it
   ///    would silently widen the join. A constant that pass 1 already bound stays in [#_nonEquiEvaluators] and runs as
   ///    a filter after the lookup, which is what the SQL semantics require.
   ///
-  /// The method rejects a join condition that cannot produce exactly one value per primary key column. Every rejected
-  /// case returned no rows or wrong rows before this validation existed, so an error is the better outcome. This is
-  /// also the contract that the single-stage `lookup` transform function enforces.
+  /// The method rejects a join condition that leaves a primary key column without a value. Every rejected case returned
+  /// no rows or wrong rows before this validation existed, so an error is the better outcome. This is also the contract
+  /// that the single-stage `lookup` transform function enforces.
+  ///
+  /// SEMI and ANTI joins reject residual conditions. They only probe the dimension table for the key and project the
+  /// left columns, so a condition on a dimension column has nowhere to run.
   ///
   /// `dimensionColumns` holds the dimension table column behind each column of `rightSchema`, as returned by
   /// [#resolveDimensionColumns]. The names in `rightSchema` itself can be aliases.
@@ -208,20 +225,34 @@ public class LookupJoinOperator extends MultiStageOperator {
     Arrays.fill(sources, KEY_SOURCE_UNBOUND);
     Object[] constants = new Object[keySize];
 
-    // Pass 1: bind key positions from the equi-join keys.
+    // Pass 1: bind key positions from the equi-join keys. A key that binds no position becomes a residual condition.
+    JoinRelType joinType = node.getJoinType();
+    List<RexExpression> residualConditions = new ArrayList<>();
     List<Integer> leftKeys = node.getLeftKeys();
     List<Integer> rightKeys = node.getRightKeys();
     int numEquiKeys = leftKeys.size();
     for (int i = 0; i < numEquiKeys; i++) {
-      String rightColumn = dimensionColumns[rightKeys.get(i)];
+      int leftKey = leftKeys.get(i);
+      int rightKey = rightKeys.get(i);
+      String rightColumn = dimensionColumns[rightKey];
       int keyPosition = primaryKeyColumns.indexOf(rightColumn);
-      Preconditions.checkState(keyPosition >= 0,
-          "Lookup join on dimension table: %s has a join key on column: %s, which is not a primary key column. "
-              + "Primary key columns: %s", tableName, rightColumn, primaryKeyColumns);
-      Preconditions.checkState(sources[keyPosition] == KEY_SOURCE_UNBOUND,
-          "Lookup join on dimension table: %s has multiple join keys on primary key column: %s", tableName,
-          rightColumn);
-      sources[keyPosition] = leftKeys.get(i);
+      if (keyPosition >= 0 && sources[keyPosition] == KEY_SOURCE_UNBOUND) {
+        sources[keyPosition] = leftKey;
+        continue;
+      }
+      Preconditions.checkState(joinType.projectsRight(),
+          "Lookup join type: %s on dimension table: %s supports one join key per primary key column only, got a "
+              + "join key on column: %s. Primary key columns: %s. Remove the lookup join hint to use a hash join "
+              + "instead.", joinType, tableName, rightColumn, primaryKeyColumns);
+      // A dimension table wraps BYTES values of primary key columns in ByteArray only. A non-primary key BYTES column
+      // comes back as a raw byte[], which the residual equality cannot compare.
+      Preconditions.checkState(keyPosition >= 0
+              || rightSchema.getColumnDataType(rightKey).getStoredType() != ColumnDataType.BYTES,
+          "Lookup join on dimension table: %s does not support a join key on non-primary key column: %s of type "
+              + "BYTES. Remove the lookup join hint to use a hash join instead.", tableName, rightColumn);
+      // Non-equi conditions index the joined row, so the dimension table columns start at leftColumnSize.
+      residualConditions.add(new RexExpression.FunctionCall(ColumnDataType.BOOLEAN, SqlKind.EQUALS.name(),
+          List.of(new RexExpression.InputRef(leftKey), new RexExpression.InputRef(leftColumnSize + rightKey))));
     }
 
     // Pass 2: bind the remaining key positions from constant equality conditions.
@@ -257,7 +288,7 @@ public class LookupJoinOperator extends MultiStageOperator {
             + "A lookup join reads the dimension table by primary key, so the join condition must have an equality on "
             + "every primary key column: %s. Add the missing conditions, or remove the lookup join hint to use a hash "
             + "join instead.", tableName, unboundColumns, primaryKeyColumns);
-    return new KeyPlan(sources, constants, neverMatches);
+    return new KeyPlan(sources, constants, neverMatches, residualConditions);
   }
 
   /// Returns the dimension table column id of a `dim_column = literal` condition, or -1 when the condition does not
@@ -325,16 +356,20 @@ public class LookupJoinOperator extends MultiStageOperator {
   ///
   /// `_sources` holds a left row index, or [#KEY_SOURCE_CONSTANT] when the value is in `_constants` at the same
   /// position. `_neverMatches` is set when a constant is null, which no primary key value equals.
+  /// `_residualConditions` holds the `left_column = dim_column` equalities of the equi-join keys that bind no key
+  /// position. They index the joined row, like the non-equi conditions.
   @VisibleForTesting
   static class KeyPlan {
     final int[] _sources;
     final Object[] _constants;
     final boolean _neverMatches;
+    final List<RexExpression> _residualConditions;
 
-    KeyPlan(int[] sources, Object[] constants, boolean neverMatches) {
+    KeyPlan(int[] sources, Object[] constants, boolean neverMatches, List<RexExpression> residualConditions) {
       _sources = sources;
       _constants = constants;
       _neverMatches = neverMatches;
+      _residualConditions = residualConditions;
     }
   }
 
