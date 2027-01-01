@@ -180,6 +180,12 @@ public class PinotQueryRuleSets {
       AggregateCaseToFilterRule.Config.DEFAULT
           .withDescription(PlannerRuleNames.AGGREGATE_CASE_TO_FILTER).toRule(),
 
+      // group the inputs of a join when the aggregate above it ignores duplicates, disabled by default
+      // put it before APPROXIMATE_AGGREGATE_REWRITE, which replaces COUNT(DISTINCT) with a function that this rule
+      // does not know
+      PinotDeduplicateJoinInputsRule
+          .instanceWithDescription(PlannerRuleNames.DEDUPLICATE_JOIN_INPUTS),
+
       // Must run after AGGREGATE_CASE_TO_FILTER and before PinotAggregateExchangeNodeInsertRule (POST_LOGICAL). The
       // rule's class doc says why.
       PinotApproximateAggregateRewriteRule.INSTANCE

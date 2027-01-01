@@ -1423,6 +1423,10 @@ public class CommonConstants {
       /// Inert unless [CommonConstants.Broker#USE_APPROXIMATE_FUNCTION] is on; name it here to switch it off entirely.
       public static final String APPROXIMATE_AGGREGATE_REWRITE = "ApproximateAggregateRewrite";
       public static final String AGGREGATE_CASE_TO_FILTER = "AggregateCaseToFilter";
+      /// Default-off. Groups each input of an inner join by the columns that the query uses, when the aggregate above
+      /// the join ignores duplicates. It pays off only when the inputs have many duplicates, and the planner has no
+      /// statistics to know that.
+      public static final String DEDUPLICATE_JOIN_INPUTS = "DeduplicateJoinInputs";
       public static final String PROJECT_FILTER_TRANSPOSE = "ProjectFilterTranspose";
       public static final String PROJECT_MERGE = "ProjectMerge";
       public static final String AGGREGATE_PROJECT_MERGE = "AggregateProjectMerge";
@@ -1468,6 +1472,7 @@ public class CommonConstants {
         PlannerRuleNames.AGGREGATE_UNION_AGGREGATE,
         PlannerRuleNames.JOIN_TO_ENRICHED_JOIN,
         PlannerRuleNames.AGGREGATE_FUNCTION_REWRITE,
+        PlannerRuleNames.DEDUPLICATE_JOIN_INPUTS,
         // Stock Calcite rule kept opt-in via usePlannerRules — see SORT_PROJECT_TRANSPOSE javadoc
         // above for the rationale (firing in BASIC_RULES disrupts ProjectToSemiJoinRule on
         // partition-hinted IN(SELECT) queries, breaking colocated broadcast semi-joins).
