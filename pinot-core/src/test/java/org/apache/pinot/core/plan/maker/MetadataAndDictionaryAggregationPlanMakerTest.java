@@ -38,6 +38,8 @@ import org.apache.pinot.core.operator.query.FastFilteredCountOperator;
 import org.apache.pinot.core.operator.query.GroupByOperator;
 import org.apache.pinot.core.operator.query.NonScanBasedAggregationOperator;
 import org.apache.pinot.core.operator.query.SelectionOnlyOperator;
+import org.apache.pinot.core.plan.AggregationPlanNode;
+import org.apache.pinot.core.query.aggregation.function.AggregationFunction;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.QueryContext.SegmentRowFilter;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
@@ -50,6 +52,7 @@ import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.ConcurrentMapPartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
 import org.apache.pinot.segment.local.upsert.UpsertUtils;
+import org.apache.pinot.segment.spi.AggregationFunctionType;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.MutableSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
@@ -237,6 +240,11 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
     QueryContext queryContext = QueryContextConverterUtils.getQueryContext(query);
     Operator<?> operator = PLAN_MAKER.makeSegmentPlanNode(new SegmentContext(_indexSegment), queryContext).run();
     assertTrue(operatorClass.isInstance(operator));
+    if (operator instanceof NonScanBasedAggregationOperator) {
+      for (AggregationFunction<?, ?> function : queryContext.getAggregationFunctions()) {
+        assertTrue(AggregationPlanNode.isDictionaryOrMetadataBased(function.getType()), function.getType().getName());
+      }
+    }
 
     SegmentContext segmentContext = new SegmentContext(_upsertIndexSegment);
     segmentContext.setDocIdsSnapshot(UpsertUtils.getQueryableDocIdsSnapshotFromSegment(_upsertIndexSegment));
@@ -248,6 +256,29 @@ public class MetadataAndDictionaryAggregationPlanMakerTest {
         MutableRoaringBitmap.bitmapOfRange(0, _upsertIndexSegment.getSegmentMetadata().getTotalDocs()));
     Operator<?> allValidOperator = PLAN_MAKER.makeSegmentPlanNode(segmentContext, queryContext).run();
     assertTrue(operatorClass.isInstance(allValidOperator));
+  }
+
+  @Test(dataProvider = "dictionaryOrMetadataBasedFunctions")
+  public void testIsDictionaryOrMetadataBased(AggregationFunctionType functionType, boolean expected) {
+    assertEquals(AggregationPlanNode.isDictionaryOrMetadataBased(functionType), expected);
+  }
+
+  @DataProvider(name = "dictionaryOrMetadataBasedFunctions")
+  public Object[][] dictionaryOrMetadataBasedFunctions() {
+    return new Object[][]{
+        // Metadata only
+        {AggregationFunctionType.COUNT, true},
+        // Dictionary or metadata
+        {AggregationFunctionType.MAX, true},
+        // Dictionary only
+        {AggregationFunctionType.MAXSTRING, true},
+        {AggregationFunctionType.DISTINCTCOUNTBITMAP, true},
+        // Always scanned
+        {AggregationFunctionType.SUM, false},
+        {AggregationFunctionType.AVG, false},
+        // Answered from the text index
+        {AggregationFunctionType.TEXTSCORESTATS, false}
+    };
   }
 
   /// Verifies the partial metadata-based aggregation path. When a query mixes a metadata-eligible function (MAX) with a
