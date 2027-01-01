@@ -154,7 +154,8 @@ public class PinotSegmentRecordReader implements RecordReader {
     } catch (Exception e) {
       throw new RuntimeException("Caught exception while loading the segment from: " + indexDir, e);
     }
-    init(indexSegment, true, fieldsToRead, sortOrder, skipDefaultNullValues, primaryKeyColumns);
+    init(indexSegment, true, CollectionUtils.isEmpty(fieldsToRead) ? null : fieldsToRead, sortOrder,
+        skipDefaultNullValues, primaryKeyColumns);
   }
 
   /// Initializes the record reader from an index directory with an option to skip column-level secondary indexes.
@@ -185,11 +186,17 @@ public class PinotSegmentRecordReader implements RecordReader {
     init(indexSegment, false, null, null, false, null);
   }
 
+  /// Initializes the reader from an already loaded segment while restricting record replay to the requested fields.
+  /// This is used by RefreshSegment to omit changed derived outputs so the ingestion pipeline recomputes them.
+  public void initWithFieldsToRead(IndexSegment indexSegment, Set<String> fieldsToRead) {
+    init(indexSegment, false, fieldsToRead, null, false, null);
+  }
+
   /// Initializes the record reader.
   ///
   /// @param indexSegment Index segment to read from
   /// @param destroySegmentOnClose Whether to destroy the segment when closing the record reader
-  /// @param fieldsToRead The fields to read from the segment. If null or empty, reads all fields
+  /// @param fieldsToRead The fields to read from the segment. If null, reads all fields; an empty set reads none
   /// @param sortOrder List of sorted columns
   /// @param skipDefaultNullValues Whether to skip putting default null values into the record
   private void init(IndexSegment indexSegment, boolean destroySegmentOnClose, @Nullable Set<String> fieldsToRead,
@@ -205,7 +212,7 @@ public class PinotSegmentRecordReader implements RecordReader {
       _openStructDataSources = new HashMap<>();
       _openStructMapValueReaders = new HashMap<>();
       Set<String> columnsInSegment = _indexSegment.getPhysicalColumnNames();
-      if (CollectionUtils.isEmpty(fieldsToRead)) {
+      if (fieldsToRead == null) {
         for (String column : columnsInSegment) {
           addColumnReader(column);
         }

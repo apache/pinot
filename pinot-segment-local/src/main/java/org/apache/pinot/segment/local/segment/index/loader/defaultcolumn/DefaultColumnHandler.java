@@ -18,6 +18,9 @@
  */
 package org.apache.pinot.segment.local.segment.index.loader.defaultcolumn;
 
+import java.util.Set;
+
+
 public interface DefaultColumnHandler {
 
   /// Update the auto-generated default columns.
@@ -28,8 +31,29 @@ public interface DefaultColumnHandler {
   void updateDefaultColumns()
       throws Exception;
 
+  /// Runs the invalidation hook before publishing replacements for existing transform-derived columns.
+  ///
+  /// Before it replaces existing columns in place, the handler writes a [DefaultColumnPublishMarker]. The caller clears
+  /// it once the segment writer has closed, which is when the replacement is complete on disk.
+  default void updateDefaultColumns(BeforePublish beforePublish)
+      throws Exception {
+    beforePublish.invalidate(getColumnsWithPendingTransformValueChanges());
+    updateDefaultColumns();
+  }
+
+  @FunctionalInterface
+  interface BeforePublish {
+    void invalidate(Set<String> changingColumns)
+        throws Exception;
+  }
+
   /// Check if there is a need to add/remove/update the auto-generated default columns
   /// for the segment, according to the current table schema.
   /// @return true if there is a need to update.
   boolean needUpdateDefaultColumns();
+
+  /// Existing columns whose pending update will regenerate values from a changed expression or input.
+  default Set<String> getColumnsWithPendingTransformValueChanges() {
+    return Set.of();
+  }
 }
