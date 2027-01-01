@@ -318,6 +318,7 @@ public class RetentionManager extends ControllerPeriodicTask<Void> {
   protected void nonLeaderCleanup(List<String> tableNamesWithType) {
     for (String tableNameWithType : tableNamesWithType) {
       _controllerMetrics.removeTableGauge(tableNameWithType, ControllerGauge.SIZE_RETENTION_BLOCKED);
+      _controllerMetrics.removeTableGauge(tableNameWithType, ControllerGauge.SEGMENTS_TO_DELETE_BY_RETENTION);
     }
   }
 
@@ -416,6 +417,8 @@ public class RetentionManager extends ControllerPeriodicTask<Void> {
       }
     }
     removeLineageLockedSegments(offlineTableName, segmentsToDelete);
+    _controllerMetrics.setValueOfTableGauge(offlineTableName, ControllerGauge.SEGMENTS_TO_DELETE_BY_RETENTION,
+        segmentsToDelete.size());
     if (!segmentsToDelete.isEmpty()) {
       LOGGER.info("Deleting {} segments from table: {}", segmentsToDelete.size(), offlineTableName);
       _pinotHelixResourceManager.deleteSegments(offlineTableName, segmentsToDelete);
@@ -457,6 +460,8 @@ public class RetentionManager extends ControllerPeriodicTask<Void> {
     segmentsToDelete.removeAll(_pinotHelixResourceManager.getLastLLCCompletedSegments(realtimeTableName));
 
     removeLineageLockedSegments(realtimeTableName, segmentsToDelete);
+    _controllerMetrics.setValueOfTableGauge(realtimeTableName, ControllerGauge.SEGMENTS_TO_DELETE_BY_RETENTION,
+        segmentsToDelete.size());
     if (!segmentsToDelete.isEmpty()) {
       LOGGER.info("Deleting {} segments from table: {}", segmentsToDelete.size(), realtimeTableName);
       _pinotHelixResourceManager.deleteSegments(realtimeTableName, segmentsToDelete);
@@ -484,6 +489,8 @@ public class RetentionManager extends ControllerPeriodicTask<Void> {
         }
       }
       removeLineageLockedSegments(realtimeTableName, segmentsToDelete);
+      _controllerMetrics.setValueOfTableGauge(realtimeTableName, ControllerGauge.SEGMENTS_TO_DELETE_BY_RETENTION,
+          segmentsToDelete.size());
       LOGGER.info("Deleting {} segments from table: {}", segmentsToDelete.size(), realtimeTableName);
       if (!segmentsToDelete.isEmpty()) {
         _pinotHelixResourceManager.deleteSegments(realtimeTableName, segmentsToDelete);

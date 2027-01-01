@@ -50,6 +50,10 @@ import org.apache.helix.model.IdealState;
 import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
+import org.apache.pinot.common.metrics.ControllerGauge;
+import org.apache.pinot.common.metrics.ControllerMeter;
+import org.apache.pinot.common.metrics.ControllerMetrics;
+import org.apache.pinot.common.metrics.MetricValueUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.helix.FakePropertyStore;
 import org.apache.pinot.controller.LeadControllerManager;
@@ -63,6 +67,7 @@ import org.apache.pinot.spi.filesystem.LocalPinotFS;
 import org.apache.pinot.spi.filesystem.PinotFS;
 import org.apache.pinot.spi.filesystem.PinotFSFactory;
 import org.apache.pinot.spi.ingestion.batch.spec.Constants;
+import org.apache.pinot.spi.metrics.PinotMetricUtils;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.util.TestUtils;
@@ -265,6 +270,94 @@ public class SegmentDeletionManagerTest {
     Assert.assertEquals(deletionManager._segmentsToRetry.size(), 0);
     Assert.assertEquals(deletionManager._segmentsRemovedFromStore.size(), segments.size());
     Assert.assertTrue(deletionManager._segmentsRemovedFromStore.containsAll(segments));
+  }
+
+  @Test
+  public void testZkMetadataDeleteCountsSeparateAlreadyAbsentRecords() {
+    ZkHelixPropertyStore<ZNRecord> propertyStore = makePropertyStore();
+    List<String> absentSegments = List.of("absent1", "absent2");
+    when(propertyStore.remove(anyList(), anyInt())).thenAnswer(invocation -> {
+      List<String> paths = invocation.getArgument(0);
+      boolean[] result = new boolean[paths.size()];
+      for (int i = 0; i < result.length; i++) {
+        result[i] = absentSegments.stream().noneMatch(paths.get(i)::endsWith);
+      }
+      return result;
+    });
+    for (String segment : absentSegments) {
+      when(propertyStore.exists(constructPropertyStorePathForSegment(TABLE_NAME, segment), AccessOption.PERSISTENT))
+          .thenReturn(false);
+    }
+    ControllerMetrics controllerMetrics = new ControllerMetrics(PinotMetricUtils.getPinotMetricsRegistry());
+    long deletedBefore = meterCount(controllerMetrics, ControllerMeter.SEGMENT_ZK_METADATA_DELETED);
+    long absentBefore = meterCount(controllerMetrics, ControllerMeter.SEGMENT_ZK_METADATA_ALREADY_ABSENT);
+    FakeDeletionManager deletionManager = new FakeDeletionManager(makeHelixAdmin(), propertyStore);
+    deletionManager.setControllerMetrics(controllerMetrics);
+
+    List<String> segments = segmentsThatShouldBeDeleted();
+    segments.addAll(absentSegments);
+    deletionManager.deleteSegmentsFromPropertyStoreAndLocal(TABLE_NAME, segments);
+
+    Assert.assertEquals(meterCount(controllerMetrics, ControllerMeter.SEGMENT_ZK_METADATA_DELETED) - deletedBefore, 3);
+    Assert.assertEquals(
+        meterCount(controllerMetrics, ControllerMeter.SEGMENT_ZK_METADATA_ALREADY_ABSENT) - absentBefore, 2);
+    // Segments without a ZK record still go to the deep-store step, e.g. untracked segments.
+    Assert.assertEquals(deletionManager._segmentsRemovedFromStore, new HashSet<>(segments));
+    Assert.assertTrue(deletionManager._segmentsToRetry.isEmpty());
+  }
+
+  @Test
+  public void testDeletionTaskFailureIsMeteredAndExecutorKeepsRunning() {
+    HelixAdmin helixAdmin = mock(HelixAdmin.class);
+    when(helixAdmin.getResourceExternalView(CLUSTER_NAME, TABLE_NAME)).thenThrow(new RuntimeException("boom"));
+    ControllerMetrics controllerMetrics = new ControllerMetrics(PinotMetricUtils.getPinotMetricsRegistry());
+    long failuresBefore = meterCount(controllerMetrics, ControllerMeter.SEGMENT_DELETION_TASK_FAILURES);
+    ImmediateDeletionManager deletionManager = new ImmediateDeletionManager(helixAdmin, makePropertyStore());
+    deletionManager.setControllerMetrics(controllerMetrics);
+    try {
+      deletionManager.schedule(List.of("seg1"), 0);
+      deletionManager.schedule(List.of("seg2"), 0);
+      TestUtils.waitForCondition(
+          aVoid -> meterCount(controllerMetrics, ControllerMeter.SEGMENT_DELETION_TASK_FAILURES) - failuresBefore == 2,
+          10_000L, "Both failed deletion tasks must be metered");
+    } finally {
+      deletionManager.stop();
+    }
+  }
+
+  @Test
+  public void testDeletionQueueGauges() {
+    ControllerMetrics controllerMetrics = new ControllerMetrics(PinotMetricUtils.getPinotMetricsRegistry());
+    ImmediateDeletionManager deletionManager = new ImmediateDeletionManager(makeHelixAdmin(), makePropertyStore());
+    deletionManager.setControllerMetrics(controllerMetrics);
+    try {
+      deletionManager.schedule(List.of("seg1"), 3600);
+      Assert.assertEquals(queueGauge(controllerMetrics, ControllerGauge.SEGMENT_DELETION_QUEUE_SIZE), 1);
+      Assert.assertEquals(queueGauge(controllerMetrics, ControllerGauge.SEGMENT_DELETION_QUEUE_LAG_MS), 0);
+
+      // The deletion method is synchronized on the manager, so holding its lock blocks the executor thread.
+      synchronized (deletionManager) {
+        deletionManager.schedule(List.of("seg2"), 0);
+        TestUtils.waitForCondition(
+            aVoid -> queueGauge(controllerMetrics, ControllerGauge.SEGMENT_DELETION_QUEUE_SIZE) == 1, 10_000L,
+            "Executor thread must take the first due task");
+        deletionManager.schedule(List.of("seg3"), 0);
+        TestUtils.waitForCondition(
+            aVoid -> queueGauge(controllerMetrics, ControllerGauge.SEGMENT_DELETION_QUEUE_LAG_MS) > 0, 10_000L,
+            "Queue lag must grow while the executor thread is blocked");
+        Assert.assertEquals(queueGauge(controllerMetrics, ControllerGauge.SEGMENT_DELETION_QUEUE_SIZE), 2);
+      }
+    } finally {
+      deletionManager.stop();
+    }
+  }
+
+  private static long meterCount(ControllerMetrics controllerMetrics, ControllerMeter meter) {
+    return controllerMetrics.getMeteredTableValue(TABLE_NAME, meter).count();
+  }
+
+  private static long queueGauge(ControllerMetrics controllerMetrics, ControllerGauge gauge) {
+    return MetricValueUtils.getGlobalGaugeValue(controllerMetrics, gauge);
   }
 
   private void testAllFailed(List<String> segments) {
@@ -1138,6 +1231,17 @@ public class SegmentDeletionManagerTest {
     public void removeSegmentsFromStoreInBatch(String tableNameWithType, Collection<String> segments,
         @Nullable Long deletedSegmentsRetentionMs) {
       _segmentsRemovedFromStore.addAll(segments);
+    }
+  }
+
+  /// Exposes the scheduling with a custom delay, so tests do not wait for the default delay.
+  private static class ImmediateDeletionManager extends SegmentDeletionManager {
+    ImmediateDeletionManager(HelixAdmin helixAdmin, ZkHelixPropertyStore<ZNRecord> propertyStore) {
+      super(null, helixAdmin, CLUSTER_NAME, propertyStore, 0);
+    }
+
+    void schedule(Collection<String> segmentIds, long delaySeconds) {
+      deleteSegmentsWithDelay(TABLE_NAME, segmentIds, null, delaySeconds);
     }
   }
 

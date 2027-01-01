@@ -103,6 +103,12 @@ public enum ControllerMeter implements AbstractMetrics.Meter {
   QUERY_WORKLOAD_HTTP_CALLBACK_DROPPED("count", true),
   // Number of segment-delete requests rejected because the targets participate in a live segment lineage entry.
   LINEAGE_BLOCKED_DELETE_COUNT("LineageBlockedDeleteCount", false),
+  // Segment deletion tasks that failed with an exception
+  SEGMENT_DELETION_TASK_FAILURES("tasks", false),
+  // Segment ZK metadata records removed by segment deletion
+  SEGMENT_ZK_METADATA_DELETED("segments", false),
+  // Segments sent to deletion whose ZK metadata record was already absent
+  SEGMENT_ZK_METADATA_ALREADY_ABSENT("segments", false),
   // Storage quota breach detected for a table whose enforcement mode is ENFORCED or SHADOW (not DISABLED)
   STORAGE_QUOTA_EXCEEDED("StorageQuotaExceeded", false),
   // Segment uploads rejected for being outside the table retention window.

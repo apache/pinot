@@ -32,11 +32,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Delayed;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.annotation.Nullable;
@@ -49,6 +49,9 @@ import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ControllerGauge;
+import org.apache.pinot.common.metrics.ControllerMeter;
+import org.apache.pinot.common.metrics.ControllerMetrics;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.URIUtils;
 import org.apache.pinot.controller.LeadControllerManager;
@@ -93,7 +96,7 @@ public class SegmentDeletionManager {
   private static final int OBJECT_DELETION_TIMEOUT = 5;
   private static final int MAX_BATCH_DELETION_TIMEOUT_SECONDS = 600; // 10 minutes
 
-  private final ScheduledExecutorService _executorService;
+  private final ScheduledThreadPoolExecutor _executorService;
   private final String _dataDir;
   private final String _helixClusterName;
   private final HelixAdmin _helixAdmin;
@@ -101,6 +104,8 @@ public class SegmentDeletionManager {
   private final long _defaultDeletedSegmentsRetentionMs;
   private final boolean _preserveDeletedSegmentMetadata;
   private volatile MaterializedViewConsistencyManager _materializedViewConsistencyManager;
+  @Nullable
+  private volatile ControllerMetrics _controllerMetrics;
 
   public SegmentDeletionManager(String dataDir, HelixAdmin helixAdmin, String helixClusterName,
       ZkHelixPropertyStore<ZNRecord> propertyStore, int deletedSegmentsRetentionInDays) {
@@ -116,19 +121,35 @@ public class SegmentDeletionManager {
     _propertyStore = propertyStore;
     _defaultDeletedSegmentsRetentionMs = TimeUnit.DAYS.toMillis(deletedSegmentsRetentionInDays);
 
-    _executorService = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
-      @Override
-      public Thread newThread(Runnable runnable) {
-        Thread thread = new Thread(runnable);
-        thread.setName("PinotHelixResourceManagerExecutorService");
-        return thread;
-      }
+    _executorService = new ScheduledThreadPoolExecutor(1, runnable -> {
+      Thread thread = new Thread(runnable);
+      thread.setName("PinotHelixResourceManagerExecutorService");
+      return thread;
     });
     _preserveDeletedSegmentMetadata = preserveDeletedSegmentMetadata;
   }
 
   public void stop() {
     _executorService.shutdownNow();
+  }
+
+  /// Sets the metrics for segment deletion and registers the queue size and queue lag gauges.
+  public void setControllerMetrics(ControllerMetrics controllerMetrics) {
+    _controllerMetrics = controllerMetrics;
+    BlockingQueue<Runnable> queue = _executorService.getQueue();
+    controllerMetrics.setOrUpdateGlobalGauge(ControllerGauge.SEGMENT_DELETION_QUEUE_SIZE, () -> (long) queue.size());
+    // The queue head is the task due first. It keeps growing late when the executor thread is stuck.
+    controllerMetrics.setOrUpdateGlobalGauge(ControllerGauge.SEGMENT_DELETION_QUEUE_LAG_MS, () -> {
+      Runnable head = queue.peek();
+      return head instanceof Delayed ? Math.max(0L, -((Delayed) head).getDelay(TimeUnit.MILLISECONDS)) : 0L;
+    });
+  }
+
+  private void addMeteredTableValue(String tableName, ControllerMeter meter, long count) {
+    ControllerMetrics controllerMetrics = _controllerMetrics;
+    if (controllerMetrics != null && count > 0) {
+      controllerMetrics.addMeteredTableValue(tableName, meter, count);
+    }
   }
 
   public void registerMaterializedViewConsistencyManager(
@@ -189,10 +210,13 @@ public class SegmentDeletionManager {
 
   protected void deleteSegmentsWithDelay(String tableName, Collection<String> segmentIds,
       Long deletedSegmentsRetentionMs, long deletionDelaySeconds) {
-    _executorService.schedule(new Runnable() {
-      @Override
-      public void run() {
+    _executorService.schedule(() -> {
+      // The executor keeps an uncaught exception in the unread future, so log it here.
+      try {
         deleteSegmentFromPropertyStoreAndLocal(tableName, segmentIds, deletedSegmentsRetentionMs, deletionDelaySeconds);
+      } catch (Throwable t) {
+        LOGGER.error("Caught exception while deleting {} segments from table: {}", segmentIds.size(), tableName, t);
+        addMeteredTableValue(tableName, ControllerMeter.SEGMENT_DELETION_TASK_FAILURES, 1);
       }
     }, deletionDelaySeconds, TimeUnit.SECONDS);
   }
@@ -274,6 +298,7 @@ public class SegmentDeletionManager {
     }
 
     boolean[] deleteSuccessful = _propertyStore.remove(propStorePathList, AccessOption.PERSISTENT);
+    int numAlreadyAbsent = 0;
     for (int i = 0; i < deleteSuccessful.length; i++) {
       final String segmentId = segmentsToDelete.get(i);
       if (deleteSuccessful[i]) {
@@ -284,14 +309,21 @@ public class SegmentDeletionManager {
         // recursive delete on the same NotEmpty failure. Skip when the znode is already gone
         // (the batch call may have failed simply because the entry did not exist).
         String segmentPath = propStorePathList.get(i);
-        if (_propertyStore.exists(segmentPath, AccessOption.PERSISTENT)
-            && !_propertyStore.remove(segmentPath, AccessOption.PERSISTENT)) {
+        if (!_propertyStore.exists(segmentPath, AccessOption.PERSISTENT)) {
+          numAlreadyAbsent++;
+          deletedSegments.add(segmentId);
+        } else if (!_propertyStore.remove(segmentPath, AccessOption.PERSISTENT)) {
           LOGGER.info("Could not delete {} from propertystore", segmentPath);
         } else {
           deletedSegments.add(segmentId);
         }
       }
     }
+    int numRemoved = deletedSegments.size() - numAlreadyAbsent;
+    LOGGER.info("Removed {} segment ZK metadata records from table: {}, {} were already absent", numRemoved,
+        tableName, numAlreadyAbsent);
+    addMeteredTableValue(tableName, ControllerMeter.SEGMENT_ZK_METADATA_DELETED, numRemoved);
+    addMeteredTableValue(tableName, ControllerMeter.SEGMENT_ZK_METADATA_ALREADY_ABSENT, numAlreadyAbsent);
     return deletedSegments;
   }
 
