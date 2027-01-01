@@ -33,6 +33,8 @@ public class CommittingSegmentDescriptor {
   private String _metadataTarLocation;
   private SegmentMetadataImpl _segmentMetadata;
   private String _stopReason;
+  @Nullable
+  private SegmentCompletionProtocol.ReasonCode _explicitStopReasonCode;
   private int _preCommitRowCount;
 
   public static CommittingSegmentDescriptor fromSegmentCompletionReqParams(
@@ -43,6 +45,7 @@ public class CommittingSegmentDescriptor {
     committingSegmentDescriptor.setSegmentLocation(reqParams.getSegmentLocation());
     committingSegmentDescriptor.setMetadataTarLocation(reqParams.getMetadataTarLocation());
     committingSegmentDescriptor.setStopReason(reqParams.getReason());
+    committingSegmentDescriptor.setExplicitStopReasonCode(reqParams.getExplicitReasonCode());
     // Capture pre-commit row count from the request (for commit time compaction awareness)
     committingSegmentDescriptor.setPreCommitRowCount(reqParams.getNumRows());
 
@@ -114,6 +117,17 @@ public class CommittingSegmentDescriptor {
 
   public void setStopReason(String stopReason) {
     _stopReason = stopReason;
+  }
+
+  /// Returns the typed stop reason explicitly sent by the server via `reasonCode`, or `null` when only the legacy
+  /// `reason` string (or no known `reasonCode`) was supplied.
+  @Nullable
+  public SegmentCompletionProtocol.ReasonCode getExplicitStopReasonCode() {
+    return _explicitStopReasonCode;
+  }
+
+  public void setExplicitStopReasonCode(@Nullable SegmentCompletionProtocol.ReasonCode explicitStopReasonCode) {
+    _explicitStopReasonCode = explicitStopReasonCode;
   }
 
   public int getPreCommitRowCount() {

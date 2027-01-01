@@ -20,6 +20,7 @@ package org.apache.pinot.controller.api.resources;
 
 import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
 import org.apache.pinot.controller.helix.core.realtime.SegmentCompletionManager;
+import org.apache.pinot.controller.helix.core.realtime.segment.CommittingSegmentDescriptor;
 import org.mockito.ArgumentCaptor;
 import org.testng.annotations.Test;
 
@@ -28,6 +29,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 
 
 /// Tests reason-code binding at the segment-completion REST resource boundary.
@@ -48,6 +50,7 @@ public class LLCSegmentCompletionHandlersTest {
     SegmentCompletionProtocol.Request.Params params = captureSegmentCommitStartParams(segmentCompletionManager);
     assertEquals(params.getReason(), SegmentCompletionProtocol.REASON_ROW_LIMIT);
     assertEquals(params.getReasonCode(), SegmentCompletionProtocol.ReasonCode.ROW_LIMIT);
+    assertEquals(params.getExplicitReasonCode(), SegmentCompletionProtocol.ReasonCode.ROW_LIMIT);
   }
 
   @Test
@@ -63,6 +66,45 @@ public class LLCSegmentCompletionHandlersTest {
     SegmentCompletionProtocol.Request.Params params = captureSegmentCommitStartParams(segmentCompletionManager);
     assertEquals(params.getReason(), SegmentCompletionProtocol.REASON_TIME_LIMIT);
     assertEquals(params.getReasonCode(), SegmentCompletionProtocol.ReasonCode.TIME_LIMIT);
+    assertNull(params.getExplicitReasonCode());
+  }
+
+  @Test
+  public void testSegmentCommitStartDistinguishesExplicitEndOfPartitionGroupCodeFromLegacyReason() {
+    SegmentCompletionManager legacyManager = mock(SegmentCompletionManager.class);
+    when(legacyManager.segmentCommitStart(any())).thenReturn(SegmentCompletionProtocol.RESP_COMMIT_CONTINUE);
+    LLCSegmentCompletionHandlers legacyHandler = new LLCSegmentCompletionHandlers();
+    legacyHandler._segmentCompletionManager = legacyManager;
+
+    // Pre-1.7.0 servers send only reason=endOfPartitionGroup without reasonCode
+    legacyHandler.segmentCommitStart(INSTANCE_ID, SEGMENT_NAME, OFFSET, 4000, 1000, 2000, 6000, 5000,
+        SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP, null);
+
+    SegmentCompletionProtocol.Request.Params legacyParams = captureSegmentCommitStartParams(legacyManager);
+    assertEquals(legacyParams.getReason(), SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP);
+    assertEquals(legacyParams.getReasonCode(), SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
+    assertNull(legacyParams.getExplicitReasonCode());
+    CommittingSegmentDescriptor legacyDescriptor =
+        CommittingSegmentDescriptor.fromSegmentCompletionReqParams(legacyParams);
+    assertEquals(legacyDescriptor.getStopReason(), SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP);
+    assertNull(legacyDescriptor.getExplicitStopReasonCode());
+
+    // 1.7.0+ servers send reasonCode=120 alongside the legacy reason
+    SegmentCompletionManager typedManager = mock(SegmentCompletionManager.class);
+    when(typedManager.segmentCommitStart(any())).thenReturn(SegmentCompletionProtocol.RESP_COMMIT_CONTINUE);
+    LLCSegmentCompletionHandlers typedHandler = new LLCSegmentCompletionHandlers();
+    typedHandler._segmentCompletionManager = typedManager;
+
+    typedHandler.segmentCommitStart(INSTANCE_ID, SEGMENT_NAME, OFFSET, 4000, 1000, 2000, 6000, 5000,
+        SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP,
+        SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP.getId());
+
+    SegmentCompletionProtocol.Request.Params typedParams = captureSegmentCommitStartParams(typedManager);
+    assertEquals(typedParams.getExplicitReasonCode(), SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
+    CommittingSegmentDescriptor typedDescriptor =
+        CommittingSegmentDescriptor.fromSegmentCompletionReqParams(typedParams);
+    assertEquals(typedDescriptor.getExplicitStopReasonCode(),
+        SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
   }
 
   @Test

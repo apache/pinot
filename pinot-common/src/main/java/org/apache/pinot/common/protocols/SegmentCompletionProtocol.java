@@ -300,6 +300,8 @@ public class SegmentCompletionProtocol {
       private String _reason;
       @Nullable
       private ReasonCode _reasonCode;
+      @Nullable
+      private ReasonCode _explicitReasonCode;
       private int _numRows;
       private long _buildTimeMillis;
       private long _waitTimeMillis;
@@ -324,6 +326,7 @@ public class SegmentCompletionProtocol {
         _streamPartitionMsgOffset = null;
         _reason = null;
         _reasonCode = null;
+        _explicitReasonCode = null;
       }
 
       public Params(Params params) {
@@ -340,6 +343,7 @@ public class SegmentCompletionProtocol {
         _streamPartitionMsgOffset = params.getStreamPartitionMsgOffset();
         _reason = params.getReason();
         _reasonCode = params.getReasonCode();
+        _explicitReasonCode = params.getExplicitReasonCode();
       }
 
       public Params withSegmentName(String segmentName) {
@@ -355,11 +359,12 @@ public class SegmentCompletionProtocol {
       public Params withReason(@Nullable String reason) {
         _reason = reason;
         _reasonCode = ReasonCode.fromReason(reason);
+        _explicitReasonCode = null;
         return this;
       }
 
       /// Resolves the `reasonCode` query parameter. Missing or unknown values are ignored so the retained legacy
-      /// `reason` can continue to be used as fallback.
+      /// `reason` can continue to be used as fallback, while [#getExplicitReasonCode()] remains `null`.
       public Params withReasonCodeParam(@Nullable Integer reasonCode) {
         ReasonCode parsedReasonCode = reasonCode != null ? ReasonCode.fromCode(reasonCode) : null;
         if (parsedReasonCode != null) {
@@ -372,6 +377,7 @@ public class SegmentCompletionProtocol {
       /// `reasonCode` and still use `reason`. Passing `null` clears only the typed code.
       public Params withReasonCode(@Nullable ReasonCode reasonCode) {
         _reasonCode = reasonCode;
+        _explicitReasonCode = reasonCode;
         if (reasonCode != null) {
           _reason = reasonCode.getReason();
         }
@@ -435,6 +441,13 @@ public class SegmentCompletionProtocol {
       @Nullable
       public ReasonCode getReasonCode() {
         return _reasonCode;
+      }
+
+      /// Returns the typed stop reason only when explicitly supplied via `reasonCode` or [#withReasonCode(ReasonCode)],
+      /// or `null` when only inferred from the legacy `reason` string.
+      @Nullable
+      public ReasonCode getExplicitReasonCode() {
+        return _explicitReasonCode;
       }
 
       public String getInstanceId() {

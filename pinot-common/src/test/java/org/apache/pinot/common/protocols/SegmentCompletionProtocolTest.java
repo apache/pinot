@@ -28,6 +28,9 @@ import org.apache.pinot.common.utils.URIUtils;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
+
 
 public class SegmentCompletionProtocolTest {
 
@@ -167,6 +170,66 @@ public class SegmentCompletionProtocolTest {
     params = new SegmentCompletionProtocol.Request.Params().withReasonCodeParam(999);
     Assert.assertNull(params.getReason());
     Assert.assertNull(params.getReasonCode());
+  }
+
+  @Test
+  public void testExplicitReasonCodeDistinguishesWireCodeFromLegacyFallback() {
+    SegmentCompletionProtocol.Request.Params params = new SegmentCompletionProtocol.Request.Params();
+    assertNull(params.getReason());
+    assertNull(params.getReasonCode());
+    assertNull(params.getExplicitReasonCode());
+
+    // Legacy reason-only request: fallback getReasonCode() resolves, but getExplicitReasonCode() stays null
+    params = new SegmentCompletionProtocol.Request.Params()
+        .withReason(SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP)
+        .withReasonCodeParam(null);
+    assertEquals(params.getReason(), SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP);
+    assertEquals(params.getReasonCode(), SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
+    assertNull(params.getExplicitReasonCode());
+
+    // Unknown wire code falls back to legacy reason without marking an explicit code
+    params = new SegmentCompletionProtocol.Request.Params()
+        .withReason(SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP)
+        .withReasonCodeParam(999);
+    assertEquals(params.getReason(), SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP);
+    assertEquals(params.getReasonCode(), SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
+    assertNull(params.getExplicitReasonCode());
+
+    // Explicit wire reasonCode=120 populates both getReasonCode() and getExplicitReasonCode()
+    params = new SegmentCompletionProtocol.Request.Params()
+        .withReason(SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP)
+        .withReasonCodeParam(120);
+    assertEquals(params.getReason(), SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP);
+    assertEquals(params.getReasonCode(), SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
+    assertEquals(params.getExplicitReasonCode(), SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
+
+    // Copy constructor preserves the explicit code
+    SegmentCompletionProtocol.Request.Params copied = new SegmentCompletionProtocol.Request.Params(params);
+    assertEquals(copied.getExplicitReasonCode(), SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
+
+    // Explicit wire code overrides conflicting legacy reason
+    params = new SegmentCompletionProtocol.Request.Params()
+        .withReason(SegmentCompletionProtocol.REASON_TIME_LIMIT)
+        .withReasonCodeParam(120);
+    assertEquals(params.getReason(), SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP);
+    assertEquals(params.getExplicitReasonCode(), SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
+
+    params = new SegmentCompletionProtocol.Request.Params()
+        .withReason(SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP)
+        .withReasonCodeParam(110);
+    assertEquals(params.getReason(), SegmentCompletionProtocol.REASON_TIME_LIMIT);
+    assertEquals(params.getExplicitReasonCode(), SegmentCompletionProtocol.ReasonCode.TIME_LIMIT);
+
+    // Clearing the typed code or replacing it with a legacy reason clears the explicit code
+    params.withReasonCode(null);
+    assertNull(params.getReasonCode());
+    assertNull(params.getExplicitReasonCode());
+
+    params = new SegmentCompletionProtocol.Request.Params()
+        .withReasonCode(SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP)
+        .withReason(SegmentCompletionProtocol.REASON_END_OF_PARTITION_GROUP);
+    assertEquals(params.getReasonCode(), SegmentCompletionProtocol.ReasonCode.END_OF_PARTITION_GROUP);
+    assertNull(params.getExplicitReasonCode());
   }
 
   @Test
