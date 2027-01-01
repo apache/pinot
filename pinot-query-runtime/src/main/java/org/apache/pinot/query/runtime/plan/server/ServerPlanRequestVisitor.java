@@ -119,8 +119,8 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
     if (!groupingSets.isEmpty()) {
       pinotQuery.setGroupingSets(groupingSets);
     }
-    List<Expression> selectList =
-        CalciteRexExpressionParser.convertAggregateList(groupByList, aggCalls, filterArgs, pinotQuery.getSelectList());
+    List<Expression> selectList = CalciteRexExpressionParser.convertAggregateListForLeafExecution(groupByList, aggCalls,
+        filterArgs, pinotQuery.getSelectList());
     for (Expression expression : selectList) {
       applyTimestampIndex(expression, pinotQuery);
     }
@@ -174,7 +174,7 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
       PinotQuery pinotQuery = context.getPinotQuery();
       if (pinotQuery.getFilterExpression() == null) {
         Expression expression =
-            CalciteRexExpressionParser.toExpression(node.getCondition(), pinotQuery.getSelectList());
+            CalciteRexExpressionParser.toExpressionForLeafExecution(node.getCondition(), pinotQuery.getSelectList());
         applyTimestampIndex(expression, pinotQuery);
         pinotQuery.setFilterExpression(expression);
       } else {
@@ -257,7 +257,7 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
             // filter logic here
             if (pinotQuery.getFilterExpression() == null) {
               Expression expression =
-                  CalciteRexExpressionParser.toExpression(rex.getFilter(), pinotQuery.getSelectList());
+                  CalciteRexExpressionParser.toExpressionForLeafExecution(rex.getFilter(), pinotQuery.getSelectList());
               applyTimestampIndex(expression, pinotQuery);
               pinotQuery.setFilterExpression(expression);
             } else {
@@ -267,7 +267,7 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
           } else {
             // project logic here
             List<Expression> selectList =
-                CalciteRexExpressionParser.convertRexNodes(rex.getProjectAndResultSchema().getProject(),
+                CalciteRexExpressionParser.convertRexNodesForLeafExecution(rex.getProjectAndResultSchema().getProject(),
                     pinotQuery.getSelectList());
             for (Expression expression : selectList) {
               applyTimestampIndex(expression, pinotQuery);
@@ -306,7 +306,7 @@ public class ServerPlanRequestVisitor implements PlanNodeVisitor<Void, ServerPla
     if (visit(node.getInputs().get(0), context)) {
       PinotQuery pinotQuery = context.getPinotQuery();
       List<Expression> selectList =
-          CalciteRexExpressionParser.convertRexNodes(node.getProjects(), pinotQuery.getSelectList());
+          CalciteRexExpressionParser.convertRexNodesForLeafExecution(node.getProjects(), pinotQuery.getSelectList());
       for (Expression expression : selectList) {
         applyTimestampIndex(expression, pinotQuery);
       }

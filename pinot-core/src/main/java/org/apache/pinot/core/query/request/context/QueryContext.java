@@ -197,6 +197,8 @@ public class QueryContext implements QueryScopedCache {
   /// _groupByExpressions (the union of all grouping columns). Null for a plain GROUP BY (or non-group-by)
   /// query. Each entry is one grouping set; an empty array denotes the grand-total set ().
   private List<int[]> _groupingSets;
+  // Whether this query is executing as a leaf stage of a multi-stage engine (MSE) query.
+  private boolean _multiStageLeafStage;
   // Collection of index types to skip per column
   private Map<String, Set<FieldConfig.IndexType>> _skipIndexes;
 
@@ -860,6 +862,14 @@ public class QueryContext implements QueryScopedCache {
 
   public void setServerReturnFinalResultKeyUnpartitioned(boolean serverReturnFinalResultKeyUnpartitioned) {
     _serverReturnFinalResultKeyUnpartitioned = serverReturnFinalResultKeyUnpartitioned;
+  }
+
+  public boolean isMultiStageLeafStage() {
+    return _multiStageLeafStage;
+  }
+
+  public void setMultiStageLeafStage(boolean multiStageLeafStage) {
+    _multiStageLeafStage = multiStageLeafStage;
   }
 
   public void setSortAggregateLimitThreshold(int sortAggregateLimitThreshold) {

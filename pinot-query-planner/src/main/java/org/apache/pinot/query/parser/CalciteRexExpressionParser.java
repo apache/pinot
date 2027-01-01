@@ -23,6 +23,7 @@ import java.util.List;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelFieldCollation.Direction;
 import org.apache.calcite.rel.RelFieldCollation.NullDirection;
+import org.apache.pinot.common.function.scalar.arithmetic.CheckedIntArithmetic;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.common.request.PinotQuery;
@@ -59,9 +60,22 @@ public class CalciteRexExpressionParser {
   // --------------------------------------------------------------------------
 
   public static List<Expression> convertRexNodes(List<RexExpression> rexNodes, List<Expression> selectList) {
+    return convertRexNodes(rexNodes, selectList, false);
+  }
+
+  /// Converts projection/filter expressions for MSE leaf-stage server execution. Preserves the distinction between
+  /// SQL `INT / INT` division (`SqlKind.DIVIDE` with `INT` result type) and the `divide(double, double)` scalar
+  /// function (whose result type is `DOUBLE`).
+  public static List<Expression> convertRexNodesForLeafExecution(List<RexExpression> rexNodes,
+      List<Expression> selectList) {
+    return convertRexNodes(rexNodes, selectList, true);
+  }
+
+  private static List<Expression> convertRexNodes(List<RexExpression> rexNodes, List<Expression> selectList,
+      boolean useCheckedIntDiv) {
     List<Expression> expressions = new ArrayList<>(rexNodes.size());
     for (RexExpression rexNode : rexNodes) {
-      expressions.add(toExpression(rexNode, selectList));
+      expressions.add(toExpression(rexNode, selectList, useCheckedIntDiv));
     }
     return expressions;
   }
@@ -77,11 +91,23 @@ public class CalciteRexExpressionParser {
 
   public static List<Expression> convertAggregateList(List<Expression> groupByList,
       List<RexExpression.FunctionCall> aggCalls, List<Integer> filterArgs, List<Expression> selectList) {
+    return convertAggregateList(groupByList, aggCalls, filterArgs, selectList, false);
+  }
+
+  /// Converts aggregate calls for MSE leaf-stage server execution. See [#convertRexNodesForLeafExecution].
+  public static List<Expression> convertAggregateListForLeafExecution(List<Expression> groupByList,
+      List<RexExpression.FunctionCall> aggCalls, List<Integer> filterArgs, List<Expression> selectList) {
+    return convertAggregateList(groupByList, aggCalls, filterArgs, selectList, true);
+  }
+
+  private static List<Expression> convertAggregateList(List<Expression> groupByList,
+      List<RexExpression.FunctionCall> aggCalls, List<Integer> filterArgs, List<Expression> selectList,
+      boolean useCheckedIntDiv) {
     int numAggCalls = aggCalls.size();
     List<Expression> expressions = new ArrayList<>(groupByList.size() + numAggCalls);
     expressions.addAll(groupByList);
     for (int i = 0; i < numAggCalls; i++) {
-      Expression aggFunction = compileFunctionExpression(aggCalls.get(i), selectList);
+      Expression aggFunction = compileFunctionExpression(aggCalls.get(i), selectList, useCheckedIntDiv);
       int filterArgIdx = filterArgs.get(i);
       if (filterArgIdx == -1) {
         expressions.add(aggFunction);
@@ -119,13 +145,22 @@ public class CalciteRexExpressionParser {
   }
 
   public static Expression toExpression(RexExpression rexNode, List<Expression> selectList) {
+    return toExpression(rexNode, selectList, false);
+  }
+
+  /// Converts a single expression for MSE leaf-stage server execution. See [#convertRexNodesForLeafExecution].
+  public static Expression toExpressionForLeafExecution(RexExpression rexNode, List<Expression> selectList) {
+    return toExpression(rexNode, selectList, true);
+  }
+
+  private static Expression toExpression(RexExpression rexNode, List<Expression> selectList, boolean useCheckedIntDiv) {
     if (rexNode instanceof RexExpression.InputRef) {
       return inputRefToIdentifier((RexExpression.InputRef) rexNode, selectList);
     } else if (rexNode instanceof RexExpression.Literal) {
       return RequestUtils.getLiteralExpression(toLiteral((RexExpression.Literal) rexNode));
     } else {
       assert rexNode instanceof RexExpression.FunctionCall;
-      return compileFunctionExpression((RexExpression.FunctionCall) rexNode, selectList);
+      return compileFunctionExpression((RexExpression.FunctionCall) rexNode, selectList, useCheckedIntDiv);
     }
   }
 
@@ -157,13 +192,14 @@ public class CalciteRexExpressionParser {
     return RequestUtils.getLiteral(value);
   }
 
-  private static Expression compileFunctionExpression(RexExpression.FunctionCall rexCall, List<Expression> selectList) {
+  private static Expression compileFunctionExpression(RexExpression.FunctionCall rexCall, List<Expression> selectList,
+      boolean useCheckedIntDiv) {
     String functionName = rexCall.getFunctionName();
     if (functionName.equals(AND)) {
-      return compileAndExpression(rexCall, selectList);
+      return compileAndExpression(rexCall, selectList, useCheckedIntDiv);
     }
     if (functionName.equals(OR)) {
-      return compileOrExpression(rexCall, selectList);
+      return compileOrExpression(rexCall, selectList, useCheckedIntDiv);
     }
     String canonicalName = RequestUtils.canonicalizeFunctionNamePreservingSpecialKey(functionName);
     List<RexExpression> childNodes = rexCall.getFunctionOperands();
@@ -171,38 +207,46 @@ public class CalciteRexExpressionParser {
       return RequestUtils.getFunctionExpression(COUNT, RequestUtils.getIdentifierExpression("*"));
     }
     if (canonicalName.equals(ARRAY_TO_MV)) {
-      return toExpression(childNodes.get(0), selectList);
+      return toExpression(childNodes.get(0), selectList, useCheckedIntDiv);
     }
-    List<Expression> operands = convertRexNodes(childNodes, selectList);
+    if (useCheckedIntDiv && "DIVIDE".equals(functionName) && rexCall.getDataType() == ColumnDataType.INT
+        && childNodes.size() == 2) {
+      canonicalName = CheckedIntArithmetic.CHECKED_INT_DIV_FUNCTION_NAME;
+    }
+    List<Expression> operands = convertRexNodes(childNodes, selectList, useCheckedIntDiv);
     ParserUtils.validateFunction(canonicalName, operands);
     return RequestUtils.getFunctionExpression(canonicalName, operands);
   }
 
   /// Helper method to flatten the operands for the AND expression.
-  private static Expression compileAndExpression(RexExpression.FunctionCall andNode, List<Expression> selectList) {
+  private static Expression compileAndExpression(RexExpression.FunctionCall andNode, List<Expression> selectList,
+      boolean useCheckedIntDiv) {
     List<Expression> operands = new ArrayList<>();
     for (RexExpression childNode : andNode.getFunctionOperands()) {
       if (childNode instanceof RexExpression.FunctionCall && ((RexExpression.FunctionCall) childNode).getFunctionName()
           .equals(AND)) {
-        Expression childAndExpression = compileAndExpression((RexExpression.FunctionCall) childNode, selectList);
+        Expression childAndExpression =
+            compileAndExpression((RexExpression.FunctionCall) childNode, selectList, useCheckedIntDiv);
         operands.addAll(childAndExpression.getFunctionCall().getOperands());
       } else {
-        operands.add(toExpression(childNode, selectList));
+        operands.add(toExpression(childNode, selectList, useCheckedIntDiv));
       }
     }
     return RequestUtils.getFunctionExpression(AND, operands);
   }
 
   /// Helper method to flatten the operands for the OR expression.
-  private static Expression compileOrExpression(RexExpression.FunctionCall orNode, List<Expression> selectList) {
+  private static Expression compileOrExpression(RexExpression.FunctionCall orNode, List<Expression> selectList,
+      boolean useCheckedIntDiv) {
     List<Expression> operands = new ArrayList<>();
     for (RexExpression childNode : orNode.getFunctionOperands()) {
       if (childNode instanceof RexExpression.FunctionCall && ((RexExpression.FunctionCall) childNode).getFunctionName()
           .equals(OR)) {
-        Expression childAndExpression = compileOrExpression((RexExpression.FunctionCall) childNode, selectList);
+        Expression childAndExpression =
+            compileOrExpression((RexExpression.FunctionCall) childNode, selectList, useCheckedIntDiv);
         operands.addAll(childAndExpression.getFunctionCall().getOperands());
       } else {
-        operands.add(toExpression(childNode, selectList));
+        operands.add(toExpression(childNode, selectList, useCheckedIntDiv));
       }
     }
     return RequestUtils.getFunctionExpression(OR, operands);

@@ -31,6 +31,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.pinot.common.function.FunctionInfo;
 import org.apache.pinot.common.function.FunctionRegistry;
 import org.apache.pinot.common.function.TransformFunctionType;
+import org.apache.pinot.common.function.scalar.arithmetic.CheckedIntArithmetic;
 import org.apache.pinot.common.request.context.ExpressionContext;
 import org.apache.pinot.common.request.context.FunctionContext;
 import org.apache.pinot.common.request.context.LiteralContext;
@@ -339,39 +340,47 @@ public class TransformFunctionFactory {
           transformFunctionArguments.add(TransformFunctionFactory.get(argument, columnContextMap, queryContext));
         }
 
-        TransformFunction transformFunction;
-        Class<? extends TransformFunction> transformFunctionClass = TRANSFORM_FUNCTION_MAP.get(functionName);
-        if (transformFunctionClass != null) {
-          // Transform function
-          try {
-            transformFunction = transformFunctionClass.getDeclaredConstructor().newInstance();
-          } catch (Exception e) {
-            throw new RuntimeException("Caught exception while constructing transform function: " + functionName, e);
-          }
-        } else {
-          // Scalar function
-          String canonicalName = FunctionRegistry.canonicalize(functionName);
-          // Get data types for the arguments
-          ColumnDataType[] argumentDataTypes = new ColumnDataType[numArguments];
-          for (int i = 0; i < numArguments; i++) {
-            TransformResultMetadata resultMetadata = transformFunctionArguments.get(i).getResultMetadata();
-            argumentDataTypes[i] =
-                ColumnDataType.fromDataType(resultMetadata.getDataType(), resultMetadata.isSingleValue());
-          }
-          FunctionInfo functionInfo = FunctionRegistry.lookupFunctionInfo(canonicalName, argumentDataTypes);
-          if (functionInfo == null) {
-            if (FunctionRegistry.contains(canonicalName)) {
-              throw new BadQueryRequestException(
-                  numArguments > 0 ? String.format("Unsupported function: %s with arguments of type: %s", functionName,
-                      Arrays.toString(argumentDataTypes))
-                      : String.format("Unsupported function: %s with 0 arguments", functionName));
-            } else {
-              throw new BadQueryRequestException(String.format("Unsupported function: %s", functionName));
+        TransformFunction transformFunction = queryContext.isMultiStageLeafStage()
+            ? CheckedIntArithmeticTransformFunction.maybeCreate(functionName, transformFunctionArguments)
+            : null;
+        if (transformFunction == null) {
+          String lookupName = queryContext.isMultiStageLeafStage()
+              && CheckedIntArithmetic.CHECKED_INT_DIV_FUNCTION_NAME.equals(functionName)
+              ? DivisionTransformFunction.FUNCTION_NAME
+              : functionName;
+          Class<? extends TransformFunction> transformFunctionClass = TRANSFORM_FUNCTION_MAP.get(lookupName);
+          if (transformFunctionClass != null) {
+            // Transform function
+            try {
+              transformFunction = transformFunctionClass.getDeclaredConstructor().newInstance();
+            } catch (Exception e) {
+              throw new RuntimeException("Caught exception while constructing transform function: " + functionName, e);
             }
+          } else {
+            // Scalar function
+            String canonicalName = FunctionRegistry.canonicalize(functionName);
+            // Get data types for the arguments
+            ColumnDataType[] argumentDataTypes = new ColumnDataType[numArguments];
+            for (int i = 0; i < numArguments; i++) {
+              TransformResultMetadata resultMetadata = transformFunctionArguments.get(i).getResultMetadata();
+              argumentDataTypes[i] =
+                  ColumnDataType.fromDataType(resultMetadata.getDataType(), resultMetadata.isSingleValue());
+            }
+            FunctionInfo functionInfo = FunctionRegistry.lookupFunctionInfo(canonicalName, argumentDataTypes);
+            if (functionInfo == null) {
+              if (FunctionRegistry.contains(canonicalName)) {
+                throw new BadQueryRequestException(
+                    numArguments > 0 ? String.format("Unsupported function: %s with arguments of type: %s",
+                        functionName, Arrays.toString(argumentDataTypes))
+                        : String.format("Unsupported function: %s with 0 arguments", functionName));
+              } else {
+                throw new BadQueryRequestException(String.format("Unsupported function: %s", functionName));
+              }
+            }
+            transformFunction = BitwiseTransformFunction.supports(functionInfo, argumentDataTypes)
+                ? new BitwiseTransformFunction(functionInfo.getMethod())
+                : new ScalarTransformFunctionWrapper(functionInfo);
           }
-          transformFunction = BitwiseTransformFunction.supports(functionInfo, argumentDataTypes)
-              ? new BitwiseTransformFunction(functionInfo.getMethod())
-              : new ScalarTransformFunctionWrapper(functionInfo);
         }
 
         try {

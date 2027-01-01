@@ -30,11 +30,13 @@ import org.apache.pinot.common.function.FunctionRegistry;
 import org.apache.pinot.common.function.FunctionUtils;
 import org.apache.pinot.common.function.QueryFunctionInvoker;
 import org.apache.pinot.common.function.TransformFunctionType;
+import org.apache.pinot.common.function.scalar.arithmetic.CheckedIntArithmetic;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.planner.logical.RexExpression;
 import org.apache.pinot.query.runtime.operator.utils.TypeUtils;
 import org.apache.pinot.spi.annotations.FunctionVolatility;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.PinotDataType;
 
 
@@ -42,7 +44,50 @@ import org.apache.pinot.spi.utils.PinotDataType;
 /// cache their result on first use, including null. Like [LiteralOperand], cached results are shared and must not be
 /// mutated. Instances are scoped to one query and operator chain and are not thread-safe.
 public class FunctionOperand implements TransformOperand {
+  private enum CheckedIntOp {
+    ADD {
+      @Override
+      int apply(int a, int b) {
+        return CheckedIntArithmetic.add(a, b);
+      }
+    },
+    SUB {
+      @Override
+      int apply(int a, int b) {
+        return CheckedIntArithmetic.sub(a, b);
+      }
+    },
+    MULT {
+      @Override
+      int apply(int a, int b) {
+        return CheckedIntArithmetic.mult(a, b);
+      }
+    },
+    DIV {
+      @Override
+      int apply(int a, int b) {
+        return CheckedIntArithmetic.div(a, b);
+      }
+    },
+    MOD {
+      @Override
+      int apply(int a, int b) {
+        return CheckedIntArithmetic.mod(a, b);
+      }
+    },
+    ABS {
+      @Override
+      int apply(int a, int b) {
+        return CheckedIntArithmetic.abs(a);
+      }
+    };
+
+    abstract int apply(int a, int b);
+  }
+
   private final ColumnDataType _resultType;
+  @Nullable
+  private final CheckedIntOp _checkedIntOp;
   private final QueryFunctionInvoker _functionInvoker;
   private final ColumnDataType _functionInvokerResultType;
   private final boolean _needsConversion;
@@ -80,6 +125,7 @@ public class FunctionOperand implements TransformOperand {
     }
     String functionName = functionCall.getFunctionName();
     String canonicalName = FunctionRegistry.canonicalize(functionName);
+    _checkedIntOp = resolveCheckedIntOp(canonicalName, argumentTypes, _resultType);
     _replaceNullJsonOperands = !nullHandlingEnabled && TransformFunctionType.isJsonExtractScalar(canonicalName);
     FunctionInfo functionInfo = FunctionRegistry.lookupFunctionInfo(canonicalName, argumentTypes);
     if (functionInfo == null) {
@@ -139,6 +185,14 @@ public class FunctionOperand implements TransformOperand {
     if (_resultCached) {
       return _cachedResult;
     }
+    if (_checkedIntOp != null) {
+      Object convertedResult = applyCheckedIntOp(row);
+      if (_cacheable) {
+        _cachedResult = convertedResult;
+        _resultCached = true;
+      }
+      return convertedResult;
+    }
     for (int i = 0; i < _operands.size(); i++) {
       TransformOperand operand = _operands.get(i);
       Object value = operand.apply(row);
@@ -172,6 +226,55 @@ public class FunctionOperand implements TransformOperand {
       _resultCached = true;
     }
     return convertedResult;
+  }
+
+  @Nullable
+  private static CheckedIntOp resolveCheckedIntOp(String canonicalName, ColumnDataType[] argumentTypes,
+      ColumnDataType resultType) {
+    if (resultType != ColumnDataType.INT) {
+      return null;
+    }
+    int numArguments = argumentTypes.length;
+    if (numArguments == 2 && argumentTypes[0] == ColumnDataType.INT && argumentTypes[1] == ColumnDataType.INT) {
+      switch (canonicalName) {
+        case "add":
+        case "plus":
+          return CheckedIntOp.ADD;
+        case "sub":
+        case "minus":
+          return CheckedIntOp.SUB;
+        case "mult":
+        case "times":
+          return CheckedIntOp.MULT;
+        case "div":
+        case "divide":
+          return CheckedIntOp.DIV;
+        case "mod":
+          return CheckedIntOp.MOD;
+        default:
+          return null;
+      }
+    }
+    if (numArguments == 1 && argumentTypes[0] == ColumnDataType.INT && "abs".equals(canonicalName)) {
+      return CheckedIntOp.ABS;
+    }
+    return null;
+  }
+
+  @Nullable
+  private Object applyCheckedIntOp(List<Object> row) {
+    Object first = _operands.get(0).apply(row);
+    Object second = _operands.size() == 2 ? _operands.get(1).apply(row) : null;
+    if (first == null || (_operands.size() == 2 && second == null)) {
+      return null;
+    }
+    int firstInt = ((Number) first).intValue();
+    int secondInt = second != null ? ((Number) second).intValue() : 0;
+    try {
+      return _checkedIntOp.apply(firstInt, secondInt);
+    } catch (ArithmeticException e) {
+      throw QueryErrorCode.QUERY_EXECUTION.asException(e);
+    }
   }
 
   @Nullable

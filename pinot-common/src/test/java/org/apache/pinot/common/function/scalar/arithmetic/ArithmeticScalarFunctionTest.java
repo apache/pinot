@@ -19,13 +19,15 @@
 package org.apache.pinot.common.function.scalar.arithmetic;
 
 import java.util.List;
+import java.util.function.IntSupplier;
 import org.apache.pinot.common.function.FunctionInfo;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertThrows;
+import static org.testng.Assert.expectThrows;
 
 
 /// Tests for arithmetic scalar function edge cases.
@@ -33,14 +35,14 @@ public class ArithmeticScalarFunctionTest {
 
   @Test
   public void testAbsIntegralOverflowFailsFast() {
-    assertThrows(ArithmeticException.class, () -> AbsScalarFunction.intAbs(Integer.MIN_VALUE));
-    assertThrows(ArithmeticException.class, () -> AbsScalarFunction.longAbs(Long.MIN_VALUE));
+    expectThrows(ArithmeticException.class, () -> AbsScalarFunction.intAbs(Integer.MIN_VALUE));
+    expectThrows(ArithmeticException.class, () -> AbsScalarFunction.longAbs(Long.MIN_VALUE));
   }
 
   @Test
   public void testNegateIntegralOverflowFailsFast() {
-    assertThrows(ArithmeticException.class, () -> NegateScalarFunction.intNegate(Integer.MIN_VALUE));
-    assertThrows(ArithmeticException.class, () -> NegateScalarFunction.longNegate(Long.MIN_VALUE));
+    expectThrows(ArithmeticException.class, () -> NegateScalarFunction.intNegate(Integer.MIN_VALUE));
+    expectThrows(ArithmeticException.class, () -> NegateScalarFunction.longNegate(Long.MIN_VALUE));
   }
 
   /// Regression test: additive/multiplicative operators expose only LONG and DOUBLE overloads, so an INT x INT pair
@@ -75,5 +77,93 @@ public class ArithmeticScalarFunctionTest {
       assertEquals(functionInfo.getMethod().getReturnType(), int.class,
           function.getName() + "(INT, INT) should stay INT");
     }
+  }
+
+  @DataProvider(name = "checkedIntValidCases")
+  public Object[][] checkedIntValidCases() {
+    return new Object[][]{
+        {"add(MAX, 0)", (IntSupplier) () -> CheckedIntArithmetic.add(Integer.MAX_VALUE, 0), Integer.MAX_VALUE},
+        {"add(MIN, 0)", (IntSupplier) () -> CheckedIntArithmetic.add(Integer.MIN_VALUE, 0), Integer.MIN_VALUE},
+        {"add(MAX, MIN)", (IntSupplier) () -> CheckedIntArithmetic.add(Integer.MAX_VALUE, Integer.MIN_VALUE), -1},
+        {"add(0, 0)", (IntSupplier) () -> CheckedIntArithmetic.add(0, 0), 0},
+        {"add(-5, 3)", (IntSupplier) () -> CheckedIntArithmetic.add(-5, 3), -2},
+        {"sub(MIN, 0)", (IntSupplier) () -> CheckedIntArithmetic.sub(Integer.MIN_VALUE, 0), Integer.MIN_VALUE},
+        {"sub(MAX, 0)", (IntSupplier) () -> CheckedIntArithmetic.sub(Integer.MAX_VALUE, 0), Integer.MAX_VALUE},
+        {"sub(MAX, MAX)", (IntSupplier) () -> CheckedIntArithmetic.sub(Integer.MAX_VALUE, Integer.MAX_VALUE), 0},
+        {"sub(MIN, MIN)", (IntSupplier) () -> CheckedIntArithmetic.sub(Integer.MIN_VALUE, Integer.MIN_VALUE), 0},
+        {"mult(MIN, 1)", (IntSupplier) () -> CheckedIntArithmetic.mult(Integer.MIN_VALUE, 1), Integer.MIN_VALUE},
+        {"mult(MIN, 0)", (IntSupplier) () -> CheckedIntArithmetic.mult(Integer.MIN_VALUE, 0), 0},
+        {"mult(0, MIN)", (IntSupplier) () -> CheckedIntArithmetic.mult(0, Integer.MIN_VALUE), 0},
+        {"mult(-7, 6)", (IntSupplier) () -> CheckedIntArithmetic.mult(-7, 6), -42},
+        {"div(-9, 2)", (IntSupplier) () -> CheckedIntArithmetic.div(-9, 2), -4},
+        {"div(9, -2)", (IntSupplier) () -> CheckedIntArithmetic.div(9, -2), -4},
+        {"div(-9, -2)", (IntSupplier) () -> CheckedIntArithmetic.div(-9, -2), 4},
+        {"div(MIN, 1)", (IntSupplier) () -> CheckedIntArithmetic.div(Integer.MIN_VALUE, 1), Integer.MIN_VALUE},
+        {"div(MAX, -1)", (IntSupplier) () -> CheckedIntArithmetic.div(Integer.MAX_VALUE, -1), -Integer.MAX_VALUE},
+        {"mod(MIN, -1)", (IntSupplier) () -> CheckedIntArithmetic.mod(Integer.MIN_VALUE, -1), 0},
+        {"mod(-9, 5)", (IntSupplier) () -> CheckedIntArithmetic.mod(-9, 5), -4},
+        {"mod(9, -5)", (IntSupplier) () -> CheckedIntArithmetic.mod(9, -5), 4},
+        {"mod(-9, -5)", (IntSupplier) () -> CheckedIntArithmetic.mod(-9, -5), -4},
+        {"abs(0)", (IntSupplier) () -> CheckedIntArithmetic.abs(0), 0},
+        {"abs(-42)", (IntSupplier) () -> CheckedIntArithmetic.abs(-42), 42},
+        {"abs(MAX)", (IntSupplier) () -> CheckedIntArithmetic.abs(Integer.MAX_VALUE), Integer.MAX_VALUE}
+    };
+  }
+
+  @Test(dataProvider = "checkedIntValidCases")
+  public void testCheckedIntArithmeticValidValues(String label, IntSupplier operation, int expected) {
+    assertEquals(operation.getAsInt(), expected, label);
+  }
+
+  @DataProvider(name = "checkedIntErrorCases")
+  public Object[][] checkedIntErrorCases() {
+    return new Object[][]{
+        {"add(MAX, 1)", (Runnable) () -> CheckedIntArithmetic.add(Integer.MAX_VALUE, 1),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE},
+        {"add(MIN, -1)", (Runnable) () -> CheckedIntArithmetic.add(Integer.MIN_VALUE, -1),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE},
+        {"sub(MIN, 1)", (Runnable) () -> CheckedIntArithmetic.sub(Integer.MIN_VALUE, 1),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE},
+        {"sub(MAX, -1)", (Runnable) () -> CheckedIntArithmetic.sub(Integer.MAX_VALUE, -1),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE},
+        {"mult(100000, 100000)", (Runnable) () -> CheckedIntArithmetic.mult(100_000, 100_000),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE},
+        {"mult(MIN, -1)", (Runnable) () -> CheckedIntArithmetic.mult(Integer.MIN_VALUE, -1),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE},
+        {"mult(MAX, 2)", (Runnable) () -> CheckedIntArithmetic.mult(Integer.MAX_VALUE, 2),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE},
+        {"mult(MIN, 2)", (Runnable) () -> CheckedIntArithmetic.mult(Integer.MIN_VALUE, 2),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE},
+        {"div(MIN, -1)", (Runnable) () -> CheckedIntArithmetic.div(Integer.MIN_VALUE, -1),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE},
+        {"div(1, 0)", (Runnable) () -> CheckedIntArithmetic.div(1, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"div(0, 0)", (Runnable) () -> CheckedIntArithmetic.div(0, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"div(-1, 0)", (Runnable) () -> CheckedIntArithmetic.div(-1, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"div(MIN, 0)", (Runnable) () -> CheckedIntArithmetic.div(Integer.MIN_VALUE, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"div(MAX, 0)", (Runnable) () -> CheckedIntArithmetic.div(Integer.MAX_VALUE, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"mod(1, 0)", (Runnable) () -> CheckedIntArithmetic.mod(1, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"mod(0, 0)", (Runnable) () -> CheckedIntArithmetic.mod(0, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"mod(-5, 0)", (Runnable) () -> CheckedIntArithmetic.mod(-5, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"mod(MIN, 0)", (Runnable) () -> CheckedIntArithmetic.mod(Integer.MIN_VALUE, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"mod(MAX, 0)", (Runnable) () -> CheckedIntArithmetic.mod(Integer.MAX_VALUE, 0),
+            CheckedIntArithmetic.DIVIDE_BY_ZERO_MESSAGE},
+        {"abs(MIN)", (Runnable) () -> CheckedIntArithmetic.abs(Integer.MIN_VALUE),
+            CheckedIntArithmetic.INTEGER_OVERFLOW_MESSAGE}
+    };
+  }
+
+  @Test(dataProvider = "checkedIntErrorCases")
+  public void testCheckedIntArithmeticOverflowAndDivideByZero(String label, Runnable action, String expectedMessage) {
+    ArithmeticException exception = expectThrows(ArithmeticException.class, action::run);
+    assertEquals(exception.getMessage(), expectedMessage, label);
   }
 }
