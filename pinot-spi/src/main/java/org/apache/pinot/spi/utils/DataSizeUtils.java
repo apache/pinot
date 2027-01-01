@@ -20,6 +20,8 @@ package org.apache.pinot.spi.utils;
 
 import com.google.common.base.Preconditions;
 import java.text.DecimalFormat;
+import java.text.DecimalFormatSymbols;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -31,7 +33,9 @@ public class DataSizeUtils {
 
   private static final Pattern DATA_SIZE_PATTERN =
       Pattern.compile("^(\\d+(\\.\\d+)?)([KMGTP])?(B)?$", Pattern.CASE_INSENSITIVE);
-  private static final DecimalFormat DECIMAL_FORMAT = new DecimalFormat("0.##");
+  // Serialized sizes must match DATA_SIZE_PATTERN regardless of the JVM's default locale.
+  private static final DecimalFormat DECIMAL_FORMAT =
+      new DecimalFormat("0.##", DecimalFormatSymbols.getInstance(Locale.ROOT));
 
   private static final double KB_IN_BYTES = 1024;
   private static final double MB_IN_BYTES = KB_IN_BYTES * 1024;

@@ -53,6 +53,15 @@ public class QuotaConfigTest {
   }
 
   @Test
+  public void testFractionalStorageQuotaRoundTrip()
+      throws IOException {
+    QuotaConfig quotaConfig = new QuotaConfig("1536M", null);
+    QuotaConfig restored = JsonUtils.stringToObject(quotaConfig.toJsonString(), QuotaConfig.class);
+    assertEquals(restored.getStorage(), "1.5G");
+    assertEquals(restored.getStorageInBytes(), 1536L * 1024 * 1024);
+  }
+
+  @Test
   public void testInvalidStorageQuota() {
     try {
       String quotaConfigStr = "{\"storage\" : \"124GB3GB\"}";
