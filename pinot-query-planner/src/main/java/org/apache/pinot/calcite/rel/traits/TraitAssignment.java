@@ -131,6 +131,9 @@ public class TraitAssignment {
       return join;
     }
     // Case-2: Handle dynamic filter for semi joins.
+    // NOTE: Before enabling this, review ArrayToMvValidationVisitor. It allows ARRAY_TO_MV(expr) IN (subquery) only
+    // under a dynamic-filter semi-join, which it detects by the broadcast pipeline-breaker exchange of the default
+    // planner. The physical optimizer has its own exchange and mailbox wiring, which that check was not verified with.
     JoinInfo joinInfo = join.analyzeCondition();
     /* if (join.isSemiJoin() && joinInfo.nonEquiConditions.isEmpty() && joinInfo.leftKeys.size() == 1) {
       if (PinotRuleUtils.canPushDynamicBroadcastToLeaf(join.getLeft())) {

@@ -23,7 +23,6 @@ import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.rel.rules.AggregateCaseToFilterRule;
 import org.apache.calcite.rel.rules.AggregateJoinTransposeRule;
 import org.apache.calcite.rel.rules.AggregateProjectMergeRule;
-import org.apache.calcite.rel.rules.AggregateProjectPullUpConstantsRule;
 import org.apache.calcite.rel.rules.AggregateRemoveRule;
 import org.apache.calcite.rel.rules.AggregateUnionAggregateRule;
 import org.apache.calcite.rel.rules.CoreRules;
@@ -227,8 +226,10 @@ public class PinotQueryRuleSets {
       // Use Config.ANY (matches any RelNode below the Aggregate). Config.DEFAULT requires a
       // LogicalProject directly below the Aggregate, which never appears in Pinot's pipeline
       // because filter pushdown consumes the Project before PRUNE_RULES runs.
-      AggregateProjectPullUpConstantsRule.Config.ANY
-          .withDescription(PlannerRuleNames.AGGREGATE_PROJECT_PULL_UP_CONSTANTS).toRule(),
+      // Pinot fork of Calcite's AggregateProjectPullUpConstantsRule: it keeps a group key that can hold an
+      // ARRAY_TO_MV value. See PinotAggregateProjectPullUpConstantsRule.
+      PinotAggregateProjectPullUpConstantsRule
+          .instanceWithDescription(PlannerRuleNames.AGGREGATE_PROJECT_PULL_UP_CONSTANTS),
       SortRemoveRule.Config.DEFAULT
           .withDescription(PlannerRuleNames.SORT_REMOVE).toRule(),
       // Collapse stacked Sort/LIMIT nodes (e.g. from sub-query flattening) into a single Sort. Default-on.

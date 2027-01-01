@@ -20,14 +20,32 @@ package org.apache.pinot.calcite.rel.rules;
 
 import org.apache.calcite.plan.RelOptPredicateList;
 import org.apache.calcite.plan.RelOptRuleCall;
+import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Join;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.rel.rules.JoinPushTransitivePredicatesRule;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.tools.RelBuilder;
+import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.pinot.calcite.rel.hint.PinotHintOptions;
 
 
+/// [JoinPushTransitivePredicatesRule] with two Pinot changes. Both only skip pushes.
+///
+/// - No push into the right input of a lookup join, as in [PinotFilterJoinRule].
+/// - No push into either input when the join condition reads an `ARRAY_TO_MV` column, see [#readsArrayToMvColumn].
+///   Such a column holds all the values of a multi-value column. The leaf stage matches a row when any value matches,
+///   but for `<>`, `NOT IN` and `NOT LIKE` only when no value matches. So a predicate on the column is not a predicate
+///   on the one value that the join compares, and an inferred predicate is wrong in both directions. With `m` an alias
+///   of `ARRAY_TO_MV(tags)` and a row with the values `a` and `b`:
+///   - Into the other input: `m IN (SELECT id FROM t WHERE id = 'a') AND m IN (SELECT id FROM t WHERE kind = 'b')`
+///     must not add `id = 'a'` to the second subquery, because the row matches both.
+///   - Into the input with the column: `m IN (SELECT id FROM t WHERE id <> 'a')` must not add `m <> 'a'` to the
+///     scan, because the row matches `b`.
+///
+///   Only the semi-join form of such a join runs (see `ArrayToMvValidationVisitor`), and its dynamic filter
+///   `expr IN (values)` already filters the input with the column.
 public class PinotJoinPushTransitivePredicatesRule extends JoinPushTransitivePredicatesRule {
 
   protected PinotJoinPushTransitivePredicatesRule(Config config) {
@@ -41,7 +59,8 @@ public class PinotJoinPushTransitivePredicatesRule extends JoinPushTransitivePre
     return new PinotJoinPushTransitivePredicatesRule((Config) Config.DEFAULT.withDescription(description));
   }
 
-  // Following code are copy-pasted from Calcite, and modified to not push down filter into right side of lookup join.
+  // Following code are copy-pasted from Calcite, and modified to not push down filter into right side of lookup join,
+  // or into either side when the join condition reads an ARRAY_TO_MV column.
   //@formatter:off
   @Override
   public void onMatch(RelOptRuleCall call) {
@@ -51,6 +70,11 @@ public class PinotJoinPushTransitivePredicatesRule extends JoinPushTransitivePre
 
     if (preds.leftInferredPredicates.isEmpty()
         && preds.rightInferredPredicates.isEmpty()) {
+      return;
+    }
+
+    // PINOT MODIFICATION to not push down filter into either side when the join condition reads an ARRAY_TO_MV column.
+    if (readsArrayToMvColumn(join)) {
       return;
     }
 
@@ -83,4 +107,16 @@ public class PinotJoinPushTransitivePredicatesRule extends JoinPushTransitivePre
     call.transformTo(newRel);
   }
   //@formatter:on
+
+  /// Returns whether the condition of `join` contains `ARRAY_TO_MV` or reads a column of an input that can hold an
+  /// `ARRAY_TO_MV` value, see [PinotRuleUtils#arrayToMvColumns].
+  private static boolean readsArrayToMvColumn(Join join) {
+    RexNode condition = join.getCondition();
+    if (PinotProjectJoinTransposeRule.containsArrayToMv(condition)) {
+      return true;
+    }
+    ImmutableBitSet columns = PinotRuleUtils.arrayToMvColumns(join.getLeft())
+        .union(PinotRuleUtils.arrayToMvColumns(join.getRight()).shift(join.getLeft().getRowType().getFieldCount()));
+    return RelOptUtil.InputFinder.bits(condition).intersects(columns);
+  }
 }
