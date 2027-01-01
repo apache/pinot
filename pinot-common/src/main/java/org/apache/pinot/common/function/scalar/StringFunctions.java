@@ -147,7 +147,8 @@ public class StringFunctions {
   public static String substring(String input, int beginIndex, int length) {
     // index is always 1 based
     beginIndex = beginIndex - 1;
-    int endIndex = beginIndex + length;
+    // A wrapped end index would be interpreted as an offset from the end of the string.
+    int endIndex = (int) Math.min((long) beginIndex + length, Integer.MAX_VALUE);
     return StringUtils.substring(input, beginIndex, endIndex);
   }
 
