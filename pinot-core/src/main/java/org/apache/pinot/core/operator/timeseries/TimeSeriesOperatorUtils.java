@@ -57,9 +57,9 @@ public class TimeSeriesOperatorUtils {
       }
       BaseTimeSeriesBuilder seriesBuilder = (BaseTimeSeriesBuilder) recordValues[recordValues.length - 1];
       long seriesHash = TimeSeries.hash(tagValues);
-      List<TimeSeries> timeSeriesList = new ArrayList<>(1);
-      timeSeriesList.add(seriesBuilder.buildWithTagOverrides(tagNames, tagValues));
-      timeSeriesMap.put(seriesHash, timeSeriesList);
+      // Distinct tag sets can share a hash, so a key holds a list: replacing it would silently drop a series.
+      timeSeriesMap.computeIfAbsent(seriesHash, key -> new ArrayList<>(1))
+          .add(seriesBuilder.buildWithTagOverrides(tagNames, tagValues));
     }
     return new TimeSeriesBlock(timeBuckets, timeSeriesMap, responseMetadata);
   }
