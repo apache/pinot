@@ -24,14 +24,23 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryNotEmptyException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -51,8 +60,8 @@ import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
 import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
+import software.amazon.awssdk.core.exception.RetryableException;
 import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.core.sync.ResponseTransformer;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.LegacyMd5Plugin;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -854,13 +863,50 @@ public class S3PinotFS extends BasePinotFS {
   public void copyToLocalFile(URI srcUri, File dstFile)
       throws IOException {
     LOGGER.info("Copy {} to local {}", srcUri, dstFile.getAbsolutePath());
+    if (dstFile.isDirectory()) {
+      throw new IOException("Destination file cannot be a directory: " + dstFile.getAbsolutePath());
+    }
     URI base = getBase(srcUri);
-    FileUtils.forceMkdir(dstFile.getParentFile());
     String prefix = sanitizePath(base.relativize(srcUri).getPath());
     GetObjectRequest getObjectRequest = GetObjectRequest.builder().bucket(srcUri.getHost()).key(prefix).build();
 
-    retryWithS3CredentialRefresh(() ->
-        _s3Client.getObject(getObjectRequest, ResponseTransformer.toFile(dstFile)));
+    // ResponseTransformer.toFile() refuses to write over an existing file, so a stale or partial dstFile (e.g. left by
+    // an earlier failed attempt) would fail every retry with FileAlreadyExistsException. Download into a unique
+    // temporary file next to dstFile instead, then move it over dstFile. A failed download never touches dstFile.
+    Path dstPath = dstFile.toPath().toAbsolutePath();
+    Path parentDir = dstPath.getParent();
+    FileUtils.forceMkdir(parentDir.toFile());
+    Path tmpPath = parentDir.resolve(".s3-download-" + UUID.randomUUID() + ".tmp");
+    try {
+      retryWithS3CredentialRefresh(() -> _s3Client.getObject(getObjectRequest, (response, inputStream) -> {
+        // TRUNCATE_EXISTING so that a retry of this transformer (by the SDK or by the credential refresh) starts over
+        try (OutputStream outputStream = Files.newOutputStream(tmpPath, StandardOpenOption.CREATE,
+            StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+          inputStream.transferTo(outputStream);
+        } catch (IOException e) {
+          // Same retry rules as ResponseTransformer.toFile(): fail on errors caused by the local file system, let the
+          // SDK retry the request on other errors (e.g. a connection reset while reading the response)
+          if (e instanceof AccessDeniedException || e instanceof NoSuchFileException
+              || e instanceof DirectoryNotEmptyException) {
+            throw e;
+          }
+          throw RetryableException.builder().message("Failed to read response into file: " + tmpPath).cause(e)
+              .build();
+        }
+        return response;
+      }));
+      try {
+        Files.move(tmpPath, dstPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      } catch (AtomicMoveNotSupportedException e) {
+        Files.move(tmpPath, dstPath, StandardCopyOption.REPLACE_EXISTING);
+      }
+    } finally {
+      try {
+        Files.deleteIfExists(tmpPath);
+      } catch (IOException e) {
+        LOGGER.warn("Failed to delete temporary file: {}", tmpPath, e);
+      }
+    }
   }
 
   @Override
