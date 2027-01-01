@@ -36,7 +36,7 @@ import unicodedata
 from urllib.parse import quote
 
 
-DEFAULT_MODEL = "nvidia/nemotron-3-super-120b-a12b:free"
+DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 MAX_OUTPUT_TOKENS = 8192
 MAX_REQUEST_BYTES = 512 * 1024
