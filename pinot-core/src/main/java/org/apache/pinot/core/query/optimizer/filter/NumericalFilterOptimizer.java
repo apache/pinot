@@ -19,11 +19,17 @@
 package org.apache.pinot.core.query.optimizer.filter;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import javax.annotation.Nullable;
+import org.apache.commons.lang3.EnumUtils;
 import org.apache.pinot.common.request.Expression;
 import org.apache.pinot.common.request.ExpressionType;
 import org.apache.pinot.common.request.Function;
+import org.apache.pinot.common.request.Literal;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
@@ -31,7 +37,8 @@ import org.apache.pinot.sql.FilterKind;
 
 
 /// Numerical expressions of the form "column \[operator\] literal", where operator can be '=', '!=', '>', '>=', '<',
-/// '<=', or 'BETWEEN' can compare a column of one datatype (say INT) with a literal of different datatype (say DOUBLE).
+/// '<=', 'BETWEEN', 'IN' or 'NOT IN' can compare a column of one datatype (say INT) with a literal of different
+/// datatype (say DOUBLE).
 /// These expressions can not be evaluated on the Server. Hence, we rewrite such expressions into an equivalent
 /// expression whose LHS and RHS are of the same datatype.
 ///
@@ -50,6 +57,11 @@ import org.apache.pinot.sql.FilterKind;
 ///    since 3000000000 is greater than Integer.MAX_VALUE.
 /// 10. "WHERE intColumn BETWEEN 10 AND 0" gets rewritten to "WHERE false" because lower bound is greater than upper
 ///     bound.
+/// 11. "WHERE intColumn IN (5.0, 6, 7.5, 3000000000)" gets rewritten to "WHERE intColumn IN (5, 6)". Each value is
+///     rewritten like the literal of "intColumn = value", and the values that INT values can not match are removed.
+/// 12. "WHERE intColumn NOT IN (5.0, 7.5)" gets rewritten to "WHERE intColumn != 5".
+/// 13. "WHERE intColumn IN (5.5, 3000000000)" gets rewritten to "WHERE false", and "WHERE intColumn NOT IN (5.5,
+///     3000000000)" gets rewritten to "WHERE true".
 ///
 /// Compound predicate examples:
 ///
@@ -64,8 +76,6 @@ import org.apache.pinot.sql.FilterKind;
 /// When entire predicate gets rewritten to false (Example 3 above), the query will not return any data. Hence, it is
 /// better for the Broker itself to return an empty response rather than sending the query to servers for further
 /// evaluation.
-///
-/// TODO: Add support for IN, and NOT IN operators.
 public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
 
   @Override
@@ -80,17 +90,25 @@ public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
     Function function = filterExpression.getFunctionCall();
     FilterKind kind = FilterKind.valueOf(function.getOperator());
 
-    if (!kind.isRange() && kind != FilterKind.EQUALS && kind != FilterKind.NOT_EQUALS) {
+    if (!kind.isRange() && kind != FilterKind.EQUALS && kind != FilterKind.NOT_EQUALS && kind != FilterKind.IN
+        && kind != FilterKind.NOT_IN) {
       return filterExpression;
     }
 
     List<Expression> operands = function.getOperands();
     // Verify that LHS is a numeric column and RHS is a literal before rewriting.
     Expression lhs = operands.get(0);
-    Expression rhs = operands.get(1);
-
     DataType dataType = getDataType(lhs, schema);
-    if (dataType == null || !dataType.isNumeric() || !rhs.isSetLiteral()) {
+    if (dataType == null || !dataType.isNumeric()) {
+      // No rewrite here
+      return filterExpression;
+    }
+    if (kind == FilterKind.IN || kind == FilterKind.NOT_IN) {
+      // Each value of IN and NOT IN is checked separately
+      return rewriteInExpression(filterExpression, kind, dataType);
+    }
+    Expression rhs = operands.get(1);
+    if (!rhs.isSetLiteral()) {
       // No rewrite here
       return filterExpression;
     }
@@ -121,24 +139,86 @@ public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
   /// datatype as LHS column.
   private static Expression rewriteEqualsExpression(Expression equals, FilterKind kind, DataType dataType,
       Expression rhs) {
-    // Get expression operator
-    boolean result = kind == FilterKind.NOT_EQUALS;
+    if (!convertEqualsLiteral(rhs.getLiteral(), dataType)) {
+      return getExpressionFromBoolean(kind == FilterKind.NOT_EQUALS);
+    }
+    return equals;
+  }
 
-    switch (rhs.getLiteral().getSetField()) {
+  /// Rewrite expressions of form "column IN (literal1, literal2, ...)" or "column NOT IN (literal1, literal2, ...)" to
+  /// ensure that the literals are the same datatype as LHS column. Each literal is rewritten like the RHS of "column =
+  /// literal", and the literals that no value of the column can be equal to are removed. Literals that became equal
+  /// after the rewrite are de-duplicated. When values are removed, an IN (NOT IN) with no value left is rewritten to
+  /// false (true), and one with a single value left is rewritten to "=" ("!=").
+  private static Expression rewriteInExpression(Expression in, FilterKind kind, DataType dataType) {
+    Function function = in.getFunctionCall();
+    List<Expression> operands = function.getOperands();
+    int numOperands = operands.size();
+    // Only copy the operands when a value is removed, IN lists can be large
+    List<Expression> newOperands = null;
+    boolean typeChanged = false;
+    for (int i = 1; i < numOperands; i++) {
+      Expression operand = operands.get(i);
+      if (operand.isSetLiteral()) {
+        Literal literal = operand.getLiteral();
+        Literal._Fields literalType = literal.getSetField();
+        if (!convertEqualsLiteral(literal, dataType)) {
+          if (newOperands == null) {
+            newOperands = new ArrayList<>(operands.subList(0, i));
+          }
+          continue;
+        }
+        typeChanged |= literal.getSetField() != literalType;
+      }
+      if (newOperands != null) {
+        newOperands.add(operand);
+      }
+    }
+    if (typeChanged) {
+      // Values can be equal after the rewrite, e.g. 5 and 5.0 on an INT column. Compare them by string value, like
+      // MergeEqInFilterOptimizer does.
+      if (newOperands == null) {
+        newOperands = new ArrayList<>(operands);
+      }
+      Set<String> values = new HashSet<>();
+      newOperands.subList(1, newOperands.size()).removeIf(operand -> operand.isSetLiteral()
+          && operand.getLiteral().getSetField() != Literal._Fields.NULL_VALUE
+          && !values.add(RequestUtils.getLiteralString(operand)));
+    }
+    if (newOperands == null || newOperands.size() == numOperands) {
+      return in;
+    }
+    int numValues = newOperands.size() - 1;
+    switch (numValues) {
+      case 0:
+        return getExpressionFromBoolean(kind == FilterKind.NOT_IN);
+      case 1:
+        return RequestUtils.getFunctionExpression(
+            kind == FilterKind.IN ? FilterKind.EQUALS.name() : FilterKind.NOT_EQUALS.name(), newOperands);
+      default:
+        function.setOperands(newOperands);
+        return in;
+    }
+  }
+
+  /// Rewrites the literal of "column = literal" in place to the datatype of the column, when it can not be converted on
+  /// the server side. Returns false if no value of the column can be equal to the literal.
+  private static boolean convertEqualsLiteral(Literal literal, DataType dataType) {
+    switch (literal.getSetField()) {
       case INT_VALUE:
         // No rewrites needed since INT conversion to numeric column types can be handled on the server side.
         break;
       case LONG_VALUE: {
-        long actual = rhs.getLiteral().getLongValue();
+        long actual = literal.getLongValue();
         switch (dataType) {
           case INT: {
             int converted = (int) actual;
             if (converted != actual) {
               // Long value does not fall within the bounds of INT column.
-              return getExpressionFromBoolean(result);
+              return false;
             } else {
               // Replace long value with converted int value.
-              rhs.getLiteral().setLongValue(converted);
+              literal.setLongValue(converted);
             }
             break;
           }
@@ -146,10 +226,10 @@ public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
             float converted = (float) actual;
             if (BigDecimal.valueOf(actual).compareTo(BigDecimal.valueOf(converted)) != 0) {
               // Long to float conversion is lossy.
-              return getExpressionFromBoolean(result);
+              return false;
             } else {
               // Replace long value with converted float value.
-              rhs.getLiteral().setDoubleValue(converted);
+              literal.setDoubleValue(converted);
             }
             break;
           }
@@ -157,10 +237,10 @@ public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
             double converted = (double) actual;
             if (BigDecimal.valueOf(actual).compareTo(BigDecimal.valueOf(converted)) != 0) {
               // Long to double conversion is lossy.
-              return getExpressionFromBoolean(result);
+              return false;
             } else {
               // Replace long value with converted double value.
-              rhs.getLiteral().setDoubleValue(converted);
+              literal.setDoubleValue(converted);
             }
             break;
           }
@@ -171,20 +251,20 @@ public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
       }
       // TODO: Add support for FLOAT_VALUE
 //      case FLOAT_VALUE: {
-//        float actual = Float.intBitsToFloat(rhs.getLiteral().getFloatValue());
+//        float actual = Float.intBitsToFloat(literal.getFloatValue());
 //        break;
 //      }
       case DOUBLE_VALUE: {
-        double actual = rhs.getLiteral().getDoubleValue();
+        double actual = literal.getDoubleValue();
         switch (dataType) {
           case INT: {
             int converted = (int) actual;
             if (converted != actual) {
               // Double value does not fall within the bounds of INT column.
-              return getExpressionFromBoolean(result);
+              return false;
             } else {
               // Replace double value with converted int value.
-              rhs.getLiteral().setLongValue(converted);
+              literal.setLongValue(converted);
             }
             break;
           }
@@ -192,10 +272,10 @@ public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
             long converted = (long) actual;
             if (BigDecimal.valueOf(actual).compareTo(BigDecimal.valueOf(converted)) != 0) {
               // Double to long conversion is lossy.
-              return getExpressionFromBoolean(result);
+              return false;
             } else {
               // Replace double value with converted long value.
-              rhs.getLiteral().setLongValue(converted);
+              literal.setLongValue(converted);
             }
             break;
           }
@@ -207,7 +287,7 @@ public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
       default:
         break;
     }
-    return equals;
+    return true;
   }
 
   /// Rewrite expressions of form "column > literal", "column >= literal", "column < literal", and "column <= literal"
@@ -563,7 +643,8 @@ public class NumericalFilterOptimizer extends BaseAndOrBooleanFilterOptimizer {
       } else if ("VARCHAR".equals(targetTypeLiteral)) {
         dataType = DataType.STRING;
       } else {
-        dataType = DataType.valueOf(targetTypeLiteral);
+        // Null (no rewrite) for cast types that are not data type names, e.g. DECIMAL
+        dataType = EnumUtils.getEnum(DataType.class, targetTypeLiteral);
       }
       return dataType;
     }

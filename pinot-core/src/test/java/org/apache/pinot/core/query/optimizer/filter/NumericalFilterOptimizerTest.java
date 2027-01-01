@@ -18,13 +18,20 @@
  */
 package org.apache.pinot.core.query.optimizer.filter;
 
+import java.util.List;
+import org.apache.pinot.common.request.Expression;
+import org.apache.pinot.common.request.Literal;
 import org.apache.pinot.common.request.PinotQuery;
+import org.apache.pinot.common.utils.request.RequestUtils;
 import org.apache.pinot.core.query.optimizer.QueryOptimizer;
 import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.sql.FilterKind;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
 
 
 public class NumericalFilterOptimizerTest {
@@ -418,9 +425,136 @@ public class NumericalFilterOptimizerTest {
         "Expression(type:LITERAL, literal:<Literal boolValue:true>)");
   }
 
-  private static String rewrite(String query) {
+  @Test
+  public void testInRewrites() {
+    // Each value is rewritten like the literal of "intColumn = value": 5.0 is rewritten to 5, while 7.5 and 3000000000
+    // are removed because INT values can not match them.
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn IN (5.0, 6, 7.5, 3000000000)"),
+        predicate("IN", "intColumn", "longValue:5", "intValue:6"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn IN (5.0, 6.0, -1.0)"),
+        predicate("IN", "intColumn", "longValue:5", "longValue:6", "longValue:-1"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn IN (2147483647, 2147483648)"),
+        predicate("EQUALS", "intColumn", "intValue:2147483647"));
+
+    // IN with a single value left is rewritten to EQUALS
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn IN (5.0, 7.5)"),
+        predicate("EQUALS", "intColumn", "longValue:5"));
+
+    // Values that are equal after the rewrite are de-duplicated
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn IN (5, 5.0, 6)"),
+        predicate("IN", "intColumn", "intValue:5", "intValue:6"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn IN (5, 5.0)"),
+        predicate("EQUALS", "intColumn", "intValue:5"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE longColumn IN (5, 5.0)"),
+        predicate("EQUALS", "longColumn", "intValue:5"));
+
+    // IN without any value left is rewritten to false
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn IN (5.5, 3000000000)"),
+        "Expression(type:LITERAL, literal:<Literal boolValue:false>)");
+    assertEquals(rewrite("SELECT * FROM testTable WHERE longColumn IN (5.5, 1E20)"),
+        "Expression(type:LITERAL, literal:<Literal boolValue:false>)");
+
+    // Other column types
+    assertEquals(rewrite("SELECT * FROM testTable WHERE longColumn IN (5.0, 5.5, 6, 3000000000)"),
+        predicate("IN", "longColumn", "longValue:5", "intValue:6", "longValue:3000000000"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE floatColumn IN (5, 0.5, " + Long.MAX_VALUE + ")"),
+        predicate("IN", "floatColumn", "intValue:5", "doubleValue:0.5"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE doubleColumn IN (1.5, " + Long.MAX_VALUE + ")"),
+        predicate("EQUALS", "doubleColumn", "doubleValue:1.5"));
+
+    // Nothing to rewrite
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn IN (5, 6)"),
+        predicate("IN", "intColumn", "intValue:5", "intValue:6"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE floatColumn IN (0.1, 0.2)"),
+        predicate("IN", "floatColumn", "doubleValue:0.1", "doubleValue:0.2"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE stringColumn IN ('5.0', '5.5')"),
+        predicate("IN", "stringColumn", "stringValue:5.0", "stringValue:5.5"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE mvIntColumn IN (5.0, 5.5)"),
+        predicate("IN", "mvIntColumn", "doubleValue:5.0", "doubleValue:5.5"));
+  }
+
+  @Test
+  public void testNotInRewrites() {
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn NOT IN (5.0, 6, 7.5, 3000000000)"),
+        predicate("NOT_IN", "intColumn", "longValue:5", "intValue:6"));
+
+    // NOT IN with a single value left is rewritten to NOT_EQUALS
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn NOT IN (5.0, 7.5)"),
+        predicate("NOT_EQUALS", "intColumn", "longValue:5"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn NOT IN (5, 5.0)"),
+        predicate("NOT_EQUALS", "intColumn", "intValue:5"));
+
+    // NOT IN without any value left is rewritten to true, like "intColumn != 5.5"
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn NOT IN (5.5, 3000000000)"),
+        "Expression(type:LITERAL, literal:<Literal boolValue:true>)");
+
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn NOT IN (5, 6)"),
+        predicate("NOT_IN", "intColumn", "intValue:5", "intValue:6"));
+  }
+
+  @Test
+  public void testInWithOtherPredicates() {
+    // EQUALS predicates merged into IN by MergeEqInFilterOptimizer
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn = 5.0 OR intColumn = 5.5"),
+        predicate("EQUALS", "intColumn", "longValue:5"));
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn = 5.5 OR intColumn = 6.5"),
+        "Expression(type:LITERAL, literal:<Literal boolValue:false>)");
+    Expression filter = rewriteToExpression("SELECT * FROM testTable WHERE intColumn = 5 OR intColumn = 5.0");
+    assertEquals(filter.getFunctionCall().getOperator(), "EQUALS");
+    assertEquals(RequestUtils.getLiteralString(filter.getFunctionCall().getOperands().get(1)), "5");
+
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn IN (5.5, 6.5) AND stringColumn = 'a'"),
+        "Expression(type:LITERAL, literal:<Literal boolValue:false>)");
+    assertEquals(rewrite("SELECT * FROM testTable WHERE intColumn NOT IN (5.5, 6.5) AND stringColumn = 'a'"),
+        "Expression(type:FUNCTION, functionCall:Function(operator:AND, operands:["
+            + predicate("EQUALS", "stringColumn", "stringValue:a") + "]))");
+    assertEquals(rewrite("SELECT * FROM testTable WHERE NOT intColumn IN (5.5, 6.5)"),
+        "Expression(type:LITERAL, literal:<Literal boolValue:true>)");
+
+    // CAST on the left-hand side
+    filter = rewriteToExpression("SELECT * FROM testTable WHERE CAST(stringColumn AS INT) IN (5.0, 5.5)");
+    assertEquals(filter.getFunctionCall().getOperator(), "EQUALS");
+    assertEquals(filter.getFunctionCall().getOperands().get(0).getFunctionCall().getOperator().toLowerCase(), "cast");
+    assertEquals(filter.getFunctionCall().getOperands().get(1).toString(),
+        "Expression(type:LITERAL, literal:<Literal longValue:5>)");
+
+    // Cast types that are not data type names are not rewritten
+    filter = rewriteToExpression("SELECT * FROM testTable WHERE CAST(doubleColumn AS DECIMAL) IN (1.5, 2.5)");
+    assertEquals(filter.getFunctionCall().getOperator(), "IN");
+    assertEquals(filter.getFunctionCall().getOperands().size(), 3);
+    filter = rewriteToExpression("SELECT * FROM testTable WHERE CAST(doubleColumn AS DECIMAL) = 1.5");
+    assertEquals(filter.getFunctionCall().getOperator(), "EQUALS");
+
+    // The parser rejects NULL values, but a NULL built by hand is kept as is
+    Expression notIn = RequestUtils.getFunctionExpression(FilterKind.NOT_IN.name(),
+        RequestUtils.getIdentifierExpression("intColumn"), RequestUtils.getLiteralExpression(5.0),
+        RequestUtils.getNullLiteralExpression(), RequestUtils.getLiteralExpression(7.5));
+    filter = new NumericalFilterOptimizer().optimize(notIn, SCHEMA);
+    assertEquals(filter.getFunctionCall().getOperator(), "NOT_IN");
+    List<Expression> operands = filter.getFunctionCall().getOperands();
+    assertEquals(operands.size(), 3);
+    assertEquals(operands.get(1).toString(), "Expression(type:LITERAL, literal:<Literal longValue:5>)");
+    assertEquals(operands.get(2).getLiteral().getSetField(), Literal._Fields.NULL_VALUE);
+  }
+
+  /// Returns the string of a filter predicate on `column` with the given literal values (e.g. "intValue:5").
+  private static String predicate(String operator, String column, String... literals) {
+    StringBuilder stringBuilder = new StringBuilder("Expression(type:FUNCTION, functionCall:Function(operator:")
+        .append(operator).append(", operands:[Expression(type:IDENTIFIER, identifier:Identifier(name:")
+        .append(column).append("))");
+    for (String literal : literals) {
+      stringBuilder.append(", Expression(type:LITERAL, literal:<Literal ").append(literal).append(">)");
+    }
+    return stringBuilder.append("]))").toString();
+  }
+
+  private static Expression rewriteToExpression(String query) {
     PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);
     OPTIMIZER.optimize(pinotQuery, SCHEMA);
-    return pinotQuery.getFilterExpression().toString();
+    return pinotQuery.getFilterExpression();
+  }
+
+  private static String rewrite(String query) {
+    return rewriteToExpression(query).toString();
   }
 }
