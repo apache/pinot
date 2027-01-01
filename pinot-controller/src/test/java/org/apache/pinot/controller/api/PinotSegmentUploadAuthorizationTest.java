@@ -76,6 +76,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 
 
@@ -404,17 +405,17 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
       HttpErrorStatusException denied = assertHttpStatus(Response.Status.BAD_REQUEST,
           () -> client.uploadSegmentMetadata(batchUploadUri, batchMetadata.getName(), batchMetadata, copyHeaders,
               uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
-      Assert.assertTrue(denied.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
+      assertTrue(denied.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
       assertNoSegmentState(TABLE_A, TABLE_A_WITH_TYPE, segmentName);
       assertSegmentDownloadNotFound(TABLE_A, segmentName);
 
       _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _testDir.toURI().toString());
-      Assert.assertEquals(client.uploadSegmentMetadata(batchUploadUri, batchMetadata.getName(), batchMetadata,
+      assertEquals(client.uploadSegmentMetadata(batchUploadUri, batchMetadata.getName(), batchMetadata,
           copyHeaders, uploadParameters(TABLE_A), HttpClient.DEFAULT_SOCKET_TIMEOUT_MS).getStatusCode(),
           Response.Status.OK.getStatusCode());
-      Assert.assertNotNull(_helixResourceManager.getSegmentMetadataZnRecord(TABLE_A_WITH_TYPE, segmentName));
+      assertNotNull(_helixResourceManager.getSegmentMetadataZnRecord(TABLE_A_WITH_TYPE, segmentName));
       File storedSegment = new File(new File(_controllerConfig.getDataDir(), TABLE_A), segmentName);
-      Assert.assertEquals(Files.mismatch(storedSegment.toPath(), segment.toPath()), -1L);
+      assertEquals(Files.mismatch(storedSegment.toPath(), segment.toPath()), -1L);
     } finally {
       _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
     }
@@ -438,7 +439,7 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
       HttpErrorStatusException denied = assertHttpStatus(Response.Status.BAD_REQUEST,
           () -> client.uploadSegmentMetadata(reingestionUri, segmentName, segment, copyHeaders, parameters,
               HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
-      Assert.assertTrue(denied.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
+      assertTrue(denied.getMessage().contains(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES));
       assertNoSegmentState(TABLE_A, realtimeTableName, segmentName);
 
       _controllerConfig.setProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES, _testDir.toURI().toString());
@@ -446,7 +447,7 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
       HttpErrorStatusException missingMetadata = assertHttpStatus(Response.Status.NOT_FOUND,
           () -> client.uploadSegmentMetadata(reingestionUri, segmentName, segment, copyHeaders, parameters,
               HttpClient.DEFAULT_SOCKET_TIMEOUT_MS));
-      Assert.assertTrue(missingMetadata.getMessage().contains("Failed to find segment ZK metadata"));
+      assertTrue(missingMetadata.getMessage().contains("Failed to find segment ZK metadata"));
       assertNoSegmentState(TABLE_A, realtimeTableName, segmentName);
     } finally {
       _controllerConfig.clearProperty(ControllerConf.SEGMENT_UPLOAD_ALLOWED_SOURCES);
@@ -551,7 +552,7 @@ public class PinotSegmentUploadAuthorizationTest extends ControllerTest {
   private void assertSegmentDownloadNotFound(String rawTableName, String segmentName)
       throws IOException {
     URI uri = URI.create(_controllerRequestURLBuilder.forSegmentDownload(rawTableName, segmentName));
-    Assert.assertEquals(getHttpClient().sendGetRequest(uri, null).getStatusCode(),
+    assertEquals(getHttpClient().sendGetRequest(uri, null).getStatusCode(),
         Response.Status.NOT_FOUND.getStatusCode());
   }
 
