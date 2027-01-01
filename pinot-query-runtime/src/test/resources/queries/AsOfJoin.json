@@ -38,6 +38,13 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col < {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["c", 3, "c", 1]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col >= {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
         "outputs": [
           ["a", 1, "a", 1],
@@ -46,7 +53,25 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col <= {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 1],
+          ["b", 2, "b", 2],
+          ["c", 3, "c", 3]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col < {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "outputs": [
+          ["a", 1, "a", 2],
+          ["b", 2, "b", 3],
+          ["d", 4, "d", 5]
+        ]
+      },
+      {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col > {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
         "outputs": [
           ["a", 1, "a", 2],
           ["b", 2, "b", 3],
@@ -63,7 +88,28 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col >= {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 1],
+          ["b", 2, "b", 2],
+          ["c", 3, "c", 3],
+          ["d", 4, "d", 5]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col > {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "outputs": [
+          ["a", 1, null, null],
+          ["b", 2, null, null],
+          ["c", 3, "c", 1],
+          ["d", 4, null, null],
+          ["e", 5, null, null]
+        ]
+      },
+      {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col < {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
         "outputs": [
           ["a", 1, null, null],
           ["b", 2, null, null],
@@ -83,6 +129,17 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col <= {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 1],
+          ["b", 2, "b", 2],
+          ["c", 3, "c", 3],
+          ["d", 4, null, null],
+          ["e", 5, null, null]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col < {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
         "outputs": [
           ["a", 1, "a", 2],
@@ -93,7 +150,29 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col > {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 2],
+          ["b", 2, "b", 3],
+          ["c", 3, null, null],
+          ["d", 4, "d", 5],
+          ["e", 5, null, null]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col <= {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "outputs": [
+          ["a", 1, "a", 1],
+          ["b", 2, "b", 2],
+          ["c", 3, "c", 3],
+          ["d", 4, "d", 5],
+          ["e", 5, null, null]
+        ]
+      },
+      {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col >= {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
         "outputs": [
           ["a", 1, "a", 1],
           ["b", 2, "b", 2],
@@ -146,7 +225,28 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col < {t1}.asof_col) ON true",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["b", 2, "a", 1],
+          ["c", 3, "b", 2],
+          ["d", 4, "c", 3],
+          ["e", 5, "a", 4]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col > {t2}.asof_col) ON true",
+        "outputs": [
+          ["a", 1, null, null],
+          ["b", 2, "a", 1],
+          ["c", 3, "b", 2],
+          ["d", 4, "c", 3],
+          ["e", 5, "a", 4]
+        ]
+      },
+      {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col < {t1}.asof_col) ON true",
+        "ignoreV2Optimizer": true,
         "outputs": [
           ["a", 1, null, null],
           ["b", 2, "a", 1],
@@ -166,6 +266,17 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col <= {t1}.asof_col) ON true",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 1],
+          ["b", 2, "b", 2],
+          ["c", 3, "c", 3],
+          ["d", 4, "a", 4],
+          ["e", 5, "d", 5]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col < {t2}.asof_col) ON true",
         "outputs": [
           ["a", 1, "b", 2],
@@ -176,7 +287,29 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col > {t1}.asof_col) ON true",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "b", 2],
+          ["b", 2, "c", 3],
+          ["c", 3, "a", 4],
+          ["d", 4, "d", 5],
+          ["e", 5, "b", 6]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col <= {t2}.asof_col) ON true",
+        "outputs": [
+          ["a", 1, "a", 1],
+          ["b", 2, "b", 2],
+          ["c", 3, "c", 3],
+          ["d", 4, "a", 4],
+          ["e", 5, "d", 5]
+        ]
+      },
+      {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col >= {t1}.asof_col) ON true",
+        "ignoreV2Optimizer": true,
         "outputs": [
           ["a", 1, "a", 1],
           ["b", 2, "b", 2],
@@ -236,7 +369,26 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col < {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 0],
+          ["a", 5, "a", 2],
+          ["b", 3, "b", 2]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col >= {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "outputs": [
+          ["a", 1, "a", 0],
+          ["a", 5, "a", 2],
+          ["b", 3, "b", 2],
+          ["d", 4, "d", 4]
+        ]
+      },
+      {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col <= {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
         "outputs": [
           ["a", 1, "a", 0],
           ["a", 5, "a", 2],
@@ -253,6 +405,15 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col > {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 2],
+          ["d", 4, "d", 6],
+          ["f", 10, "f", 11]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col <= {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
         "outputs": [
           ["a", 1, "a", 2],
@@ -261,7 +422,30 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col >= {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 2],
+          ["d", 4, "d", 4],
+          ["f", 10, "f", 11]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col > {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "outputs": [
+          ["a", 1, "a", 0],
+          ["a", 5, "a", 2],
+          ["b", 3, "b", 2],
+          ["c", null, null, null],
+          ["d", 4, null, null],
+          ["e", 7, null, null],
+          ["f", 10, null, null],
+          ["g", 12, null, null]
+        ]
+      },
+      {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col < {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
         "outputs": [
           ["a", 1, "a", 0],
           ["a", 5, "a", 2],
@@ -287,6 +471,20 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col <= {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 0],
+          ["a", 5, "a", 2],
+          ["b", 3, "b", 2],
+          ["c", null, null, null],
+          ["d", 4, "d", 4],
+          ["e", 7, null, null],
+          ["f", 10, null, null],
+          ["g", 12, null, null]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col < {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
         "outputs": [
           ["a", 1, "a", 2],
@@ -300,7 +498,35 @@
         ]
       },
       {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col > {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
+        "outputs": [
+          ["a", 1, "a", 2],
+          ["a", 5, null, null],
+          ["b", 3, null, null],
+          ["c", null, null, null],
+          ["d", 4, "d", 6],
+          ["e", 7, null, null],
+          ["f", 10, "f", 11],
+          ["g", 12, null, null]
+        ]
+      },
+      {
         "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t1}.asof_col <= {t2}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "outputs": [
+          ["a", 1, "a", 2],
+          ["a", 5, null, null],
+          ["b", 3, null, null],
+          ["c", null, null, null],
+          ["d", 4, "d", 4],
+          ["e", 7, null, null],
+          ["f", 10, "f", 11],
+          ["g", 12, null, null]
+        ]
+      },
+      {
+        "sql": "SELECT {t1}.key_col, {t1}.asof_col, {t2}.key_col, {t2}.asof_col FROM {t1} LEFT ASOF JOIN {t2} MATCH_CONDITION({t2}.asof_col >= {t1}.asof_col) ON {t1}.key_col = {t2}.key_col",
+        "ignoreV2Optimizer": true,
         "outputs": [
           ["a", 1, "a", 2],
           ["a", 5, null, null],
