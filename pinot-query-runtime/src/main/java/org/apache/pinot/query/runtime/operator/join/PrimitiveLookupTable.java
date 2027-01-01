@@ -35,6 +35,15 @@ public abstract class PrimitiveLookupTable extends LookupTable {
   }
 
   @Override
+  public void addKeyIfAbsent(@Nullable Object key) {
+    if (key != null) {
+      addKeyIfAbsentNotNullKey(key);
+    }
+  }
+
+  protected abstract void addKeyIfAbsentNotNullKey(Object key);
+
+  @Override
   public void finish() {
     if (!_keysUnique) {
       finishNotNullKey();

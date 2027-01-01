@@ -36,6 +36,11 @@ public class FloatLookupTable extends PrimitiveLookupTable {
   }
 
   @Override
+  protected void addKeyIfAbsentNotNullKey(Object key) {
+    _lookupTable.putIfAbsent((float) key, KEY_ONLY_ROW);
+  }
+
+  @Override
   public void finishNotNullKey() {
     if (!_keysUnique) {
       for (Float2ObjectMap.Entry<Object> entry : _lookupTable.float2ObjectEntrySet()) {

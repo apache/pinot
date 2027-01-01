@@ -42,6 +42,7 @@ import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.internal.junit.ArrayAsserts.assertArrayEquals;
 
@@ -231,6 +232,67 @@ public class HashJoinOperatorTest {
     assertEquals(resultRows.size(), 2);
     assertEquals(resultRows.get(0), new Object[]{1, "Aa"});
     assertEquals(resultRows.get(1), new Object[]{2, "BB"});
+    assertTrue(operator.nextBlock().isSuccess());
+  }
+
+  @Test
+  public void shouldKeepOneEntryPerRightKeyForSemiAndAntiJoins() {
+    DataSchema resultSchema = new DataSchema(new String[]{"foo", "bar"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING});
+    for (JoinRelType joinType : List.of(JoinRelType.SEMI, JoinRelType.ANTI)) {
+      _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+          .addRow(1, "Aa")
+          .addRow(2, "BB")
+          .addRow(4, "CC")
+          .buildWithEos();
+      _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+          .addRow(2, "Aa")
+          .addRow(2, "BB")
+          .addRow(2, "CC")
+          .addRow(3, "BB")
+          .buildWithEos();
+      HashJoinOperator operator = getOperator(resultSchema, joinType, List.of(0), List.of(0), List.of());
+      List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
+      // Duplicate right keys are stored once, so the table still has one value per key
+      assertNotNull(operator._rightTable);
+      assertTrue(operator._rightTable.isKeysUnique(), joinType.toString());
+      assertEquals(operator._rightTable.size(), 2);
+      assertEquals(((Object[]) operator._rightTable.lookup(2)).length, 0);
+      if (joinType == JoinRelType.SEMI) {
+        assertEquals(resultRows.size(), 1);
+        assertEquals(resultRows.get(0), new Object[]{2, "BB"});
+      } else {
+        assertEquals(resultRows.size(), 2);
+        assertEquals(resultRows.get(0), new Object[]{1, "Aa"});
+        assertEquals(resultRows.get(1), new Object[]{4, "CC"});
+      }
+      assertTrue(operator.nextBlock().isSuccess());
+    }
+  }
+
+  @Test
+  public void shouldKeepOneEntryPerCompositeRightKeyForSemiJoin() {
+    _leftInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+        .addRow(1, "Aa")
+        .addRow(2, "BB")
+        .addRow(2, "CC")
+        .buildWithEos();
+    _rightInput = new BlockListMultiStageOperator.Builder(DEFAULT_CHILD_SCHEMA)
+        .addRow(2, "BB")
+        .addRow(2, "BB")
+        .addRow(2, "Aa")
+        .addRow(3, "BB")
+        .buildWithEos();
+    DataSchema resultSchema = new DataSchema(new String[]{"foo", "bar"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING});
+    HashJoinOperator operator =
+        getOperator(resultSchema, JoinRelType.SEMI, List.of(0, 1), List.of(0, 1), List.of());
+    List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
+    assertNotNull(operator._rightTable);
+    assertTrue(operator._rightTable.isKeysUnique());
+    assertEquals(operator._rightTable.size(), 3);
+    assertEquals(resultRows.size(), 1);
+    assertEquals(resultRows.get(0), new Object[]{2, "BB"});
     assertTrue(operator.nextBlock().isSuccess());
   }
 

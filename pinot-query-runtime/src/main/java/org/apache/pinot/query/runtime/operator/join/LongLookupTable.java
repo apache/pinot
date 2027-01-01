@@ -36,6 +36,11 @@ public class LongLookupTable extends PrimitiveLookupTable {
   }
 
   @Override
+  protected void addKeyIfAbsentNotNullKey(Object key) {
+    _lookupTable.putIfAbsent((long) key, KEY_ONLY_ROW);
+  }
+
+  @Override
   public void finishNotNullKey() {
     if (!_keysUnique) {
       for (Long2ObjectMap.Entry<Object> entry : _lookupTable.long2ObjectEntrySet()) {

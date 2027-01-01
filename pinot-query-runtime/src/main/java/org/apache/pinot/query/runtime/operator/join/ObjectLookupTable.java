@@ -39,6 +39,13 @@ public class ObjectLookupTable extends LookupTable {
   }
 
   @Override
+  public void addKeyIfAbsent(@Nullable Object key) {
+    if (key != null) {
+      _lookupTable.putIfAbsent(key, KEY_ONLY_ROW);
+    }
+  }
+
+  @Override
   public void finish() {
     if (!_keysUnique) {
       for (Map.Entry<Object, Object> entry : _lookupTable.entrySet()) {

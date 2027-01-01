@@ -35,6 +35,11 @@ public class IntLookupTable extends PrimitiveLookupTable {
   }
 
   @Override
+  protected void addKeyIfAbsentNotNullKey(Object key) {
+    _lookupTable.putIfAbsent((int) key, KEY_ONLY_ROW);
+  }
+
+  @Override
   protected void finishNotNullKey() {
     for (Int2ObjectMap.Entry<Object> entry : _lookupTable.int2ObjectEntrySet()) {
       convertValueToList(entry);
