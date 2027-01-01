@@ -20,6 +20,7 @@ package org.apache.pinot.core.query.aggregation.function;
 
 import java.io.File;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -32,19 +33,18 @@ import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.core.common.BlockValSet;
 import org.apache.pinot.core.common.DataBlockCache;
 import org.apache.pinot.core.common.DataFetcher;
-import org.apache.pinot.core.common.ObjectSerDeUtils;
 import org.apache.pinot.core.operator.docvalsets.ProjectionBlockValSet;
 import org.apache.pinot.core.query.aggregation.AggregationResultHolder;
 import org.apache.pinot.core.query.aggregation.groupby.GroupByResultHolder;
 import org.apache.pinot.segment.local.segment.creator.impl.fwd.SingleValueVarByteRawIndexCreator;
 import org.apache.pinot.segment.local.segment.index.forward.ForwardIndexReaderFactory;
+import org.apache.pinot.segment.local.segment.index.readers.NullValueVectorReaderImpl;
 import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.compression.ChunkCompressionType;
 import org.apache.pinot.segment.spi.datasource.DataSource;
 import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReader;
 import org.apache.pinot.segment.spi.index.reader.ForwardIndexReaderContext;
-import org.apache.pinot.segment.spi.index.reader.NullValueVectorReader;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.trace.InvocationScope;
@@ -126,9 +126,13 @@ public class BufferBackedDistinctCountBitmapTest {
       RoaringBitmap[] expectedMV = {new RoaringBitmap(), new RoaringBitmap()};
       List<RoaringBitmap> published = new ArrayList<>();
       List<RoaringBitmap> snapshots = new ArrayList<>();
-      try (PinotDataBuffer mapped = PinotDataBuffer.mapReadOnlyBigEndianFile(file);
+      byte[] nullBitmapBytes = RoaringBitmapUtils.serialize(RoaringBitmap.bitmapOf(3));
+      try (PinotDataBuffer nullBuffer = PinotDataBuffer.allocateDirect(nullBitmapBytes.length, ByteOrder.BIG_ENDIAN,
+          "bitmap-null-test");
+          PinotDataBuffer mapped = PinotDataBuffer.mapReadOnlyBigEndianFile(file);
           ForwardIndexReader reader = spy(ForwardIndexReaderFactory.getInstance().createRawIndexReader(mapped,
               DataType.BYTES, true))) {
+        nullBuffer.readFrom(0, nullBitmapBytes);
         // Pin the actual reader view, including huge records, repeated reads, reverse reads and empty values.
         try (ForwardIndexReaderContext context = reader.createContext()) {
           int[] docs = {4, 2, 2, 1, 0, 3};
@@ -152,11 +156,9 @@ public class BufferBackedDistinctCountBitmapTest {
         when(source.getDataSourceMetadata()).thenReturn(metadata);
         when(metadata.getDataType()).thenReturn(DataType.BYTES);
         when(metadata.isSingleValue()).thenReturn(true);
+        when(metadata.getNumDocs()).thenReturn(values.length);
         when(source.getForwardIndex()).thenReturn(reader);
-        NullValueVectorReader nulls = mock(NullValueVectorReader.class);
-        when(nulls.getNullBitmap()).thenReturn(new ImmutableRoaringBitmap(
-            ByteBuffer.wrap(RoaringBitmapUtils.serialize(RoaringBitmap.bitmapOf(3)))));
-        when(source.getNullValueVector()).thenReturn(nulls);
+        when(source.getNullValueVector()).thenReturn(new NullValueVectorReaderImpl(nullBuffer));
         try (DataFetcher disabled = new DataFetcher(Map.of(column, source), Map.of())) {
           assertFalse(disabled.isBytesBufferEnabled());
         }
@@ -222,7 +224,7 @@ public class BufferBackedDistinctCountBitmapTest {
       for (int i = 0; i < published.size(); i++) {
         assertEquals(published.get(i), snapshots.get(i));
       }
-      assertEquals(ObjectSerDeUtils.ROARING_BITMAP_SER_DE.deserialize(
+      assertEquals(RoaringBitmapUtils.deserialize(
           function.serializeIntermediateResult(function.extractAggregationResult(aggregate)).getBytes()), expected);
       assertEquals(Files.readAllBytes(file.toPath()), original);
     } finally {
