@@ -38,6 +38,7 @@ import org.apache.pinot.query.planner.plannode.UnnestNode;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertTrue;
 
 
@@ -85,6 +86,25 @@ public class PlanNodeSerDeTest extends QueryEnvironmentTestBase {
     assertEquals(deserialized, node);
     assertEquals(deserialized.isPrunedPassthrough(), false);
     assertEquals(deserialized.getPassthroughInputIndexes(), List.of());
+  }
+
+  @Test
+  public void testJoinNodeNullSafeKeySerDe() {
+    DataSchema dataSchema = new DataSchema(new String[]{"l0", "l1", "r0", "r1"},
+        new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
+    JoinNode node = new JoinNode(1, dataSchema, PlanNode.NodeHint.EMPTY, new ArrayList<>(), JoinRelType.INNER,
+        List.of(0, 1), List.of(0, 1), List.of(), JoinNode.JoinStrategy.HASH, null, List.of(1));
+    JoinNode deserialized = (JoinNode) PlanNodeDeserializer.process(PlanNodeSerializer.process(node));
+    assertEquals(deserialized.getNullSafeKeyPositions(), List.of(1));
+    assertEquals(deserialized, node);
+
+    // An older broker does not set the field, so all keys use EQUALS
+    JoinNode regularNode = new JoinNode(1, dataSchema, PlanNode.NodeHint.EMPTY, new ArrayList<>(), JoinRelType.INNER,
+        List.of(0, 1), List.of(0, 1), List.of(), JoinNode.JoinStrategy.HASH);
+    JoinNode deserializedRegularNode =
+        (JoinNode) PlanNodeDeserializer.process(PlanNodeSerializer.process(regularNode));
+    assertEquals(deserializedRegularNode.getNullSafeKeyPositions(), List.of());
+    assertNotEquals(deserializedRegularNode, node);
   }
 
   /// Enriched joins have been removed, but [EnrichedJoinNode], proto field 17 and the serde are retained so a

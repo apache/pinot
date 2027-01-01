@@ -122,7 +122,7 @@ public class PlanNodeDeserializer {
         protoJoinNode.getRightKeysList(), convertExpressions(protoJoinNode.getNonEquiConditionsList()),
         convertJoinStrategy(protoJoinNode.getJoinStrategy()),
         protoJoinNode.hasMatchCondition() ? ProtoExpressionToRexExpression.convertExpression(
-            protoJoinNode.getMatchCondition()) : null);
+            protoJoinNode.getMatchCondition()) : null, protoJoinNode.getNullSafeKeyPositionsList());
   }
 
   @Deprecated(forRemoval = true, since = "1.6.0")
