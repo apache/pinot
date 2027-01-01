@@ -22,6 +22,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -33,8 +34,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
-import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -103,7 +104,7 @@ public class S3PinotFS extends BasePinotFS {
   public static final String SCHEME_SEPARATOR = "://";
   public static final int DELETE_BATCH_SIZE = 1000;
 
-  private S3Client _s3Client;
+  private volatile ClientHolder _clientHolder;
   private S3Config _s3Config;
   private boolean _disableAcl;
   private ServerSideEncryption _serverSideEncryption = null;
@@ -112,8 +113,6 @@ public class S3PinotFS extends BasePinotFS {
   private long _minObjectSizeToUploadInParts;
   private long _multiPartUploadPartSize;
   private @Nullable StorageClass _storageClass;
-  private StsClient _stsClient;
-  private StsAssumeRoleCredentialsProvider _stsCredentialsProvider;
   private final Object _clientLock = new Object();
 
   private static void closeQuietly(AutoCloseable closeable, String name) {
@@ -134,88 +133,150 @@ public class S3PinotFS extends BasePinotFS {
 
   public void initOrRefreshS3Client() {
     synchronized (_clientLock) {
-      Preconditions.checkArgument(StringUtils.isNotEmpty(_s3Config.getRegion()), "Region can't be null or empty");
+      ClientHolder freshHolder = createClientHolder();
+      ClientHolder oldHolder = _clientHolder;
+      _clientHolder = freshHolder;
+      if (oldHolder != null) {
+        // Retired, not closed outright: requests still in flight on the old
+        // client keep their lease and it closes when the last one finishes.
+        oldHolder.retire();
+      }
+    }
+  }
 
-      _disableAcl = _s3Config.getDisableAcl();
-      setServerSideEncryption(_s3Config.getServerSideEncryption(), _s3Config);
+  /// Builds a new client (and its STS resources, if any) from the current
+  /// config. Callers swap the returned holder in and retire the previous one.
+  ClientHolder createClientHolder() {
+    Preconditions.checkArgument(StringUtils.isNotEmpty(_s3Config.getRegion()), "Region can't be null or empty");
 
-      // Save old resources to close after the new client is live
-      S3Client oldS3Client = _s3Client;
-      StsAssumeRoleCredentialsProvider oldStsCredentialsProvider = _stsCredentialsProvider;
-      StsClient oldStsClient = _stsClient;
+    _disableAcl = _s3Config.getDisableAcl();
+    setServerSideEncryption(_s3Config.getServerSideEncryption(), _s3Config);
 
-      AwsCredentialsProvider awsCredentialsProvider;
-      try {
-        if (StringUtils.isNotEmpty(_s3Config.getAccessKey()) && StringUtils.isNotEmpty(_s3Config.getSecretKey())) {
-          AwsBasicCredentials awsBasicCredentials =
-              AwsBasicCredentials.create(_s3Config.getAccessKey(), _s3Config.getSecretKey());
-          awsCredentialsProvider = StaticCredentialsProvider.create(awsBasicCredentials);
-        } else if (_s3Config.isAnonymousCredentialsProvider()) {
-          awsCredentialsProvider = AnonymousCredentialsProvider.create();
-        } else {
-          awsCredentialsProvider = DefaultCredentialsProvider.builder().build();
-        }
-
-        // IAM Role based access
-        if (_s3Config.isIamRoleBasedAccess()) {
-          AssumeRoleRequest.Builder assumeRoleRequestBuilder =
-              AssumeRoleRequest.builder().roleArn(_s3Config.getRoleArn())
-                  .roleSessionName(_s3Config.getRoleSessionName())
-                  .durationSeconds(_s3Config.getSessionDurationSeconds());
-          AssumeRoleRequest assumeRoleRequest;
-          if (StringUtils.isNotEmpty(_s3Config.getExternalId())) {
-            assumeRoleRequest = assumeRoleRequestBuilder.externalId(_s3Config.getExternalId()).build();
-          } else {
-            assumeRoleRequest = assumeRoleRequestBuilder.build();
-          }
-          _stsClient = StsClient.builder().region(Region.of(_s3Config.getRegion()))
-              .credentialsProvider(awsCredentialsProvider).build();
-          _stsCredentialsProvider = StsAssumeRoleCredentialsProvider.builder().stsClient(_stsClient)
-              .refreshRequest(assumeRoleRequest)
-              .asyncCredentialUpdateEnabled(_s3Config.isAsyncSessionUpdateEnabled()).build();
-          awsCredentialsProvider = _stsCredentialsProvider;
-        }
-
-        S3ClientBuilder s3ClientBuilder =
-            S3Client.builder().forcePathStyle(true).region(Region.of(_s3Config.getRegion()))
-                .credentialsProvider(awsCredentialsProvider)
-                .crossRegionAccessEnabled(_s3Config.isCrossRegionAccessEnabled());
-        if (StringUtils.isNotEmpty(_s3Config.getEndpoint())) {
-          try {
-            s3ClientBuilder.endpointOverride(new URI(_s3Config.getEndpoint()));
-          } catch (URISyntaxException e) {
-            throw new RuntimeException(e);
-          }
-        }
-        if (_s3Config.getHttpClientBuilder() != null) {
-          s3ClientBuilder.httpClientBuilder(_s3Config.getHttpClientBuilder());
-        }
-
-        if (_s3Config.getStorageClass() != null) {
-          _storageClass = StorageClass.fromValue(_s3Config.getStorageClass());
-          assert (_storageClass != StorageClass.UNKNOWN_TO_SDK_VERSION);
-        }
-
-        if (_s3Config.getRequestChecksumCalculationWhenRequired() == RequestChecksumCalculation.WHEN_REQUIRED) {
-          s3ClientBuilder.responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED);
-        }
-        if (_s3Config.getResponseChecksumValidationWhenRequired() == ResponseChecksumValidation.WHEN_REQUIRED) {
-          s3ClientBuilder.requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED);
-        }
-        if (_s3Config.useLegacyMd5Plugin()) {
-          s3ClientBuilder.addPlugin(LegacyMd5Plugin.create());
-        }
-
-        _s3Client = s3ClientBuilder.build();
-        setMultiPartUploadConfigs(_s3Config);
-      } catch (S3Exception e) {
-        throw new RuntimeException("Could not initialize S3PinotFS", e);
+    StsClient stsClient = null;
+    StsAssumeRoleCredentialsProvider stsCredentialsProvider = null;
+    AwsCredentialsProvider awsCredentialsProvider;
+    try {
+      if (StringUtils.isNotEmpty(_s3Config.getAccessKey()) && StringUtils.isNotEmpty(_s3Config.getSecretKey())) {
+        AwsBasicCredentials awsBasicCredentials =
+            AwsBasicCredentials.create(_s3Config.getAccessKey(), _s3Config.getSecretKey());
+        awsCredentialsProvider = StaticCredentialsProvider.create(awsBasicCredentials);
+      } else if (_s3Config.isAnonymousCredentialsProvider()) {
+        awsCredentialsProvider = AnonymousCredentialsProvider.create();
+      } else {
+        awsCredentialsProvider = DefaultCredentialsProvider.builder().build();
       }
 
-      // Close old resources after new client is live (order: provider → STS client → S3 client)
-      closeQuietly(oldStsCredentialsProvider, "oldStsCredentialsProvider");
-      closeQuietly(oldStsClient, "oldStsClient");
-      closeQuietly(oldS3Client, "oldS3Client");
+      // IAM Role based access
+      if (_s3Config.isIamRoleBasedAccess()) {
+        AssumeRoleRequest.Builder assumeRoleRequestBuilder =
+            AssumeRoleRequest.builder().roleArn(_s3Config.getRoleArn())
+                .roleSessionName(_s3Config.getRoleSessionName())
+                .durationSeconds(_s3Config.getSessionDurationSeconds());
+        AssumeRoleRequest assumeRoleRequest;
+        if (StringUtils.isNotEmpty(_s3Config.getExternalId())) {
+          assumeRoleRequest = assumeRoleRequestBuilder.externalId(_s3Config.getExternalId()).build();
+        } else {
+          assumeRoleRequest = assumeRoleRequestBuilder.build();
+        }
+        stsClient = StsClient.builder().region(Region.of(_s3Config.getRegion()))
+            .credentialsProvider(awsCredentialsProvider).build();
+        stsCredentialsProvider = StsAssumeRoleCredentialsProvider.builder().stsClient(stsClient)
+            .refreshRequest(assumeRoleRequest)
+            .asyncCredentialUpdateEnabled(_s3Config.isAsyncSessionUpdateEnabled()).build();
+        awsCredentialsProvider = stsCredentialsProvider;
+      }
+
+      S3ClientBuilder s3ClientBuilder =
+          S3Client.builder().forcePathStyle(true).region(Region.of(_s3Config.getRegion()))
+              .credentialsProvider(awsCredentialsProvider)
+              .crossRegionAccessEnabled(_s3Config.isCrossRegionAccessEnabled());
+      if (StringUtils.isNotEmpty(_s3Config.getEndpoint())) {
+        try {
+          s3ClientBuilder.endpointOverride(new URI(_s3Config.getEndpoint()));
+        } catch (URISyntaxException e) {
+          throw new RuntimeException(e);
+        }
+      }
+      if (_s3Config.getHttpClientBuilder() != null) {
+        s3ClientBuilder.httpClientBuilder(_s3Config.getHttpClientBuilder());
+      }
+
+      if (_s3Config.getStorageClass() != null) {
+        _storageClass = StorageClass.fromValue(_s3Config.getStorageClass());
+        assert (_storageClass != StorageClass.UNKNOWN_TO_SDK_VERSION);
+      }
+
+      if (_s3Config.getRequestChecksumCalculationWhenRequired() == RequestChecksumCalculation.WHEN_REQUIRED) {
+        s3ClientBuilder.responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED);
+      }
+      if (_s3Config.getResponseChecksumValidationWhenRequired() == ResponseChecksumValidation.WHEN_REQUIRED) {
+        s3ClientBuilder.requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED);
+      }
+      if (_s3Config.useLegacyMd5Plugin()) {
+        s3ClientBuilder.addPlugin(LegacyMd5Plugin.create());
+      }
+
+      S3Client s3Client = s3ClientBuilder.build();
+      setMultiPartUploadConfigs(_s3Config);
+      return new ClientHolder(s3Client, stsCredentialsProvider, stsClient);
+    } catch (S3Exception e) {
+      closeQuietly(stsCredentialsProvider, "STS credentials provider");
+      closeQuietly(stsClient, "STS client");
+      throw new RuntimeException("Could not initialize S3PinotFS", e);
+    }
+  }
+
+  /// Refreshes the client only if `staleHolder` is still the current one.
+  /// When several threads hit a 401/403 on the same client, the first one
+  /// refreshes and the rest find a newer holder already installed, so the
+  /// client they are about to retry on is never closed under them.
+  ///
+  /// @return true if this call performed the refresh
+  private boolean refreshIfCurrent(ClientHolder staleHolder) {
+    synchronized (_clientLock) {
+      if (_clientHolder != staleHolder) {
+        return false;
+      }
+      ClientHolder freshHolder = createClientHolder();
+      _clientHolder = freshHolder;
+      staleHolder.retire();
+      return true;
+    }
+  }
+
+  /// Leases the current holder. The caller must release it when done; a
+  /// retired holder stays open until its last lease is released.
+  private ClientHolder acquireCurrentHolder() {
+    while (true) {
+      ClientHolder holder = _clientHolder;
+      if (holder == null) {
+        throw new IllegalStateException("S3PinotFS is not initialized");
+      }
+      if (holder.acquire()) {
+        return holder;
+      }
+      // The holder was retired after we read it; the fresh holder was
+      // installed before retiring, so the next read picks it up.
+      Thread.yield();
+    }
+  }
+
+  private <T> T withCurrentClient(Function<S3Client, T> action) {
+    ClientHolder holder = acquireCurrentHolder();
+    try {
+      return action.apply(holder._client);
+    } finally {
+      holder.release();
+    }
+  }
+
+  private void installClient(S3Client s3Client) {
+    synchronized (_clientLock) {
+      ClientHolder oldHolder = _clientHolder;
+      _clientHolder = new ClientHolder(s3Client, null, null);
+      if (oldHolder != null && oldHolder._client != s3Client) {
+        oldHolder.retire();
+      }
     }
   }
 
@@ -238,8 +299,8 @@ public class S3PinotFS extends BasePinotFS {
     return sb.toString();
   }
 
-  private void logAwsCredentials(String when) {
-    AwsCredentials credentials = getAwsCredentials();
+  private void logAwsCredentials(String when, S3Client s3Client) {
+    AwsCredentials credentials = getAwsCredentials(s3Client);
     if (credentials != null) {
       LOGGER.warn("S3 credentials {} - Access Key: {}", when, maskKey(credentials.accessKeyId()));
       LOGGER.warn("S3 credentials {} - Secret Key: {}", when, maskKey(credentials.secretAccessKey()));
@@ -253,58 +314,87 @@ public class S3PinotFS extends BasePinotFS {
   /// @return the resolved [AwsCredentials]
   /// @throws IllegalStateException if the S3 client credentials provider is not an [AwsCredentialsProvider]
   public AwsCredentials getAwsCredentials() {
-    Object provider = _s3Client.serviceClientConfiguration().credentialsProvider();
-    if (provider instanceof AwsCredentialsProvider) {
-      return ((AwsCredentialsProvider) provider).resolveCredentials();
-    } else {
-      throw new IllegalStateException("S3 client credentialsProvider is not an AwsCredentialsProvider: "
-          + (provider != null ? provider.getClass().getName() : "null"));
+    ClientHolder holder = acquireCurrentHolder();
+    try {
+      return getAwsCredentials(holder._client);
+    } finally {
+      holder.release();
     }
   }
 
-  /// Executes the given S3 operation, retrying once after refreshing AWS credentials if an [S3Exception] occurs.
+  private AwsCredentials getAwsCredentials(S3Client s3Client) {
+    if (s3Client.serviceClientConfiguration() == null) {
+      return null;
+    }
+    Object provider = s3Client.serviceClientConfiguration().credentialsProvider();
+    if (provider instanceof AwsCredentialsProvider) {
+      return ((AwsCredentialsProvider) provider).resolveCredentials();
+    } else if (provider == null) {
+      return null;
+    } else {
+      throw new IllegalStateException("S3 client credentialsProvider is not an AwsCredentialsProvider: "
+          + provider.getClass().getName());
+    }
+  }
+
+  /// Executes the given S3 operation on a leased client, retrying once after
+  /// refreshing AWS credentials if an [S3Exception] with a 401/403 status
+  /// occurs. The refresh only happens if the client that failed is still the
+  /// current one; if another thread already refreshed, the retry simply runs
+  /// on the newer client.
   ///
-  /// @param action the S3 operation to execute
+  /// @param action the S3 operation to execute on the leased client
   /// @param <T> the type of the result returned by the operation
   /// @return the result of the S3 operation
   /// @throws IOException if the operation fails after credential refresh
-  private <T> T retryWithS3CredentialRefresh(Supplier<T> action) throws IOException {
+  private <T> T retryWithS3CredentialRefresh(Function<S3Client, T> action) throws IOException {
+    ClientHolder holder = acquireCurrentHolder();
     try {
-      return action.get();
+      return action.apply(holder._client);
     } catch (S3Exception e) {
       int statusCode = e.statusCode();
       // Only attempt credential refresh and retry for S3Exception with 401/403 status code
-      if (statusCode == 401 || statusCode == 403) {
-        LOGGER.warn("Caught S3 authentication/authorization exception ({}), "
-            + "attempting to refresh credentials and retry", statusCode);
-        logAwsCredentials("BEFORE refresh");
-        initOrRefreshS3Client();
-        logAwsCredentials("AFTER refresh");
-        try {
-          return action.get();
-        } catch (Exception retryException) {
-          throw new IOException("Unexpected exception during S3 operation after credential refresh", retryException);
+      if (statusCode != 401 && statusCode != 403) {
+        throw e;
+      }
+      LOGGER.warn("Caught S3 authentication/authorization exception ({}), "
+          + "attempting to refresh credentials and retry", statusCode);
+      logAwsCredentials("BEFORE refresh", holder._client);
+      boolean refreshed = refreshIfCurrent(holder);
+      if (refreshed) {
+        ClientHolder freshHolder = _clientHolder;
+        if (freshHolder != null) {
+          logAwsCredentials("AFTER refresh", freshHolder._client);
         }
       }
-      throw e;
+    } finally {
+      holder.release();
+    }
+    ClientHolder retryHolder = acquireCurrentHolder();
+    try {
+      return action.apply(retryHolder._client);
+    } catch (Exception retryException) {
+      throw new IOException("Unexpected exception during S3 operation after credential refresh", retryException);
+    } finally {
+      retryHolder.release();
     }
   }
 
-  /// Initialized the \_s3Client directly with provided client.
+  /// Initialized the S3 client directly with provided client.
   /// This initialization method will not initialize the server side encryption
   /// @param s3Client s3Client to initialize with
   public void init(S3Client s3Client) {
-    _s3Client = s3Client;
+    installClient(s3Client);
     setMultiPartUploadConfigs(-1, -1);
   }
 
-  /// Initialize the \_s3Client directly with provided client, along with additional server side encryption related
+  /// Initialize the S3 client directly with provided client, along with additional server side encryption related
   /// props
   /// @param s3Client s3Client to initialize with
   /// @param serverSideEncryption the server side encryption string e.g. AWS_KMS is the only supported on as of now
   /// @param serverSideEncryptionConfig properties specific to provided server side encryption type
   public void init(S3Client s3Client, String serverSideEncryption, PinotConfiguration serverSideEncryptionConfig) {
-    _s3Client = s3Client;
+    installClient(s3Client);
     _s3Config = new S3Config(serverSideEncryptionConfig);
     setServerSideEncryption(serverSideEncryption, _s3Config);
     setMultiPartUploadConfigs(_s3Config);
@@ -355,7 +445,7 @@ public class S3PinotFS extends BasePinotFS {
         .bucket(uri.getHost())
         .key(path)
         .build();
-    return retryWithS3CredentialRefresh(() -> _s3Client.headObject(headObjectRequest));
+    return retryWithS3CredentialRefresh(client -> client.headObject(headObjectRequest));
   }
 
   private boolean isPathTerminatedByDelimiter(URI uri) {
@@ -412,7 +502,7 @@ public class S3PinotFS extends BasePinotFS {
       String path = sanitizePath(base.relativize(uri).getPath());
       HeadObjectRequest headObjectRequest = HeadObjectRequest.builder().bucket(uri.getHost()).key(path).build();
 
-      retryWithS3CredentialRefresh(() -> _s3Client.headObject(headObjectRequest));
+      retryWithS3CredentialRefresh(client -> client.headObject(headObjectRequest));
       return true;
     } catch (NoSuchKeyException e) {
       return false;
@@ -440,7 +530,7 @@ public class S3PinotFS extends BasePinotFS {
     }
 
     ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.build();
-    listObjectsV2Response = retryWithS3CredentialRefresh(() -> _s3Client.listObjectsV2(listObjectsV2Request));
+    listObjectsV2Response = retryWithS3CredentialRefresh(client -> client.listObjectsV2(listObjectsV2Request));
 
     for (S3Object s3Object : listObjectsV2Response.contents()) {
       if (s3Object.key().equals(prefix)) {
@@ -464,7 +554,7 @@ public class S3PinotFS extends BasePinotFS {
       String dstPath = sanitizePath(dstUri.getPath());
       CopyObjectRequest copyReq =
           generateCopyObjectRequest(srcUri.getHost(), sanitizePath(srcUri.getPath()), dstUri, dstPath, null);
-      CopyObjectResponse copyObjectResponse = retryWithS3CredentialRefresh(() -> _s3Client.copyObject(copyReq));
+      CopyObjectResponse copyObjectResponse = retryWithS3CredentialRefresh(client -> client.copyObject(copyReq));
       return copyObjectResponse.sdkHttpResponse().isSuccessful();
     } catch (S3Exception e) {
       throw new IOException(e);
@@ -484,8 +574,8 @@ public class S3PinotFS extends BasePinotFS {
       }
 
       PutObjectRequest putObjectRequest = generatePutObjectRequest(uri, path);
-      PutObjectResponse putObjectResponse = retryWithS3CredentialRefresh(() ->
-          _s3Client.putObject(putObjectRequest, RequestBody.fromBytes(new byte[0])));
+      PutObjectResponse putObjectResponse = retryWithS3CredentialRefresh(client ->
+          client.putObject(putObjectRequest, RequestBody.fromBytes(new byte[0])));
       return putObjectResponse.sdkHttpResponse().isSuccessful();
     } catch (Throwable t) {
       throw new IOException(t);
@@ -550,7 +640,7 @@ public class S3PinotFS extends BasePinotFS {
         .delete(Delete.builder().objects(objectsToDelete).build())
         .build();
 
-    DeleteObjectsResponse deleteResponse = retryWithS3CredentialRefresh(() -> _s3Client.deleteObjects(deleteRequest));
+    DeleteObjectsResponse deleteResponse = retryWithS3CredentialRefresh(client -> client.deleteObjects(deleteRequest));
     if (deleteResponse.hasErrors()) {
       LOGGER.info("Failed to delete {} objects", deleteResponse.errors().size());
     }
@@ -585,17 +675,17 @@ public class S3PinotFS extends BasePinotFS {
 
         if (prefix.equals(DELIMITER)) {
           ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.build();
-          listObjectsV2Response = retryWithS3CredentialRefresh(() -> _s3Client.listObjectsV2(listObjectsV2Request));
+          listObjectsV2Response = retryWithS3CredentialRefresh(client -> client.listObjectsV2(listObjectsV2Request));
         } else {
           ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.prefix(prefix).build();
-          listObjectsV2Response = retryWithS3CredentialRefresh(() -> _s3Client.listObjectsV2(listObjectsV2Request));
+          listObjectsV2Response = retryWithS3CredentialRefresh(client -> client.listObjectsV2(listObjectsV2Request));
         }
         boolean deleteSucceeded = true;
         for (S3Object s3Object : listObjectsV2Response.contents()) {
           DeleteObjectRequest deleteObjectRequest =
               DeleteObjectRequest.builder().bucket(segmentUri.getHost()).key(s3Object.key()).build();
-          DeleteObjectResponse deleteObjectResponse = retryWithS3CredentialRefresh(() ->
-              _s3Client.deleteObject(deleteObjectRequest));
+          DeleteObjectResponse deleteObjectResponse = retryWithS3CredentialRefresh(client ->
+              client.deleteObject(deleteObjectRequest));
 
           deleteSucceeded &= deleteObjectResponse.sdkHttpResponse().isSuccessful();
         }
@@ -605,8 +695,8 @@ public class S3PinotFS extends BasePinotFS {
         DeleteObjectRequest deleteObjectRequest =
             DeleteObjectRequest.builder().bucket(segmentUri.getHost()).key(prefix).build();
 
-        DeleteObjectResponse deleteObjectResponse = retryWithS3CredentialRefresh(() ->
-            _s3Client.deleteObject(deleteObjectRequest));
+        DeleteObjectResponse deleteObjectResponse = retryWithS3CredentialRefresh(client ->
+            client.deleteObject(deleteObjectRequest));
 
         return deleteObjectResponse.sdkHttpResponse().isSuccessful();
       }
@@ -762,8 +852,8 @@ public class S3PinotFS extends BasePinotFS {
         }
         final ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.build();
         LOGGER.debug("Trying to send ListObjectsV2Request {}", listObjectsV2Request);
-        final ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(() ->
-            _s3Client.listObjectsV2(listObjectsV2Request));
+        final ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(client ->
+            client.listObjectsV2(listObjectsV2Request));
         for (final S3Object s3Object : listObjectsV2Response.contents()) {
           if (s3Object.key().equals(fileUri.getPath())) {
             continue;
@@ -833,8 +923,8 @@ public class S3PinotFS extends BasePinotFS {
         }
         ListObjectsV2Request listObjectsV2Request = listObjectsV2RequestBuilder.build();
         LOGGER.debug("Trying to send ListObjectsV2Request {}", listObjectsV2Request);
-        ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(() ->
-            _s3Client.listObjectsV2(listObjectsV2Request));
+        ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(client ->
+            client.listObjectsV2(listObjectsV2Request));
         LOGGER.debug("Getting ListObjectsV2Response: {}", listObjectsV2Response);
         List<S3Object> filesReturned = listObjectsV2Response.contents();
         filesReturned.forEach(objectVisitor);
@@ -859,8 +949,8 @@ public class S3PinotFS extends BasePinotFS {
     String prefix = sanitizePath(base.relativize(srcUri).getPath());
     GetObjectRequest getObjectRequest = GetObjectRequest.builder().bucket(srcUri.getHost()).key(prefix).build();
 
-    retryWithS3CredentialRefresh(() ->
-        _s3Client.getObject(getObjectRequest, ResponseTransformer.toFile(dstFile)));
+    retryWithS3CredentialRefresh(client ->
+        client.getObject(getObjectRequest, ResponseTransformer.toFile(dstFile)));
   }
 
   @Override
@@ -873,7 +963,7 @@ public class S3PinotFS extends BasePinotFS {
       LOGGER.info("Copy {} from local to {}", srcFile.getAbsolutePath(), dstUri);
       String prefix = sanitizePath(getBase(dstUri).relativize(dstUri).getPath());
       PutObjectRequest putObjectRequest = generatePutObjectRequest(dstUri, prefix);
-      retryWithS3CredentialRefresh(() -> _s3Client.putObject(putObjectRequest, srcFile.toPath()));
+      retryWithS3CredentialRefresh(client -> client.putObject(putObjectRequest, srcFile.toPath()));
     }
   }
 
@@ -886,8 +976,8 @@ public class S3PinotFS extends BasePinotFS {
     if (_storageClass != null) {
       createMultipartUploadRequestBuilder.storageClass(_storageClass);
     }
-    CreateMultipartUploadResponse multipartUpload = retryWithS3CredentialRefresh(() ->
-        _s3Client.createMultipartUpload(createMultipartUploadRequestBuilder.build()));
+    CreateMultipartUploadResponse multipartUpload = retryWithS3CredentialRefresh(client ->
+        client.createMultipartUpload(createMultipartUploadRequestBuilder.build()));
     String uploadId = multipartUpload.uploadId();
     // Upload parts sequentially to overcome the 5GB limit of a single PutObject call.
     // TODO: parts can be uploaded in parallel for higher throughput, given a thread pool.
@@ -907,9 +997,9 @@ public class S3PinotFS extends BasePinotFS {
       List<CompletedPart> parts = new ArrayList<>();
       while (totalUploaded < srcFile.length()) {
         long nextPartSize = Math.min(partSizeToUse, fileSize - totalUploaded);
-        UploadPartResponse uploadPartResponse = _s3Client.uploadPart(
+        UploadPartResponse uploadPartResponse = withCurrentClient(client -> client.uploadPart(
             UploadPartRequest.builder().bucket(bucket).key(prefix).uploadId(uploadId).partNumber(partNum).build(),
-            RequestBody.fromInputStream(inputStream, nextPartSize));
+            RequestBody.fromInputStream(inputStream, nextPartSize)));
         parts.add(CompletedPart.builder().partNumber(partNum).eTag(uploadPartResponse.eTag()).build());
         totalUploaded += nextPartSize;
         LOGGER.debug("Uploaded part {} of size {}, with total uploaded {} and file size {}", partNum, nextPartSize,
@@ -918,13 +1008,13 @@ public class S3PinotFS extends BasePinotFS {
         partNum++;
       }
       // complete the multipart upload
-      retryWithS3CredentialRefresh(() -> _s3Client.completeMultipartUpload(
+      retryWithS3CredentialRefresh(client -> client.completeMultipartUpload(
           CompleteMultipartUploadRequest.builder().uploadId(uploadId).bucket(bucket).key(prefix)
               .multipartUpload(CompletedMultipartUpload.builder().parts(parts).build()).build()));
     } catch (Exception e) {
       LOGGER.error("Failed to upload file {} to {} in parts. Abort upload request: {}", srcFile, dstUri, uploadId, e);
-      _s3Client.abortMultipartUpload(
-          AbortMultipartUploadRequest.builder().uploadId(uploadId).bucket(bucket).key(prefix).build());
+      withCurrentClient(client -> client.abortMultipartUpload(
+          AbortMultipartUploadRequest.builder().uploadId(uploadId).bucket(bucket).key(prefix).build()));
       throw e;
     }
   }
@@ -954,8 +1044,8 @@ public class S3PinotFS extends BasePinotFS {
 
       ListObjectsV2Request listObjectsV2Request =
           ListObjectsV2Request.builder().bucket(uri.getHost()).prefix(prefix).maxKeys(2).build();
-      ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(() ->
-          _s3Client.listObjectsV2(listObjectsV2Request));
+      ListObjectsV2Response listObjectsV2Response = retryWithS3CredentialRefresh(client ->
+          client.listObjectsV2(listObjectsV2Request));
       return listObjectsV2Response.hasContents();
     } catch (NoSuchKeyException e) {
       LOGGER.error("Could not get directory entry for {}", uri);
@@ -978,13 +1068,13 @@ public class S3PinotFS extends BasePinotFS {
       String path = sanitizePath(uri.getPath());
       CopyObjectRequest request = generateCopyObjectRequest(uri.getHost(), path, uri, path,
           Map.of("lastModified", String.valueOf(System.currentTimeMillis())));
-      retryWithS3CredentialRefresh(() -> _s3Client.copyObject(request));
+      retryWithS3CredentialRefresh(client -> client.copyObject(request));
       long newUpdateTime = getS3ObjectMetadata(uri).lastModified().toEpochMilli();
       return newUpdateTime > s3ObjectMetadata.lastModified().toEpochMilli();
     } catch (NoSuchKeyException e) {
       String path = sanitizePath(uri.getPath());
       PutObjectRequest putObjectRequest = generatePutObjectRequest(uri, path);
-      retryWithS3CredentialRefresh(() -> _s3Client.putObject(putObjectRequest, RequestBody.fromBytes(new byte[0])));
+      retryWithS3CredentialRefresh(client -> client.putObject(putObjectRequest, RequestBody.fromBytes(new byte[0])));
       return true;
     } catch (S3Exception e) {
       throw new IOException(e);
@@ -1038,29 +1128,142 @@ public class S3PinotFS extends BasePinotFS {
   @Override
   public InputStream open(URI uri)
       throws IOException {
-    try {
-      String path = sanitizePath(uri.getPath());
-      GetObjectRequest getObjectRequest = GetObjectRequest.builder().bucket(uri.getHost()).key(path).build();
+    String path = sanitizePath(uri.getPath());
+    GetObjectRequest getObjectRequest = GetObjectRequest.builder().bucket(uri.getHost()).key(path).build();
 
-      return retryWithS3CredentialRefresh(() -> _s3Client.getObject(getObjectRequest));
+    ClientHolder holder = acquireCurrentHolder();
+    try {
+      // The stream outlives this call, so the lease transfers to it and the
+      // client is only closed after the stream is closed.
+      return new LeasedInputStream(holder._client.getObject(getObjectRequest), holder);
     } catch (S3Exception e) {
-      throw e;
+      int statusCode = e.statusCode();
+      if (statusCode != 401 && statusCode != 403) {
+        holder.release();
+        throw e;
+      }
+      LOGGER.warn("Caught S3 authentication/authorization exception ({}) while opening {}, "
+          + "attempting to refresh credentials and retry", statusCode, uri);
+      refreshIfCurrent(holder);
+      holder.release();
+    }
+    ClientHolder retryHolder = acquireCurrentHolder();
+    try {
+      return new LeasedInputStream(retryHolder._client.getObject(getObjectRequest), retryHolder);
+    } catch (Exception retryException) {
+      retryHolder.release();
+      throw new IOException("Unexpected exception during S3 operation after credential refresh", retryException);
     }
   }
 
   @Override
   public void close()
       throws IOException {
+    ClientHolder holder;
     synchronized (_clientLock) {
-      closeQuietly(_stsCredentialsProvider, "STS credentials provider");
-      _stsCredentialsProvider = null;
-
-      closeQuietly(_stsClient, "STS client");
-      _stsClient = null;
-
-      closeQuietly(_s3Client, "S3 client");
-      _s3Client = null;
+      holder = _clientHolder;
+      _clientHolder = null;
+    }
+    if (holder != null) {
+      // In-flight requests and open streams keep their lease; the client
+      // closes when the last one finishes.
+      holder.retire();
     }
     super.close();
   }
+
+  /// A client generation plus the STS resources that back it. Requests lease
+  /// the holder while they run; retiring a holder (on refresh or close) only
+  /// prevents new leases, and the underlying client is closed once the last
+  /// outstanding lease is released. This keeps a credential refresh from
+  /// closing a client that concurrent requests or open streams still use.
+  static final class ClientHolder {
+    final S3Client _client;
+    private final StsAssumeRoleCredentialsProvider _stsCredentialsProvider;
+    private final StsClient _stsClient;
+    private int _leases;
+    private boolean _retired;
+    private boolean _closed;
+
+    ClientHolder(S3Client client, @Nullable StsAssumeRoleCredentialsProvider stsCredentialsProvider,
+        @Nullable StsClient stsClient) {
+      _client = client;
+      _stsCredentialsProvider = stsCredentialsProvider;
+      _stsClient = stsClient;
+    }
+
+    synchronized boolean acquire() {
+      if (_retired) {
+        return false;
+      }
+      _leases++;
+      return true;
+    }
+
+    void release() {
+      boolean shouldClose;
+      synchronized (this) {
+        _leases--;
+        shouldClose = markClosedIfDrainedLocked();
+      }
+      if (shouldClose) {
+        closeResources();
+      }
+    }
+
+    void retire() {
+      boolean shouldClose;
+      synchronized (this) {
+        _retired = true;
+        shouldClose = markClosedIfDrainedLocked();
+      }
+      if (shouldClose) {
+        closeResources();
+      }
+    }
+
+    private boolean markClosedIfDrainedLocked() {
+      if (_retired && _leases == 0 && !_closed) {
+        _closed = true;
+        return true;
+      }
+      return false;
+    }
+
+    private void closeResources() {
+      // Order: provider, then STS client, then S3 client.
+      closeQuietly(_stsCredentialsProvider, "STS credentials provider");
+      closeQuietly(_stsClient, "STS client");
+      closeQuietly(_client, "S3 client");
+    }
+  }
+
+  /// An [InputStream] that holds a [ClientHolder] lease until it is closed,
+  /// so refreshing credentials cannot close the client under an open stream.
+  private static final class LeasedInputStream extends FilterInputStream {
+    private final ClientHolder _holder;
+    private boolean _closed;
+
+    LeasedInputStream(InputStream in, ClientHolder holder) {
+      super(in);
+      _holder = holder;
+    }
+
+    @Override
+    public void close()
+        throws IOException {
+      synchronized (this) {
+        if (_closed) {
+          return;
+        }
+        _closed = true;
+      }
+      try {
+        super.close();
+      } finally {
+        _holder.release();
+      }
+    }
+  }
+
 }
