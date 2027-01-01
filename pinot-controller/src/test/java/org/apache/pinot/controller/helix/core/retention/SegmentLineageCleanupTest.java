@@ -166,19 +166,24 @@ public class SegmentLineageCleanupTest {
     // Validate that reaping a zombie IN_PROGRESS entry also deletes a destination znode that never reached the
     // ideal state. The prior pass kept entry "1" because "merged_1" was still in the ideal state. Plant a
     // property-store znode for "merged_2" — which was never added to the ideal state — to mimic a crash between
-    // destination-metadata creation and the ideal-state update. Now neither destination is in the ideal state, so
-    // the entry must be reaped and the orphan znode deleted along with it.
+    // destination-metadata creation and the ideal-state update. Keep the entry until the orphan znode is gone,
+    // even though neither destination is in the ideal state.
     ZKMetadataProvider.setSegmentZKMetadata(_resourceManager.getPropertyStore(), OFFLINE_TABLE_NAME,
         new SegmentZKMetadata("merged_2"));
     assertTrue(_resourceManager.getSegmentsFromPropertyStore(OFFLINE_TABLE_NAME).contains("merged_2"));
     _retentionManager.processTable(OFFLINE_TABLE_NAME);
     segmentLineage =
         SegmentLineageAccessHelper.getSegmentLineage(_resourceManager.getPropertyStore(), OFFLINE_TABLE_NAME);
-    assertEquals(segmentLineage.getLineageEntryIds().size(), 0);
+    assertEquals(segmentLineage.getLineageEntryIds().size(), 1);
     // Segment znode deletion is asynchronous, so wait for the orphan to disappear from the property store.
     TestUtils.waitForCondition(
-        aVoid -> !_resourceManager.getSegmentsFromPropertyStore(OFFLINE_TABLE_NAME).contains("merged_2"), 60_000L,
-        "Orphan destination znode absent from the ideal state must be reaped when the zombie entry is cleaned up");
+        aVoid -> _resourceManager.getSegmentsFromPropertyStore(OFFLINE_TABLE_NAME).stream()
+            .noneMatch(segment -> segment.equals("merged_1") || segment.equals("merged_2")), 60_000L,
+        "Orphan destination znodes absent from the ideal state must be reaped");
+    _retentionManager.processTable(OFFLINE_TABLE_NAME);
+    segmentLineage =
+        SegmentLineageAccessHelper.getSegmentLineage(_resourceManager.getPropertyStore(), OFFLINE_TABLE_NAME);
+    assertEquals(segmentLineage.getLineageEntryIds().size(), 0);
   }
 
   private void verifySegmentsDeleted(int expectedNumRemainingSegments) {

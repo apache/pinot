@@ -45,6 +45,7 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.pinot.common.lineage.LineageEntry;
 import org.apache.pinot.common.lineage.LineageEntryState;
 import org.apache.pinot.common.lineage.SegmentLineage;
+import org.apache.pinot.common.lineage.SegmentLineageAccessHelper;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ControllerGauge;
 import org.apache.pinot.common.metrics.ControllerMetrics;
@@ -56,6 +57,8 @@ import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.PinotResourceManagerResponse;
 import org.apache.pinot.controller.helix.core.PinotTableIdealStateBuilder;
 import org.apache.pinot.controller.helix.core.SegmentDeletionManager;
+import org.apache.pinot.controller.helix.core.lineage.DefaultLineageManager;
+import org.apache.pinot.controller.helix.core.lineage.LineageManager;
 import org.apache.pinot.controller.helix.core.retention.strategy.RetentionStrategy;
 import org.apache.pinot.controller.util.BrokerServiceHelper;
 import org.apache.pinot.controller.util.CompletionServiceHelper;
@@ -79,6 +82,7 @@ import org.apache.pinot.spi.utils.Enablement;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.zookeeper.data.Stat;
+import org.mockito.MockedStatic;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
@@ -1044,6 +1048,55 @@ public class RetentionManagerTest {
   }
 
   @Test
+  public void testLineageCleanupDiscardsDeleteCandidatesFromFailedWriteAttempt() {
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setBatchIngestionConfig(new BatchIngestionConfig(null, "REFRESH", "DAILY"));
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(OFFLINE_TABLE_NAME).setNumReplicas(1)
+            .setIngestionConfig(ingestionConfig).build();
+
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    LineageManager lineageManager = mock(LineageManager.class);
+    @SuppressWarnings("unchecked")
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
+    when(resourceManager.getTableConfig(OFFLINE_TABLE_NAME)).thenReturn(tableConfig);
+    when(resourceManager.getLineageUpdaterLock(OFFLINE_TABLE_NAME)).thenReturn(new Object());
+    when(resourceManager.getPropertyStore()).thenReturn(propertyStore);
+    when(resourceManager.getLineageManager()).thenReturn(lineageManager);
+    when(resourceManager.getSegmentsFor(OFFLINE_TABLE_NAME, false)).thenReturn(List.of("reusedSegment"));
+    when(resourceManager.getConsumingSegments(OFFLINE_TABLE_NAME)).thenReturn(Set.of());
+
+    doAnswer(invocation -> {
+      List<String> deleteCandidates = invocation.getArgument(3);
+      deleteCandidates.add("reusedSegment");
+      return null;
+    }).doNothing().when(lineageManager)
+        .updateLineageForRetention(eq(tableConfig), any(SegmentLineage.class), anyList(), anyList(), anySet());
+
+    ZNRecord firstRecord = new SegmentLineage(OFFLINE_TABLE_NAME).toZNRecord();
+    firstRecord.setVersion(1);
+    ZNRecord secondRecord = new SegmentLineage(OFFLINE_TABLE_NAME).toZNRecord();
+    secondRecord.setVersion(2);
+
+    ControllerConf controllerConf = new ControllerConf();
+    RetentionManager retentionManager = createRetentionManager(resourceManager, mock(LeadControllerManager.class),
+        controllerConf, mock(ControllerMetrics.class), mock(BrokerServiceHelper.class));
+
+    try (MockedStatic<SegmentLineageAccessHelper> lineageAccessHelper = mockStatic(SegmentLineageAccessHelper.class)) {
+      lineageAccessHelper.when(() -> SegmentLineageAccessHelper.getSegmentLineageZNRecord(propertyStore,
+          OFFLINE_TABLE_NAME)).thenReturn(firstRecord, secondRecord);
+      lineageAccessHelper.when(() -> SegmentLineageAccessHelper.writeSegmentLineage(eq(propertyStore),
+          any(SegmentLineage.class), anyInt())).thenReturn(false, true);
+
+      retentionManager.processTable(OFFLINE_TABLE_NAME);
+
+      verify(lineageManager, times(2))
+          .updateLineageForRetention(eq(tableConfig), any(SegmentLineage.class), anyList(), anyList(), anySet());
+      verify(resourceManager, never()).deleteSegmentsForLineageCleanup(anyString(), anyList(), anyInt());
+    }
+  }
+
+  @Test
   public void testSizeOnlyRetentionDeletesOldestSegmentsUntilWithinLimit() {
     TableConfig tableConfig = createSizeRetentionTableConfig(TableType.OFFLINE, "100B");
     long now = System.currentTimeMillis();
@@ -1211,7 +1264,7 @@ public class RetentionManagerTest {
 
         // Evict the older prefix, then stop at the source instead of jumping over it to newer live data.
         verify(resourceManager).deleteSegments(OFFLINE_TABLE_NAME, List.of("olderLive"));
-        verify(resourceManager, never()).deleteSegmentsForLineageCleanup(anyString(), anyList());
+        verify(resourceManager, never()).deleteSegmentsForLineageCleanup(anyString(), anyList(), anyInt());
         verifySizeRetentionGauge(metrics, OFFLINE_TABLE_NAME, retentionSize.equals("160B") ? 0 : 1);
       }
     }
@@ -2133,5 +2186,108 @@ public class RetentionManagerTest {
     // The aged sidecar of the tracked segment survives; the orphan is still cleaned up (resolved by the deletion path
     // through its .tar.gz fallback).
     assertEquals(toDelete, List.of("orphan.metadata"));
+  }
+
+  @Test
+  public void testOrphanCleanupIntentSurvivesRejectedFencedDelete() {
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setBatchIngestionConfig(new BatchIngestionConfig(null, "REFRESH", "DAILY"));
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(OFFLINE_TABLE_NAME)
+        .setNumReplicas(1).setIngestionConfig(ingestionConfig)
+        .setLineageEntryCleanupRetentionPeriod("0s").build();
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    @SuppressWarnings("unchecked")
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
+    when(resourceManager.getTableConfig(OFFLINE_TABLE_NAME)).thenReturn(tableConfig);
+    when(resourceManager.getLineageUpdaterLock(OFFLINE_TABLE_NAME)).thenReturn(new Object());
+    when(resourceManager.getPropertyStore()).thenReturn(propertyStore);
+    when(resourceManager.getLineageManager()).thenReturn(new DefaultLineageManager(new ControllerConf()));
+    when(resourceManager.getSegmentsFor(OFFLINE_TABLE_NAME, false)).thenReturn(List.of());
+    when(resourceManager.getConsumingSegments(OFFLINE_TABLE_NAME)).thenReturn(Set.of());
+    ZNRecord orphanMetadata = new SegmentZKMetadata("orphan").toZNRecord();
+    when(propertyStore.get(anyList(), eq(null), eq(AccessOption.PERSISTENT), eq(true)))
+        .thenReturn(List.of(orphanMetadata)).thenReturn(List.of(orphanMetadata))
+        .thenReturn(Arrays.asList((ZNRecord) null));
+    SegmentLineage lineage = new SegmentLineage(OFFLINE_TABLE_NAME);
+    lineage.addLineageEntry("zombie", new LineageEntry(List.of("src"), List.of("orphan"),
+        LineageEntryState.IN_PROGRESS, System.currentTimeMillis() - 1000L));
+    ZNRecord initialRecord = lineage.toZNRecord();
+    initialRecord.setVersion(1);
+    AtomicReference<ZNRecord> storedRecord = new AtomicReference<>(initialRecord);
+    when(resourceManager.deleteSegmentsForLineageCleanup(eq(OFFLINE_TABLE_NAME), eq(List.of("orphan")), anyInt()))
+        .thenAnswer(invocation -> {
+          SegmentLineage concurrentlyUpdated = SegmentLineage.fromZNRecord(storedRecord.get());
+          concurrentlyUpdated.addLineageEntry("unrelated", new LineageEntry(List.of("otherSource"),
+              List.of("otherDestination"), LineageEntryState.COMPLETED, System.currentTimeMillis()));
+          ZNRecord updatedRecord = concurrentlyUpdated.toZNRecord();
+          updatedRecord.setVersion(storedRecord.get().getVersion() + 1);
+          storedRecord.set(updatedRecord);
+          return PinotResourceManagerResponse.failure("lineage version changed");
+        }).thenReturn(PinotResourceManagerResponse.success("scheduled"));
+    RetentionManager retentionManager = createRetentionManager(resourceManager, mock(LeadControllerManager.class),
+        new ControllerConf(), mock(ControllerMetrics.class), mock(BrokerServiceHelper.class));
+
+    try (MockedStatic<SegmentLineageAccessHelper> lineageAccessHelper = mockStatic(SegmentLineageAccessHelper.class)) {
+      lineageAccessHelper.when(() -> SegmentLineageAccessHelper.getSegmentLineageZNRecord(propertyStore,
+          OFFLINE_TABLE_NAME)).thenAnswer(invocation -> storedRecord.get());
+      lineageAccessHelper.when(() -> SegmentLineageAccessHelper.writeSegmentLineage(eq(propertyStore),
+          any(SegmentLineage.class), anyInt())).thenAnswer(invocation -> {
+            SegmentLineage updated = invocation.getArgument(1);
+            int expectedVersion = invocation.getArgument(2);
+            assertEquals(expectedVersion, storedRecord.get().getVersion());
+            ZNRecord updatedRecord = updated.toZNRecord();
+            updatedRecord.setVersion(expectedVersion + 1);
+            storedRecord.set(updatedRecord);
+            return true;
+          });
+
+      retentionManager.processTable(OFFLINE_TABLE_NAME);
+      assertTrue(SegmentLineage.fromZNRecord(storedRecord.get()).getLineageEntries().containsKey("zombie"));
+      retentionManager.processTable(OFFLINE_TABLE_NAME);
+      assertTrue(SegmentLineage.fromZNRecord(storedRecord.get()).getLineageEntries().containsKey("zombie"));
+      verify(resourceManager, times(2))
+          .deleteSegmentsForLineageCleanup(eq(OFFLINE_TABLE_NAME), eq(List.of("orphan")), anyInt());
+      retentionManager.processTable(OFFLINE_TABLE_NAME);
+      assertFalse(SegmentLineage.fromZNRecord(storedRecord.get()).getLineageEntries().containsKey("zombie"));
+    }
+  }
+
+  @Test
+  public void testMetadataOnlyLineageCleanupRebuildsBrokerRouting() {
+    IngestionConfig ingestionConfig = new IngestionConfig();
+    ingestionConfig.setBatchIngestionConfig(new BatchIngestionConfig(null, "REFRESH", "DAILY"));
+    TableConfig tableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(OFFLINE_TABLE_NAME)
+        .setNumReplicas(1).setIngestionConfig(ingestionConfig).build();
+    PinotHelixResourceManager resourceManager = mock(PinotHelixResourceManager.class);
+    @SuppressWarnings("unchecked")
+    ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
+    when(resourceManager.getTableConfig(OFFLINE_TABLE_NAME)).thenReturn(tableConfig);
+    when(resourceManager.getLineageUpdaterLock(OFFLINE_TABLE_NAME)).thenReturn(new Object());
+    when(resourceManager.getPropertyStore()).thenReturn(propertyStore);
+    when(resourceManager.getLineageManager()).thenReturn(new DefaultLineageManager(new ControllerConf()));
+    when(resourceManager.getSegmentsFor(OFFLINE_TABLE_NAME, false)).thenReturn(List.of("src", "dst"));
+    when(resourceManager.getConsumingSegments(OFFLINE_TABLE_NAME)).thenReturn(Set.of());
+    SegmentLineage lineage = new SegmentLineage(OFFLINE_TABLE_NAME);
+    long now = System.currentTimeMillis();
+    lineage.addLineageEntry("reverted",
+        new LineageEntry(List.of("src"), List.of("dst"), LineageEntryState.REVERTED, now));
+    lineage.addLineageEntry("completed",
+        new LineageEntry(List.of("src"), List.of("dst"), LineageEntryState.COMPLETED, now));
+    ZNRecord record = lineage.toZNRecord();
+    record.setVersion(1);
+    RetentionManager retentionManager = createRetentionManager(resourceManager, mock(LeadControllerManager.class),
+        new ControllerConf(), mock(ControllerMetrics.class), mock(BrokerServiceHelper.class));
+
+    try (MockedStatic<SegmentLineageAccessHelper> lineageAccessHelper = mockStatic(SegmentLineageAccessHelper.class)) {
+      lineageAccessHelper.when(() -> SegmentLineageAccessHelper.getSegmentLineageZNRecord(propertyStore,
+          OFFLINE_TABLE_NAME)).thenReturn(record);
+      lineageAccessHelper.when(() -> SegmentLineageAccessHelper.writeSegmentLineage(eq(propertyStore),
+          any(SegmentLineage.class), anyInt())).thenReturn(true);
+
+      retentionManager.processTable(OFFLINE_TABLE_NAME);
+
+      verify(resourceManager).sendRoutingTableRebuildMessage(OFFLINE_TABLE_NAME);
+      verify(resourceManager, never()).deleteSegmentsForLineageCleanup(anyString(), anyList(), anyInt());
+    }
   }
 }

@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -38,6 +39,7 @@ import org.apache.helix.store.zk.ZkHelixPropertyStore;
 import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.logging.log4j.util.Strings;
 import org.apache.pinot.common.lineage.LineageEntry;
+import org.apache.pinot.common.lineage.LineageEntryState;
 import org.apache.pinot.common.lineage.SegmentLineage;
 import org.apache.pinot.common.lineage.SegmentLineageAccessHelper;
 import org.apache.pinot.common.lineage.SegmentLineageUtils;
@@ -816,29 +818,63 @@ public class RetentionManager extends ControllerPeriodicTask<Void> {
   private void manageSegmentLineageCleanupForTable(TableConfig tableConfig) {
     String tableNameWithType = tableConfig.getTableName();
     List<String> segmentsToDelete = new ArrayList<>();
+    int[] cleanupLineageVersion = {-1};
+    boolean[] routingTableRebuildRequired = {false};
     long cleanupStartTime = System.currentTimeMillis();
     synchronized (_pinotHelixResourceManager.getLineageUpdaterLock(tableNameWithType)) {
       try {
         DEFAULT_RETRY_POLICY.attempt(() -> {
+          List<String> segmentsToDeleteForAttempt = new ArrayList<>();
           // Fetch segment lineage
           ZNRecord segmentLineageZNRecord =
               SegmentLineageAccessHelper.getSegmentLineageZNRecord(_pinotHelixResourceManager.getPropertyStore(),
                   tableNameWithType);
           if (segmentLineageZNRecord == null) {
+            segmentsToDelete.clear();
             return true;
           }
           LOGGER.info("Start cleaning up segment lineage for table: {}", tableNameWithType);
           SegmentLineage segmentLineage = SegmentLineage.fromZNRecord(segmentLineageZNRecord);
           int expectedVersion = segmentLineageZNRecord.getVersion();
 
-          List<String> segmentsForTable = _pinotHelixResourceManager.getSegmentsFor(tableNameWithType, false);
+          List<String> segmentsForTable = new ArrayList<>(
+              _pinotHelixResourceManager.getSegmentsFor(tableNameWithType, false));
+          // A destination can be absent from IdealState while its segment metadata still exists. Keep its zombie
+          // lineage entry until that metadata is gone, so a rejected fenced delete can be retried next pass.
+          Set<String> orphanDestinations = new HashSet<>();
+          for (LineageEntry entry : segmentLineage.getLineageEntries().values()) {
+            if (entry.getState() == LineageEntryState.IN_PROGRESS || entry.getState() == LineageEntryState.REVERTED) {
+              orphanDestinations.addAll(entry.getSegmentsTo());
+            }
+          }
+          orphanDestinations.removeAll(segmentsForTable);
+          if (!orphanDestinations.isEmpty()) {
+            List<String> orphanNames = new ArrayList<>(orphanDestinations);
+            // Fail the pass on a read error rather than mistaking it for an absent znode.
+            List<SegmentZKMetadata> orphanMetadata = ZKMetadataProvider.getSegmentsZKMetadata(
+                _pinotHelixResourceManager.getPropertyStore(), tableNameWithType, orphanNames, null, true);
+            for (int i = 0; i < orphanNames.size(); i++) {
+              if (orphanMetadata.get(i) != null) {
+                segmentsForTable.add(orphanNames.get(i));
+              }
+            }
+          }
           _pinotHelixResourceManager.getLineageManager()
-              .updateLineageForRetention(tableConfig, segmentLineage, segmentsForTable, segmentsToDelete,
+              .updateLineageForRetention(tableConfig, segmentLineage, segmentsForTable, segmentsToDeleteForAttempt,
                   _pinotHelixResourceManager.getConsumingSegments(tableNameWithType));
+          boolean lineageChanged = !Objects.equals(segmentLineageZNRecord.getListFields(),
+              segmentLineage.toZNRecord().getListFields());
 
           // Write back to the lineage entry
           if (SegmentLineageAccessHelper.writeSegmentLineage(_pinotHelixResourceManager.getPropertyStore(),
               segmentLineage, expectedVersion)) {
+            // Only publish delete candidates derived from the lineage version that was successfully written.
+            // A failed optimistic write can mean another controller added a lineage reference that protects one
+            // of the candidates, so carrying candidates across attempts could delete a now-live segment.
+            segmentsToDelete.clear();
+            segmentsToDelete.addAll(segmentsToDeleteForAttempt);
+            cleanupLineageVersion[0] = expectedVersion + 1;
+            routingTableRebuildRequired[0] = lineageChanged;
             return true;
           } else {
             LOGGER.warn("Failed to write segment lineage back when cleaning up segment lineage for table: {}",
@@ -852,15 +888,24 @@ public class RetentionManager extends ControllerPeriodicTask<Void> {
         throw new RuntimeException(errorMsg, e);
       }
     }
+    if (routingTableRebuildRequired[0]) {
+      _pinotHelixResourceManager.sendRoutingTableRebuildMessage(tableNameWithType);
+    }
     // Remove last sealed segments such that the table can still create new consuming segments if it's paused
     if (TableNameBuilder.isRealtimeTableResource(tableNameWithType)) {
       segmentsToDelete.removeAll(_pinotHelixResourceManager.getLastLLCCompletedSegments(tableNameWithType));
     }
     // Delete segments based on the segment lineage
     if (!segmentsToDelete.isEmpty()) {
-      _pinotHelixResourceManager.deleteSegmentsForLineageCleanup(tableNameWithType, segmentsToDelete);
-      LOGGER.info("Finished cleaning up segment lineage for table: {} in {}ms, deleted segments: {}",
-          tableNameWithType, (System.currentTimeMillis() - cleanupStartTime), segmentsToDelete);
+      PinotResourceManagerResponse cleanupResponse = _pinotHelixResourceManager.deleteSegmentsForLineageCleanup(
+          tableNameWithType, segmentsToDelete, cleanupLineageVersion[0]);
+      if (cleanupResponse.isSuccessful()) {
+        LOGGER.info("Finished cleaning up segment lineage for table: {} in {}ms, deleted segments: {}",
+            tableNameWithType, (System.currentTimeMillis() - cleanupStartTime), segmentsToDelete);
+      } else {
+        LOGGER.warn("Skipped segment deletion after lineage cleanup for table: {}. {}", tableNameWithType,
+            cleanupResponse.getMessage());
+      }
     }
     LOGGER.info("Segment lineage metadata clean-up is successfully processed for table: {}", tableNameWithType);
   }
