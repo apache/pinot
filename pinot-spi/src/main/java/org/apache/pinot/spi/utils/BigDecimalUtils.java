@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import javax.annotation.Nullable;
 
 
 public class BigDecimalUtils {
@@ -145,5 +146,16 @@ public class BigDecimalUtils {
 
   public static BigDecimal generateMaximumNumberWithPrecision(int precision) {
     return (new BigDecimal("10")).pow(precision).subtract(new BigDecimal("1"));
+  }
+
+  /// Returns `value.stripTrailingZeros().toString()`, the form ingestion hashes into a bloom filter by default (so 100
+  /// is `1E+2`), or null when stripping the trailing zeros overflows the scale (e.g. `100e2147483647`).
+  @Nullable
+  public static String toStrippedString(BigDecimal value) {
+    try {
+      return value.stripTrailingZeros().toString();
+    } catch (ArithmeticException e) {
+      return null;
+    }
   }
 }

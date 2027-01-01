@@ -20,9 +20,11 @@ package org.apache.pinot.segment.local.segment.index.loader.bloomfilter;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.segment.local.segment.index.dictionary.DictionaryIndexType;
 import org.apache.pinot.segment.local.segment.index.loader.BaseIndexHandler;
@@ -46,6 +48,7 @@ import org.apache.pinot.spi.config.table.BloomFilterConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.utils.BigDecimalUtils;
 import org.apache.pinot.spi.utils.BytesUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -114,15 +117,96 @@ public class BloomFilterHandler extends BaseIndexHandler {
   private void createAndSealBloomFilterForDictionaryColumn(File indexDir, ColumnMetadata columnMetadata,
       BloomFilterConfig bloomFilterConfig, SegmentDirectory.Writer segmentWriter)
       throws Exception {
-    IndexCreationContext context = new IndexCreationContext.Builder(indexDir, _tableConfig, columnMetadata).build();
-    try (BloomFilterCreator bloomFilterCreator =
-        StandardIndexes.bloomFilter().createIndexCreator(context, bloomFilterConfig);
-        Dictionary dictionary = getDictionaryReader(columnMetadata, segmentWriter)) {
+    boolean bigDecimal = columnMetadata.getDataType().getStoredType() == DataType.BIG_DECIMAL;
+    try (Dictionary dictionary = getDictionaryReader(columnMetadata, segmentWriter);
+        BloomFilterCreator bloomFilterCreator = createBloomFilterCreator(indexDir, columnMetadata, bloomFilterConfig,
+            bigDecimal ? countStrippedForms(dictionary) : 0)) {
       int length = dictionary.length();
       for (int i = 0; i < length; i++) {
-        bloomFilterCreator.add(dictionary.getStringValue(i));
+        if (bigDecimal) {
+          addBigDecimal(bloomFilterCreator, dictionary.getBigDecimalValue(i));
+        } else {
+          bloomFilterCreator.add(dictionary.getStringValue(i));
+        }
       }
       bloomFilterCreator.seal();
+    }
+  }
+
+  private BloomFilterCreator createBloomFilterCreator(File indexDir, ColumnMetadata columnMetadata,
+      BloomFilterConfig bloomFilterConfig, int extraEntries)
+      throws Exception {
+    IndexCreationContext.Builder contextBuilder =
+        new IndexCreationContext.Builder(indexDir, _tableConfig, columnMetadata);
+    if (extraEntries > 0) {
+      // The creator sizes the filter by cardinality, or by the number of entries when the column has none
+      int cardinality = columnMetadata.getCardinality() >= 0 ? columnMetadata.getCardinality()
+          : columnMetadata.getTotalNumberOfEntries();
+      contextBuilder.withCardinality((int) Math.min((long) cardinality + extraEntries, Integer.MAX_VALUE));
+    }
+    return StandardIndexes.bloomFilter().createIndexCreator(contextBuilder.build(), bloomFilterConfig);
+  }
+
+  /// Adds a BIG_DECIMAL as `toString()`, which is what segment creation hashes and older readers look up, and also as
+  /// `stripTrailingZeros().toString()` when that differs, which the pruner looks up too. Without the second key a
+  /// stored `1.50` would not match a query for `1.5`.
+  private static void addBigDecimal(BloomFilterCreator bloomFilterCreator, BigDecimal value) {
+    String original = value.toString();
+    bloomFilterCreator.add(original);
+    String stripped = BigDecimalUtils.toStrippedString(value);
+    if (stripped != null && !stripped.equals(original)) {
+      bloomFilterCreator.add(stripped);
+    }
+  }
+
+  private static boolean hasStrippedForm(BigDecimal value) {
+    String stripped = BigDecimalUtils.toStrippedString(value);
+    return stripped != null && !stripped.equals(value.toString());
+  }
+
+  private static int countStrippedForms(Dictionary dictionary) {
+    int count = 0;
+    int length = dictionary.length();
+    for (int i = 0; i < length; i++) {
+      if (hasStrippedForm(dictionary.getBigDecimalValue(i))) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private int countStrippedForms(SegmentDirectory.Writer segmentWriter, ColumnMetadata columnMetadata)
+      throws Exception {
+    IndexReaderFactory<ForwardIndexReader> readerFactory = StandardIndexes.forward().getReaderFactory();
+    int[] count = new int[1];
+    try (ForwardIndexReader forwardIndexReader = readerFactory.createIndexReader(segmentWriter,
+        _fieldIndexConfigs.get(columnMetadata.getColumnName()), columnMetadata);
+        ForwardIndexReaderContext readerContext = forwardIndexReader.createContext()) {
+      forEachBigDecimal(forwardIndexReader, readerContext, columnMetadata, value -> {
+        if (hasStrippedForm(value)) {
+          count[0]++;
+        }
+      });
+    }
+    return count[0];
+  }
+
+  /// Passes every value of a raw BIG_DECIMAL column to the consumer, each element of a multi-value row included.
+  private static void forEachBigDecimal(ForwardIndexReader<ForwardIndexReaderContext> forwardIndexReader,
+      ForwardIndexReaderContext readerContext, ColumnMetadata columnMetadata, Consumer<BigDecimal> consumer) {
+    int numDocs = columnMetadata.getTotalDocs();
+    if (columnMetadata.isSingleValue()) {
+      for (int i = 0; i < numDocs; i++) {
+        consumer.accept(forwardIndexReader.getBigDecimal(i, readerContext));
+      }
+    } else {
+      BigDecimal[] buffer = new BigDecimal[columnMetadata.getMaxNumberOfMultiValues()];
+      for (int i = 0; i < numDocs; i++) {
+        int length = forwardIndexReader.getBigDecimalMV(i, buffer, readerContext);
+        for (int j = 0; j < length; j++) {
+          consumer.accept(buffer[j]);
+        }
+      }
     }
   }
 
@@ -131,13 +215,19 @@ public class BloomFilterHandler extends BaseIndexHandler {
       throws Exception {
     int numDocs = columnMetadata.getTotalDocs();
     DataType storedType = columnMetadata.getDataType().getStoredType();
-    IndexCreationContext context = new IndexCreationContext.Builder(indexDir, _tableConfig, columnMetadata).build();
     IndexReaderFactory<ForwardIndexReader> readerFactory = StandardIndexes.forward().getReaderFactory();
-    try (BloomFilterCreator bloomFilterCreator = StandardIndexes.bloomFilter()
-        .createIndexCreator(context, bloomFilterConfig);
+    int extraEntries = storedType == DataType.BIG_DECIMAL ? countStrippedForms(segmentWriter, columnMetadata) : 0;
+    try (BloomFilterCreator bloomFilterCreator = createBloomFilterCreator(indexDir, columnMetadata, bloomFilterConfig,
+        extraEntries);
         ForwardIndexReader forwardIndexReader = readerFactory.createIndexReader(segmentWriter,
             _fieldIndexConfigs.get(columnMetadata.getColumnName()), columnMetadata);
         ForwardIndexReaderContext readerContext = forwardIndexReader.createContext()) {
+      if (storedType == DataType.BIG_DECIMAL) {
+        forEachBigDecimal(forwardIndexReader, readerContext, columnMetadata,
+            value -> addBigDecimal(bloomFilterCreator, value));
+        bloomFilterCreator.seal();
+        return;
+      }
       if (columnMetadata.isSingleValue()) {
         // SV
         switch (storedType) {
@@ -294,6 +384,7 @@ public class BloomFilterHandler extends BaseIndexHandler {
       case LONG:
       case FLOAT:
       case DOUBLE:
+      case BIG_DECIMAL:
       case STRING:
       case BYTES:
         PinotDataBuffer buf = segmentWriter.getIndexFor(columnMetadata.getColumnName(), StandardIndexes.dictionary());
