@@ -125,7 +125,14 @@ public class PipelineBreakerExecutor {
     CountDownLatch latch = new CountDownLatch(1);
     OpChain pipelineBreakerOpChain =
         new OpChain(opChainExecutionContext, pipelineBreakerOperator, (id) -> latch.countDown());
-    scheduler.register(pipelineBreakerOpChain);
+    try {
+      scheduler.register(pipelineBreakerOpChain);
+    } catch (RuntimeException e) {
+      // The executor refused the op chain, so nothing else closes it. Its receive operators must give their mailboxes
+      // up, otherwise the mailbox service keeps them until the query deadline.
+      pipelineBreakerOpChain.close();
+      throw e;
+    }
     long timeoutMs = opChainExecutionContext.getPassiveDeadlineMs() - System.currentTimeMillis();
     if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
       return new PipelineBreakerResult(pipelineBreakerContext.getNodeIdMap(), pipelineBreakerOperator.getResultMap(),

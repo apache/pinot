@@ -20,6 +20,7 @@ package org.apache.pinot.query.runtime.queries;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.SortedSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +55,8 @@ import static org.testng.Assert.assertTrue;
 /// A server can terminate a query before some of its stages run, for example when the resource accountant kills the
 /// query to protect the heap. These stages must still send the termination error to their receivers. Otherwise the
 /// broker gets no error and waits for data until the query times out.
+///
+/// The same holds for a server whose executor refuses to run the stages.
 ///
 /// Like the query server, each server runs all the stages of a query in one [QueryExecutionContext], and the test
 /// terminates the context of one server.
@@ -163,6 +166,40 @@ public class QueryTerminatedBeforeStageStartsTest extends QueryRunnerTestBase {
     _executionContexts.get(_killedServer).terminate(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, KILL_MESSAGE);
     GatedExecutorServicePlugin.openGate();
     assertKillReported(resultFuture.get(2 * QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS), killTimeMs);
+  }
+
+  /// The executor has no thread for the op chains of the stages, nor for the op chains that send the error of the
+  /// stages to their receivers.
+  @Test(dataProvider = "queries")
+  public void testExecutorRefusesOpChains(String query) {
+    GatedExecutorServicePlugin.lockGate(stageId -> true);
+    assertRefusalReported(query);
+  }
+
+  /// Only the leaf stage is refused. Its receivers run on the same server, so they read from local mailboxes.
+  @Test
+  public void testExecutorRefusesSenderOfLocalReceivers() {
+    String query = "SET useLeafServerForIntermediateStage = true; " + QUERY_OPTIONS
+        + "SELECT col1, COUNT(*) FROM b GROUP BY col1";
+    SortedSet<DispatchablePlanFragment> stages = planQuery(query).getQueryPlan().getQueryStagesWithoutRoot();
+    assertEquals(stages.size(), 2);
+    for (DispatchablePlanFragment stage : stages) {
+      assertEquals(stage.getServerInstanceToWorkerIdMap().size(), 1);
+    }
+    int leafStageId = stages.last().getPlanFragment().getFragmentId();
+    GatedExecutorServicePlugin.lockGate(stageId -> stageId == leafStageId);
+    assertRefusalReported(query);
+  }
+
+  private void assertRefusalReported(String query) {
+    long startTimeMs = System.currentTimeMillis();
+    QueryDispatcher.QueryResult result = queryRunner(query, false);
+    long elapsedMs = System.currentTimeMillis() - startTimeMs;
+    QueryProcessingException processingException = result.getProcessingException();
+    assertNotNull(processingException, "Expected the query to fail");
+    assertTrue(processingException.getMessage().contains(GatedExecutorServicePlugin.REFUSAL_MESSAGE),
+        "Unexpected error after " + elapsedMs + "ms: " + processingException.getMessage());
+    assertTrue(elapsedMs < MAX_REPORT_TIME_MS, "The refusal was reported after " + elapsedMs + "ms");
   }
 
   private static void assertKillReported(QueryDispatcher.QueryResult result, long fromTimeMs) {

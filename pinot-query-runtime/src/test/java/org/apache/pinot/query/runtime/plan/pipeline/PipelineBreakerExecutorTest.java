@@ -60,9 +60,13 @@ import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.INT;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -272,6 +276,36 @@ public class PipelineBreakerExecutorTest {
     Assert.assertEquals(errorBlock.getErrorMessages(),
         Map.of(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, "OOM killed on SERVER"));
     verify(_mailbox1, never()).poll();
+  }
+
+  @DataProvider(name = "executorFailures")
+  public Object[][] executorFailures() {
+    return new Object[][]{
+        {new IllegalStateException("Tasks limit exceeded.")},
+        {new OutOfMemoryError("unable to create native thread (test)")}
+    };
+  }
+
+  /// Nothing else closes an op chain that the executor refuses. Until then, its mailbox stays in the mailbox service.
+  @Test(dataProvider = "executorFailures")
+  public void shouldGiveUpMailboxWhenExecutorRefusesPB(Throwable failure) {
+    MailboxReceiveNode mailboxReceiveNode = getPBReceiveNode(1);
+    StagePlan stagePlan = new StagePlan(mailboxReceiveNode, _stageMetadata);
+    when(_mailboxService.getReceivingMailbox(MAILBOX_ID_1)).thenReturn(_mailbox1);
+    ExecutorService fullExecutor = mock(ExecutorService.class);
+    doThrow(failure).when(fullExecutor).execute(any());
+
+    PipelineBreakerResult pipelineBreakerResult =
+        executePipelineBreakers(new OpChainSchedulerService(fullExecutor), _mailboxService, _workerMetadata, stagePlan,
+            Map.of(), 0, Long.MAX_VALUE);
+
+    Assert.assertNotNull(pipelineBreakerResult);
+    ErrorMseBlock errorBlock = pipelineBreakerResult.getErrorBlock();
+    Assert.assertNotNull(errorBlock);
+    Assert.assertTrue(errorBlock.getErrorMessages().toString().contains(failure.getMessage()),
+        "Unexpected error: " + errorBlock.getErrorMessages());
+    verify(_mailbox1).cancel();
+    verify(_mailbox1).unregisterReceiveOperatorThreadContext();
   }
 
   /// The scheduler cancels an op chain that fails with an Error too. The pipeline breaker keeps that Error as its

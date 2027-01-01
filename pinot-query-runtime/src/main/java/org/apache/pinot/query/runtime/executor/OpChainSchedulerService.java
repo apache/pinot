@@ -29,6 +29,7 @@ import com.google.common.util.concurrent.MoreExecutors;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -238,16 +239,18 @@ public class OpChainSchedulerService {
       // Use execute() and not submit(): submit() registers its Future with the execution context, and terminating the
       // query would cancel that Future, which drops the op chain if it has not started yet. See OpChainTask.
       _executorService.execute(opChainTask);
-    } catch (RuntimeException e) {
+    } catch (Throwable t) {
       // The MSE executor is wrapped in HardLimitExecutor + heap throttling, so execute() can throw (e.g.
-      // IllegalStateException when the limit is reached). When it does, the task never runs, so the directExecutor
-      // FutureCallback above (which decrements the active-opchain counter and removes the per-request context entry)
-      // never fires. Back that bookkeeping out here so the per-request context entry does not leak until a later
-      // cancel, then rethrow so the caller propagates the failure as a stage error. The caller,
-      // QueryRunner#processQueryBlocking, close()s the op chain on this rethrow, releasing operator resources that the
-      // never-fired FutureCallback would otherwise have closed.
+      // IllegalStateException when the limit is reached). It can also throw an Error (e.g. OutOfMemoryError when the
+      // JVM cannot create a thread). When it throws, the task never runs, so the directExecutor FutureCallback above
+      // (which decrements the active-opchain counter and removes the per-request context entry) never fires. Back that
+      // bookkeeping out here so the per-request context entry does not leak until a later cancel, then rethrow so the
+      // caller propagates the failure as a stage error. The callers, QueryRunner and PipelineBreakerExecutor, close()
+      // the op chain on this rethrow, releasing operator resources that the never-fired FutureCallback would otherwise
+      // have closed. They only handle a RuntimeException, so wrap an Error.
       decrementActiveOpChains(requestId);
-      throw e;
+      throw t instanceof RuntimeException ? (RuntimeException) t
+          : new RejectedExecutionException("Failed to schedule op chain", t);
     }
     // Registered after execute(), so that a task the executor refuses is not kept by the context. If the query is
     // terminated in between, addTask() cancels the task right away.

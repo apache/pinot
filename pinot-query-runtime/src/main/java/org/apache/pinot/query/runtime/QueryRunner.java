@@ -68,6 +68,7 @@ import org.apache.pinot.query.runtime.timeseries.TimeSeriesExecutionContext;
 import org.apache.pinot.query.runtime.timeseries.serde.TimeSeriesBlockSerde;
 import org.apache.pinot.spi.config.instance.InstanceType;
 import org.apache.pinot.spi.env.PinotConfiguration;
+import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.executor.ExecutorServiceUtils;
 import org.apache.pinot.spi.executor.HardLimitExecutor;
 import org.apache.pinot.spi.executor.MetricsExecutor;
@@ -338,14 +339,14 @@ public class QueryRunner {
       // shedding). In that case the op chain is never scheduled, so the scheduler's FutureCallback, which normally
       // close()s the chain on completion, never fires — leaking any operator resources that are released only in
       // close(). Close the built chain here (idempotent; guarded so a close failure cannot mask the original error).
+      ErrorMseBlock errorBlock = ErrorMseBlock.fromException(e);
       if (opChain != null) {
         try {
-          opChain.close();
+          cancelAndClose(opChain, errorBlock);
         } catch (RuntimeException closeError) {
           LOGGER.warn("Failed to close op chain after scheduling failure", closeError);
         }
       }
-      ErrorMseBlock errorBlock = ErrorMseBlock.fromException(e);
       tryPropagateErrorViaOpChainConverter(workerMetadata, stagePlan, opChainMetadata, pipelineBreakerResult,
           errorBlock);
     }
@@ -369,10 +370,29 @@ public class QueryRunner {
           OpChainExecutionContext.fromQueryContext(_mailboxService, opChainMetadata, stageMetadata, workerMetadata,
               pipelineBreakerResult, effectiveSendStats(opChainMetadata), _keepPipelineBreakerStats.getAsBoolean());
       OpChain errorOpChain = OpChainConverterDispatcher.sendEarlyError(executionContext, stagePlan, errorBlock);
-      _opChainScheduler.register(errorOpChain);
+      try {
+        _opChainScheduler.register(errorOpChain);
+      } catch (RuntimeException e) {
+        // The executor can refuse this op chain too, for example after it refused the op chain of the stage. Then send
+        // the error on the current thread, otherwise the receivers wait for data until the query deadline.
+        LOGGER.warn("Failed to schedule the error op chain for request: {}, stage: {}, sending the error directly",
+            requestId, stageMetadata.getStageId(), e);
+        cancelAndClose(errorOpChain, errorBlock);
+      }
     } catch (RuntimeException e) {
       LOGGER.warn("Failed to propagate stage error via OpChainConverter for request: {}, stage: {}",
           requestId, stageMetadata.getStageId(), e);
+    }
+  }
+
+  /// Closes an op chain that was not scheduled. The cancel comes first, because it sends the given error to the
+  /// receivers. A close without it sends them a generic error, and a receiver keeps the first error that it gets.
+  private static void cancelAndClose(OpChain opChain, ErrorMseBlock errorBlock) {
+    QueryErrorCode errorCode = errorBlock.getMainErrorCode();
+    try {
+      opChain.cancel(errorCode.asException(errorBlock.getErrorMessages().get(errorCode)));
+    } finally {
+      opChain.close();
     }
   }
 
