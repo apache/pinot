@@ -66,12 +66,8 @@ import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.utils.CommonConstants.Broker.Request.QueryOptionKey;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
 
 
 /// Tests how [ServerPlanRequestVisitor] places an [MvAggregateNode] in the leaf stage: pushed down to the single-stage
@@ -91,16 +87,16 @@ public class ServerPlanRequestVisitorMvAggregateTest {
 
     ServerPlanRequestContext context = walk(mvAggregate);
 
-    assertSame(context.getLeafStageBoundaryNode(), mvAggregate);
+    assertThat(context.getLeafStageBoundaryNode()).isSameAs(mvAggregate);
     PinotQuery pinotQuery = context.getPinotQuery();
-    assertEquals(pinotQuery.getGroupByList(),
-        List.of(RequestUtils.getIdentifierExpression("mvStr"), RequestUtils.getIdentifierExpression("sv")));
-    assertFalse(pinotQuery.toString().toLowerCase().contains("arraytomv"), "Unexpected query: " + pinotQuery);
+    assertThat(pinotQuery.getGroupByList())
+        .containsExactly(RequestUtils.getIdentifierExpression("mvStr"), RequestUtils.getIdentifierExpression("sv"));
+    assertThat(pinotQuery.toString()).doesNotContainIgnoringCase("arraytomv");
     List<Expression> selectList = pinotQuery.getSelectList();
-    assertEquals(selectList.size(), 3);
-    assertEquals(selectList.get(0), RequestUtils.getIdentifierExpression("mvStr"));
-    assertEquals(selectList.get(1), RequestUtils.getIdentifierExpression("sv"));
-    assertEquals(selectList.get(2).getFunctionCall().getOperator(), "count");
+    assertThat(selectList).hasSize(3);
+    assertThat(selectList.get(0)).isEqualTo(RequestUtils.getIdentifierExpression("mvStr"));
+    assertThat(selectList.get(1)).isEqualTo(RequestUtils.getIdentifierExpression("sv"));
+    assertThat(selectList.get(2).getFunctionCall().getOperator()).isEqualTo("count");
   }
 
   /// The group-by key of the single-stage query is the array transform when the planner kept one under the
@@ -114,10 +110,11 @@ public class ServerPlanRequestVisitorMvAggregateTest {
 
     ServerPlanRequestContext context = walk(mvAggregate);
 
-    assertSame(context.getLeafStageBoundaryNode(), mvAggregate);
+    assertThat(context.getLeafStageBoundaryNode()).isSameAs(mvAggregate);
     Expression groupKey = context.getPinotQuery().getGroupByList().get(0);
-    assertEquals(groupKey.getFunctionCall().getOperator(), "valuein");
-    assertEquals(groupKey.getFunctionCall().getOperands().get(0), RequestUtils.getIdentifierExpression("mvStr"));
+    assertThat(groupKey.getFunctionCall().getOperator()).isEqualTo("valuein");
+    assertThat(groupKey.getFunctionCall().getOperands().get(0))
+        .isEqualTo(RequestUtils.getIdentifierExpression("mvStr"));
   }
 
   /// The single-stage engine types an MV group key with its single-value type, so the stored types of its result
@@ -147,7 +144,7 @@ public class ServerPlanRequestVisitorMvAggregateTest {
       expectedStrCounts.put(List.of("a", 1), 3L);
       expectedStrCounts.put(List.of("b", 1), 1L);
       expectedStrCounts.put(List.of("b", 2), 1L);
-      assertEquals(strCounts, expectedStrCounts);
+      assertThat(strCounts).isEqualTo(expectedStrCounts);
 
       // Group by the LONG MV column and the SV column.
       MvAggregateNode longNode =
@@ -157,7 +154,7 @@ public class ServerPlanRequestVisitorMvAggregateTest {
       expectedLongCounts.put(List.of(1L, 1), 2L);
       expectedLongCounts.put(List.of(2L, 1), 1L);
       expectedLongCounts.put(List.of(3L, 2), 1L);
-      assertEquals(longCounts, expectedLongCounts);
+      assertThat(longCounts).isEqualTo(expectedLongCounts);
     } finally {
       segment.destroy();
     }
@@ -192,8 +189,8 @@ public class ServerPlanRequestVisitorMvAggregateTest {
 
     ServerPlanRequestContext serverContext = walk(mvAggregate);
 
-    assertSame(serverContext.getLeafStageBoundaryNode(), right);
-    assertNull(serverContext.getPinotQuery().getGroupByList());
+    assertThat(serverContext.getLeafStageBoundaryNode()).isSameAs(right);
+    assertThat(serverContext.getPinotQuery().getGroupByList()).isNull();
 
     // The op chain runs the MV aggregate as an MSE operator and the dimension table scan as the leaf operator. The
     // lookup join itself cannot be built here (no dimension table is registered); it does not matter for this test.
@@ -203,9 +200,8 @@ public class ServerPlanRequestVisitorMvAggregateTest {
     Map<PlanNode, MultiStageOperator> operators = new HashMap<>();
     MultiStageOperator root = PlanNodeToOpChain.convert(mvAggregate, context, operators::put).getRoot();
     try {
-      assertTrue(root instanceof MvAggregateOperator, "Unexpected root operator: " + root);
-      assertTrue(operators.get(right) instanceof LeafOperator,
-          "Unexpected boundary operator: " + operators.get(right));
+      assertThat(root).isInstanceOf(MvAggregateOperator.class);
+      assertThat(operators.get(right)).isInstanceOf(LeafOperator.class);
     } finally {
       root.close();
     }
@@ -234,26 +230,26 @@ public class ServerPlanRequestVisitorMvAggregateTest {
 
     ServerPlanRequestContext context = walk(mvAggregate);
 
-    assertSame(context.getLeafStageBoundaryNode(), mvAggregate);
+    assertThat(context.getLeafStageBoundaryNode()).isSameAs(mvAggregate);
     PinotQuery pinotQuery = context.getPinotQuery();
-    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.SERVER_RETURN_FINAL_RESULT_KEY_UNPARTITIONED),
-        "true");
-    assertFalse(pinotQuery.getQueryOptions().containsKey(QueryOptionKey.SERVER_RETURN_FINAL_RESULT));
-    assertEquals(pinotQuery.getGroupByList(),
-        List.of(RequestUtils.getIdentifierExpression("mvStr"), RequestUtils.getIdentifierExpression("sv")));
+    assertThat(pinotQuery.getQueryOptions())
+        .containsEntry(QueryOptionKey.SERVER_RETURN_FINAL_RESULT_KEY_UNPARTITIONED, "true")
+        .doesNotContainKey(QueryOptionKey.SERVER_RETURN_FINAL_RESULT);
+    assertThat(pinotQuery.getGroupByList())
+        .containsExactly(RequestUtils.getIdentifierExpression("mvStr"), RequestUtils.getIdentifierExpression("sv"));
 
     List<Expression> selectList = pinotQuery.getSelectList();
-    assertEquals(selectList.size(), 3);
+    assertThat(selectList).hasSize(3);
     Expression filteredCount = selectList.get(2);
-    assertEquals(filteredCount.getFunctionCall().getOperator(), "filter");
+    assertThat(filteredCount.getFunctionCall().getOperator()).isEqualTo("filter");
     List<Expression> filterOperands = filteredCount.getFunctionCall().getOperands();
-    assertEquals(filterOperands.get(0).getFunctionCall().getOperator(), "count");
+    assertThat(filterOperands.get(0).getFunctionCall().getOperator()).isEqualTo("count");
     Expression filterCondition = filterOperands.get(1);
-    assertEquals(filterCondition.getFunctionCall().getOperands(),
-        List.of(RequestUtils.getIdentifierExpression("sv"), RequestUtils.getLiteralExpression(1)));
+    assertThat(filterCondition.getFunctionCall().getOperands())
+        .containsExactly(RequestUtils.getIdentifierExpression("sv"), RequestUtils.getLiteralExpression(1));
 
-    assertEquals(pinotQuery.getOrderByList(), List.of(RequestUtils.getFunctionExpression("desc", filteredCount)));
-    assertEquals(pinotQuery.getLimit(), 10);
+    assertThat(pinotQuery.getOrderByList()).containsExactly(RequestUtils.getFunctionExpression("desc", filteredCount));
+    assertThat(pinotQuery.getLimit()).isEqualTo(10);
   }
 
   /// Builds `MvAggregate(LEAF, group by [0, 1], mvKeys [0], COUNT(*)) <- Project(mvKey, sv) <- Scan(e)`.
@@ -287,8 +283,9 @@ public class ServerPlanRequestVisitorMvAggregateTest {
         new InstancePlanMakerImplV2().makeSegmentPlanNode(new SegmentContext(segment), queryContext).run();
     GroupByResultsBlock block = (GroupByResultsBlock) operator.nextBlock();
 
-    assertEquals(block.getDataSchema().getStoredColumnDataTypes(), node.getDataSchema().getStoredColumnDataTypes(),
-        "Single-stage schema " + block.getDataSchema() + " does not match node schema " + node.getDataSchema());
+    assertThat(block.getDataSchema().getStoredColumnDataTypes())
+        .as("Single-stage schema " + block.getDataSchema() + " does not match node schema " + node.getDataSchema())
+        .isEqualTo(node.getDataSchema().getStoredColumnDataTypes());
     AggregationGroupByResult result = block.getAggregationGroupByResult();
     Map<List<Object>, Long> counts = new HashMap<>();
     Iterator<GroupKeyGenerator.GroupKey> groupKeys = result.getGroupKeyIterator();

@@ -56,13 +56,13 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.CommonConstants.Accounting;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
-import org.testng.Assert;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.INT;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -148,15 +148,16 @@ public class PipelineBreakerExecutorTest {
 
     // then
     // should have single PB result, receive 2 data blocks, EOS block shouldn't be included
-    Assert.assertNotNull(pipelineBreakerResult);
-    Assert.assertNull(pipelineBreakerResult.getErrorBlock());
-    Assert.assertEquals(pipelineBreakerResult.getResultMap().size(), 1);
-    Assert.assertEquals(pipelineBreakerResult.getResultMap().values().iterator().next().size(), 2);
+    assertThat(pipelineBreakerResult).isNotNull();
+    assertThat(pipelineBreakerResult.getErrorBlock()).isNull();
+    assertThat(pipelineBreakerResult.getResultMap()).hasSize(1);
+    assertThat(pipelineBreakerResult.getResultMap().values().iterator().next()).hasSize(2);
 
     // should collect stats from previous stage here
-    Assert.assertNotNull(pipelineBreakerResult.getStageQueryStats());
-    Assert.assertNotNull(pipelineBreakerResult.getStageQueryStats().getUpstreamStageStats(1),
-        "Stats for stage 1 should be sent");
+    assertThat(pipelineBreakerResult.getStageQueryStats()).isNotNull();
+    assertThat(pipelineBreakerResult.getStageQueryStats().getUpstreamStageStats(1))
+        .as("Stats for stage 1 should be sent")
+        .isNotNull();
   }
 
   @Test
@@ -184,20 +185,22 @@ public class PipelineBreakerExecutorTest {
 
     // then
     // should have two PB result, receive 2 data blocks, one each, EOS block shouldn't be included
-    Assert.assertNotNull(pipelineBreakerResult);
-    Assert.assertNull(pipelineBreakerResult.getErrorBlock());
-    Assert.assertEquals(pipelineBreakerResult.getResultMap().size(), 2);
+    assertThat(pipelineBreakerResult).isNotNull();
+    assertThat(pipelineBreakerResult.getErrorBlock()).isNull();
+    assertThat(pipelineBreakerResult.getResultMap()).hasSize(2);
     Iterator<List<MseBlock>> it = pipelineBreakerResult.getResultMap().values().iterator();
-    Assert.assertEquals(it.next().size(), 1);
-    Assert.assertEquals(it.next().size(), 1);
-    Assert.assertFalse(it.hasNext());
+    assertThat(it.next()).hasSize(1);
+    assertThat(it.next()).hasSize(1);
+    assertThat(it).isExhausted();
 
     // should collect stats from previous stage here
-    Assert.assertNotNull(pipelineBreakerResult.getStageQueryStats());
-    Assert.assertNotNull(pipelineBreakerResult.getStageQueryStats().getUpstreamStageStats(1),
-        "Stats for stage 1 should be sent");
-    Assert.assertNotNull(pipelineBreakerResult.getStageQueryStats().getUpstreamStageStats(2),
-        "Stats for stage 2 should be sent");
+    assertThat(pipelineBreakerResult.getStageQueryStats()).isNotNull();
+    assertThat(pipelineBreakerResult.getStageQueryStats().getUpstreamStageStats(1))
+        .as("Stats for stage 1 should be sent")
+        .isNotNull();
+    assertThat(pipelineBreakerResult.getStageQueryStats().getUpstreamStageStats(2))
+        .as("Stats for stage 2 should be sent")
+        .isNotNull();
   }
 
   @Test
@@ -211,13 +214,13 @@ public class PipelineBreakerExecutorTest {
 
     // then
     // should return empty block list
-    Assert.assertNotNull(pipelineBreakerResult);
-    Assert.assertNull(pipelineBreakerResult.getErrorBlock());
-    Assert.assertEquals(pipelineBreakerResult.getResultMap().size(), 1);
+    assertThat(pipelineBreakerResult).isNotNull();
+    assertThat(pipelineBreakerResult.getErrorBlock()).isNull();
+    assertThat(pipelineBreakerResult.getResultMap()).hasSize(1);
     List<MseBlock> resultBlocks = pipelineBreakerResult.getResultMap().values().iterator().next();
-    Assert.assertEquals(resultBlocks.size(), 0);
+    assertThat(resultBlocks).isEmpty();
 
-    Assert.assertNotNull(pipelineBreakerResult.getStageQueryStats());
+    assertThat(pipelineBreakerResult.getStageQueryStats()).isNotNull();
   }
 
   @Test
@@ -239,10 +242,10 @@ public class PipelineBreakerExecutorTest {
 
     // then
     // should contain only failure error blocks
-    Assert.assertNotNull(pipelineBreakerResult);
+    assertThat(pipelineBreakerResult).isNotNull();
     MseBlock errorBlock = pipelineBreakerResult.getErrorBlock();
-    Assert.assertNotNull(errorBlock);
-    Assert.assertTrue(errorBlock.isError());
+    assertThat(errorBlock).isNotNull();
+    assertThat(errorBlock.isError()).isTrue();
 
     latch.countDown();
   }
@@ -266,11 +269,11 @@ public class PipelineBreakerExecutorTest {
           _workerMetadata, stagePlan, Map.of(), true, true);
     }
 
-    Assert.assertNotNull(pipelineBreakerResult);
+    assertThat(pipelineBreakerResult).isNotNull();
     ErrorMseBlock errorBlock = pipelineBreakerResult.getErrorBlock();
-    Assert.assertNotNull(errorBlock);
-    Assert.assertEquals(errorBlock.getErrorMessages(),
-        Map.of(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, "OOM killed on SERVER"));
+    assertThat(errorBlock).isNotNull();
+    assertThat(errorBlock.getErrorMessages())
+        .isEqualTo(Map.of(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, "OOM killed on SERVER"));
     verify(_mailbox1, never()).poll();
   }
 
@@ -286,12 +289,13 @@ public class PipelineBreakerExecutorTest {
     PipelineBreakerResult pipelineBreakerResult =
         executePipelineBreakers(_scheduler, _mailboxService, _workerMetadata, stagePlan, Map.of(), 0, Long.MAX_VALUE);
 
-    Assert.assertNotNull(pipelineBreakerResult);
+    assertThat(pipelineBreakerResult).isNotNull();
     ErrorMseBlock errorBlock = pipelineBreakerResult.getErrorBlock();
-    Assert.assertNotNull(errorBlock);
+    assertThat(errorBlock).isNotNull();
     String message = errorBlock.getErrorMessages().get(QueryErrorCode.UNKNOWN);
-    Assert.assertNotNull(message, "Unexpected error: " + errorBlock.getErrorMessages());
-    Assert.assertTrue(message.contains("Java heap space (test)"), message);
+    assertThat(message)
+        .as("Unexpected error: " + errorBlock.getErrorMessages())
+        .contains("Java heap space (test)");
   }
 
   @Test
@@ -318,12 +322,12 @@ public class PipelineBreakerExecutorTest {
 
     // then
     // should pass when one PB returns result, the other returns empty.
-    Assert.assertNotNull(pipelineBreakerResult);
-    Assert.assertEquals(pipelineBreakerResult.getResultMap().size(), 2);
-    Assert.assertEquals(pipelineBreakerResult.getResultMap().get(0).size(), 1);
-    Assert.assertEquals(pipelineBreakerResult.getResultMap().get(1).size(), 0);
+    assertThat(pipelineBreakerResult).isNotNull();
+    assertThat(pipelineBreakerResult.getResultMap()).hasSize(2);
+    assertThat(pipelineBreakerResult.getResultMap().get(0)).hasSize(1);
+    assertThat(pipelineBreakerResult.getResultMap().get(1)).isEmpty();
 
-    Assert.assertNotNull(pipelineBreakerResult.getStageQueryStats());
+    assertThat(pipelineBreakerResult.getStageQueryStats()).isNotNull();
   }
 
   @Test
@@ -350,10 +354,11 @@ public class PipelineBreakerExecutorTest {
 
     // then
     // should fail even if one of the 2 PB doesn't contain error block from sender.
-    Assert.assertNotNull(pipelineBreakerResult);
+    assertThat(pipelineBreakerResult).isNotNull();
     MseBlock errorBlock = pipelineBreakerResult.getErrorBlock();
-    Assert.assertNotNull(errorBlock);
-    Assert.assertTrue(errorBlock.isEos() && ((MseBlock.Eos) errorBlock).isError());
+    assertThat(errorBlock).isNotNull();
+    assertThat(errorBlock.isEos()).isTrue();
+    assertThat(((MseBlock.Eos) errorBlock).isError()).isTrue();
   }
 
   private static MailboxReceiveNode getPBReceiveNode(int senderStageId) {

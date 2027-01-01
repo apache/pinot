@@ -37,12 +37,10 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+
 
 
 /// Tests the max size of the messages the broker's dispatch channels accept from the servers.
@@ -80,9 +78,9 @@ public class DispatchClientTest {
             Duration.ofSeconds(1));
     try {
       AsyncResponse<Worker.QueryResponse> response = submit(queryDispatcher);
-      assertNull(response.getThrowable());
-      assertNotNull(response.getResponse());
-      assertEquals(response.getResponse().getMetadataMap().get("value"), LARGE_VALUE);
+      assertThat(response.getThrowable()).isNull();
+      assertThat(response.getResponse()).isNotNull();
+      assertThat(response.getResponse().getMetadataMap()).containsEntry("value", LARGE_VALUE);
     } finally {
       queryDispatcher.shutdown();
     }
@@ -94,8 +92,8 @@ public class DispatchClientTest {
     QueryDispatcher queryDispatcher = createQueryDispatcher(LARGE_VALUE.length() / 2);
     try {
       AsyncResponse<Worker.QueryResponse> response = submit(queryDispatcher);
-      assertNull(response.getResponse());
-      assertEquals(Status.fromThrowable(response.getThrowable()).getCode(), Status.Code.RESOURCE_EXHAUSTED);
+      assertThat(response.getResponse()).isNull();
+      assertThat(Status.fromThrowable(response.getThrowable()).getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED);
     } finally {
       queryDispatcher.shutdown();
     }
@@ -103,9 +101,9 @@ public class DispatchClientTest {
     queryDispatcher = createQueryDispatcher(LARGE_VALUE.length() * 2);
     try {
       AsyncResponse<Worker.QueryResponse> response = submit(queryDispatcher);
-      assertNull(response.getThrowable());
-      assertNotNull(response.getResponse());
-      assertEquals(response.getResponse().getMetadataMap().get("value"), LARGE_VALUE);
+      assertThat(response.getThrowable()).isNull();
+      assertThat(response.getResponse()).isNotNull();
+      assertThat(response.getResponse().getMetadataMap()).containsEntry("value", LARGE_VALUE);
     } finally {
       queryDispatcher.shutdown();
     }
@@ -114,10 +112,10 @@ public class DispatchClientTest {
   @Test
   public void testRejectsNonPositiveMaxInboundMessageSize() {
     for (int dispatchMaxInboundMessageSizeBytes : new int[]{0, -1}) {
-      IllegalArgumentException exception =
-          expectThrows(IllegalArgumentException.class, () -> createQueryDispatcher(dispatchMaxInboundMessageSizeBytes));
-      assertTrue(exception.getMessage()
-          .contains(CommonConstants.MultiStageQueryRunner.KEY_OF_DISPATCH_CHANNEL_MAX_INBOUND_MESSAGE_SIZE_BYTES));
+      assertThatThrownBy(() -> createQueryDispatcher(dispatchMaxInboundMessageSizeBytes))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining(
+              CommonConstants.MultiStageQueryRunner.KEY_OF_DISPATCH_CHANNEL_MAX_INBOUND_MESSAGE_SIZE_BYTES);
     }
   }
 

@@ -23,10 +23,8 @@ import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
 
 
 public class MailboxServerInterceptorTest {
@@ -54,8 +52,9 @@ public class MailboxServerInterceptorTest {
     DummyServerCallHandler dummyHandler = new DummyServerCallHandler();
 
     interceptor.interceptCall(serverCall, inboundHeaders, dummyHandler);
-    assertEquals(dummyHandler._capturedMailboxId, TEST_MAILBOX_ID,
-        "MailboxIdServerInterceptor should attach mailboxId to Context when present");
+    assertThat(dummyHandler._capturedMailboxId)
+        .as("MailboxIdServerInterceptor should attach mailboxId to Context when present")
+        .isEqualTo(TEST_MAILBOX_ID);
   }
 
   @Test
@@ -78,9 +77,11 @@ public class MailboxServerInterceptorTest {
     DummyServerCallHandler dummyHandler = new DummyServerCallHandler();
 
     ServerCall.Listener<String> resultingListener = interceptor.interceptCall(serverCall, new Metadata(), dummyHandler);
-    assertNull(dummyHandler._capturedMailboxId,
-        "MailboxIdServerInterceptor should not set Context when mailbox-id header is absent");
-    assertSame(resultingListener, dummyHandler._listenerToReturn,
-        "When no mailboxId is present, interceptor should return the original listener from next");
+    assertThat(dummyHandler._capturedMailboxId)
+        .as("MailboxIdServerInterceptor should not set Context when mailbox-id header is absent")
+        .isNull();
+    assertThat(resultingListener)
+        .as("When no mailboxId is present, interceptor should return the original listener from next")
+        .isSameAs(dummyHandler._listenerToReturn);
   }
 }

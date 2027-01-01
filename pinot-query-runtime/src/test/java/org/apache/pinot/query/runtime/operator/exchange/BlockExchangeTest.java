@@ -20,7 +20,6 @@ package org.apache.pinot.query.runtime.operator.exchange;
 
 import com.google.common.collect.Iterators;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import org.apache.calcite.rel.RelDistribution;
 import org.apache.pinot.common.utils.DataSchema;
@@ -36,11 +35,11 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
-import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.when;
 
@@ -79,11 +78,11 @@ public class BlockExchangeTest {
 
     Mockito.verify(_mailbox1).send(SuccessMseBlock.INSTANCE, List.of());
     Mockito.verify(_mailbox1, Mockito.times(1)).send(captor.capture(), anyList());
-    Assert.assertTrue(captor.getValue().isEos());
+    assertThat(captor.getValue().isEos()).isTrue();
 
     Mockito.verify(_mailbox2).send(SuccessMseBlock.INSTANCE, List.of());
     Mockito.verify(_mailbox2, Mockito.times(1)).send(captor.capture(), anyList());
-    Assert.assertTrue(captor.getValue().isEos());
+    assertThat(captor.getValue().isEos()).isTrue();
   }
 
   @Test
@@ -101,9 +100,9 @@ public class BlockExchangeTest {
     // Then:
     ArgumentCaptor<MseBlock.Data> captor = ArgumentCaptor.forClass(MseBlock.Data.class);
     Mockito.verify(_mailbox1, Mockito.times(1)).send(captor.capture());
-    Assert.assertTrue(captor.getValue().isData(), "Expected data block");
+    assertThat(captor.getValue().isData()).as("Expected data block").isTrue();
     MseBlock.Data dataBlock = captor.getValue();
-    Assert.assertEquals(dataBlock.asRowHeap().getRows(), block.getRows());
+    assertThat(dataBlock.asRowHeap().getRows()).isEqualTo(block.getRows());
 
     Mockito.verify(_mailbox2, Mockito.never()).send(Mockito.any());
   }
@@ -122,21 +121,21 @@ public class BlockExchangeTest {
     boolean isEarlyTerminated = exchange.send(block);
 
     // Then:
-    Assert.assertFalse(isEarlyTerminated);
+    assertThat(isEarlyTerminated).isFalse();
 
     // When send normal block and both terminated
     when(_mailbox2.isTerminated()).thenReturn(true);
     isEarlyTerminated = exchange.send(block);
 
     // Then:
-    Assert.assertFalse(isEarlyTerminated);
+    assertThat(isEarlyTerminated).isFalse();
 
     // When send metadata block
     when(_mailbox2.isEarlyTerminated()).thenReturn(true);
     isEarlyTerminated = exchange.send(block);
 
     // Then:
-    Assert.assertTrue(isEarlyTerminated);
+    assertThat(isEarlyTerminated).isTrue();
   }
 
   @Test
@@ -165,9 +164,9 @@ public class BlockExchangeTest {
     Mockito.verify(_mailbox1, Mockito.times(2)).send(captor.capture());
 
     List<MseBlock.Data> sentBlocks = captor.getAllValues();
-    Assert.assertEquals(sentBlocks.size(), 2, "expected to send two blocks");
-    Assert.assertEquals(sentBlocks.get(0).asRowHeap().getRows(), outBlockOne.getRows());
-    Assert.assertEquals(sentBlocks.get(1).asRowHeap().getRows(), outBlockTwo.getRows());
+    assertThat(sentBlocks).as("expected to send two blocks").hasSize(2);
+    assertThat(sentBlocks.get(0).asRowHeap().getRows()).isEqualTo(outBlockOne.getRows());
+    assertThat(sentBlocks.get(1).asRowHeap().getRows()).isEqualTo(outBlockTwo.getRows());
   }
 
   @Test
@@ -177,7 +176,7 @@ public class BlockExchangeTest {
     BlockExchange exchange = new TestBlockExchange(List.of(_mailbox1, _mailbox2));
 
     // Then: the exchange exposed as a mailbox reports that it delivers by reference
-    Assert.assertTrue(exchange.asSendingMailbox("1").deliversByReference());
+    assertThat(exchange.asSendingMailbox("1").deliversByReference()).isTrue();
   }
 
   @Test
@@ -188,8 +187,8 @@ public class BlockExchangeTest {
     // Then: the exchange exposed as a mailbox reports that it does not deliver by reference. It still takes blocks
     // whole, because splitting them is left to the exchange it decorates
     SendingMailbox sendingMailbox = exchange.asSendingMailbox("1");
-    Assert.assertFalse(sendingMailbox.deliversByReference());
-    Assert.assertTrue(sendingMailbox.isLocal());
+    assertThat(sendingMailbox.deliversByReference()).isFalse();
+    assertThat(sendingMailbox.isLocal()).isTrue();
   }
 
   private static final String HASH = KeySelector.DEFAULT_HASH_ALGORITHM;
@@ -230,7 +229,7 @@ public class BlockExchangeTest {
 
     Mockito.verify(serialized, Mockito.times(1)).asRowHeap();
     for (SendingMailbox mailbox : List.of(_mailbox1, _mailbox2)) {
-      Assert.assertEquals(receivedValues(mailbox), List.of("v0", "v1"));
+      assertThat(receivedValues(mailbox)).containsExactly("v0", "v1");
     }
   }
 
@@ -252,7 +251,7 @@ public class BlockExchangeTest {
 
     Mockito.verify(serialized, Mockito.times(1)).asRowHeap();
     for (SendingMailbox mailbox : List.of(_mailbox1, _mailbox2, other1, other2)) {
-      Assert.assertEquals(receivedValues(mailbox), List.of("v0", "v1"));
+      assertThat(receivedValues(mailbox)).containsExactly("v0", "v1");
     }
   }
 
@@ -282,9 +281,8 @@ public class BlockExchangeTest {
       ArgumentCaptor<MseBlock.Data> captor = ArgumentCaptor.forClass(MseBlock.Data.class);
       Mockito.verify(mailbox).send(captor.capture());
       RowHeapDataBlock received = captor.getValue().asRowHeap();
-      Assert.assertEquals(received.getDataSchema(), ONLY_V);
-      Assert.assertTrue(Arrays.deepEquals(received.getRows().toArray(),
-          new Object[][]{new Object[]{"v0"}, new Object[]{"v1"}, new Object[]{"v2"}}));
+      assertThat(received.getDataSchema()).isEqualTo(ONLY_V);
+      assertThat(received.getRows()).containsExactly(new Object[]{"v0"}, new Object[]{"v1"}, new Object[]{"v2"});
     }
   }
 
@@ -302,10 +300,10 @@ public class BlockExchangeTest {
     masked.send(keyValueBlock(50));
     unmasked.send(keyValueBlock(50));
 
-    Assert.assertEquals(receivedValues(_mailbox1), receivedValues(unmasked1));
-    Assert.assertEquals(receivedValues(_mailbox2), receivedValues(unmasked2));
-    Assert.assertFalse(receivedValues(_mailbox1).isEmpty());
-    Assert.assertFalse(receivedValues(_mailbox2).isEmpty());
+    assertThat(receivedValues(_mailbox1)).isEqualTo(receivedValues(unmasked1));
+    assertThat(receivedValues(_mailbox2)).isEqualTo(receivedValues(unmasked2));
+    assertThat(receivedValues(_mailbox1)).isNotEmpty();
+    assertThat(receivedValues(_mailbox2)).isNotEmpty();
   }
 
   /// The splitter reads the full block, and each split is projected afterwards.
@@ -314,7 +312,7 @@ public class BlockExchangeTest {
     RowHeapDataBlock first = new RowHeapDataBlock(List.<Object[]>of(new Object[]{1, "one"}), TWO_COLUMNS);
     RowHeapDataBlock second = new RowHeapDataBlock(List.<Object[]>of(new Object[]{2, "two"}), TWO_COLUMNS);
     BlockSplitter splitter = (block, maxSize) -> {
-      Assert.assertEquals(block.getDataSchema(), TWO_COLUMNS, "The splitter must see the full block");
+      assertThat(block.getDataSchema()).as("The splitter must see the full block").isEqualTo(TWO_COLUMNS);
       return List.of(first, second).iterator();
     };
     BlockExchange exchange = BlockExchange.getExchange(List.of(_mailbox1), RelDistribution.Type.BROADCAST_DISTRIBUTED,
@@ -322,7 +320,7 @@ public class BlockExchangeTest {
 
     exchange.send(keyValueBlock(2));
 
-    Assert.assertEquals(receivedValues(_mailbox1), List.of("one", "two"));
+    assertThat(receivedValues(_mailbox1)).containsExactly("one", "two");
   }
 
   @Test(expectedExceptions = IllegalArgumentException.class)

@@ -68,14 +68,11 @@ import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.STRING;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.STRING_ARRAY;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.TIMESTAMP;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.TIMESTAMP_ARRAY;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertThrows;
-import static org.testng.Assert.assertTrue;
+
 
 
 public class MvAggregateOperatorTest {
@@ -116,8 +113,8 @@ public class MvAggregateOperatorTest {
     expected.put(List.of("a"), List.of(3L));
     expected.put(List.of("b"), List.of(2L));
     expected.put(Arrays.asList((Object) null), List.of(1L));
-    assertEquals(result, expected);
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(result).isEqualTo(expected);
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   /// The SV value of a row is aggregated once per element of its MV key.
@@ -136,8 +133,9 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 2);
 
-    assertEquals(result,
-        Map.of(List.of(1, "a"), List.of(15.0), List.of(1, "b"), List.of(10.0), List.of(2, "a"), List.of(7.0)));
+    assertThat(result)
+        .isEqualTo(
+            Map.of(List.of(1, "a"), List.of(15.0), List.of(1, "b"), List.of(10.0), List.of(2, "a"), List.of(7.0)));
   }
 
   /// Two MV keys give the cartesian product of their elements.
@@ -152,12 +150,12 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 2);
 
-    assertEquals(result,
-        Map.of(List.of(1, "x"), List.of(1L), List.of(1, "y"), List.of(1L), List.of(2, "x"), List.of(1L),
+    assertThat(result)
+        .isEqualTo(Map.of(List.of(1, "x"), List.of(1L), List.of(1, "y"), List.of(1L), List.of(2, "x"), List.of(1L),
             List.of(2, "y"), List.of(1L)));
     StatMap<AggregateOperator.StatKey> statMap = getStatMap(operator);
-    assertEquals(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS), 4);
-    assertEquals(statMap.getLong(AggregateOperator.StatKey.EMITTED_ROWS), 4);
+    assertThat(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS)).isEqualTo(4);
+    assertThat(statMap.getLong(AggregateOperator.StatKey.EMITTED_ROWS)).isEqualTo(4);
   }
 
   /// An SV key between two MV keys keeps its row value in every combination.
@@ -174,8 +172,8 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 3);
 
-    assertEquals(result,
-        Map.of(List.of(1, "s", 10L), List.of(1L), List.of(1, "s", 20L), List.of(1L), List.of(2, "s", 10L),
+    assertThat(result)
+        .isEqualTo(Map.of(List.of(1, "s", 10L), List.of(1L), List.of(1, "s", 20L), List.of(1L), List.of(2, "s", 10L),
             List.of(1L), List.of(2, "s", 20L), List.of(1L), List.of(1, "t", 10L), List.of(2L)));
   }
 
@@ -219,8 +217,8 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 1);
 
-    assertEquals(result, Map.of(List.of(x), List.of(3L), List.of(y), List.of(2L)));
-    assertEquals(getStatMap(operator).getLong(AggregateOperator.StatKey.NUM_GROUPS), 2);
+    assertThat(result).isEqualTo(Map.of(List.of(x), List.of(3L), List.of(y), List.of(2L)));
+    assertThat(getStatMap(operator).getLong(AggregateOperator.StatKey.NUM_GROUPS)).isEqualTo(2);
   }
 
   /// A BYTES MV key: `byte[][]` in a row heap block, `ByteArray[]` in a serialized block.
@@ -240,8 +238,9 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 1);
 
-    assertEquals(result, Map.of(List.of(new ByteArray(new byte[]{1})), List.of(2L),
-        List.of(new ByteArray(new byte[]{2})), List.of(1L)));
+    assertThat(result)
+        .isEqualTo(Map.of(List.of(new ByteArray(new byte[]{1})), List.of(2L),
+            List.of(new ByteArray(new byte[]{2})), List.of(1L)));
   }
 
   /// A LEAF MV aggregate under ORDER BY ... LIMIT keeps the top groups by the intermediate result.
@@ -265,16 +264,17 @@ public class MvAggregateOperatorTest {
             AggType.LEAF, false, List.of(new RelFieldCollation(1, RelFieldCollation.Direction.DESCENDING)), 1,
             List.of(0));
     MvAggregateOperator operator = new MvAggregateOperator(OperatorTestUtil.getContext(Map.of()), _input, node);
-    assertEquals(operator.getGroupTrimSize(), 5);
+    assertThat(operator.getGroupTrimSize()).isEqualTo(5);
 
     Map<List<Object>, List<Object>> result = getResult(operator, 1);
 
-    assertEquals(result,
-        Map.of(List.of("g6"), List.of(7L), List.of("g5"), List.of(6L), List.of("g4"), List.of(5L), List.of("g3"),
-            List.of(4L), List.of("g2"), List.of(3L)));
+    assertThat(result)
+        .isEqualTo(
+            Map.of(List.of("g6"), List.of(7L), List.of("g5"), List.of(6L), List.of("g4"), List.of(5L), List.of("g3"),
+                List.of(4L), List.of("g2"), List.of(3L)));
     StatMap<AggregateOperator.StatKey> statMap = getStatMap(operator);
-    assertTrue(statMap.getBoolean(AggregateOperator.StatKey.GROUPS_TRIMMED));
-    assertEquals(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS), 7);
+    assertThat(statMap.getBoolean(AggregateOperator.StatKey.GROUPS_TRIMMED)).isTrue();
+    assertThat(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS)).isEqualTo(7);
   }
 
   /// A block that needs more group ids than one batch holds is aggregated in batches, and a row with more combinations
@@ -296,8 +296,8 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 2);
 
-    assertEquals(result,
-        Map.of(List.of(1, "x"), List.of(11.0, 1L), List.of(1, "y"), List.of(1.0, 1L), List.of(1, "z"),
+    assertThat(result)
+        .isEqualTo(Map.of(List.of(1, "x"), List.of(11.0, 1L), List.of(1, "y"), List.of(1.0, 1L), List.of(1, "z"),
             List.of(1.0, 1L), List.of(2, "x"), List.of(1.0, 1L), List.of(2, "y"), List.of(1.0, 1L), List.of(2, "z"),
             List.of(11.0, 3L)));
   }
@@ -324,9 +324,10 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 2);
 
-    assertEquals(result,
-        Map.of(List.of(1, 10), List.of(1.0, 1L), List.of(1, 20), List.of(1.0, 1L), List.of(1, 30), List.of(1.0, 1L),
-            List.of(2, 10), List.of(1.0, 1L), List.of(2, 20), List.of(1.0, 1L), List.of(2, 30), List.of(11.0, 3L)));
+    assertThat(result)
+        .isEqualTo(
+            Map.of(List.of(1, 10), List.of(1.0, 1L), List.of(1, 20), List.of(1.0, 1L), List.of(1, 30), List.of(1.0, 1L),
+                List.of(2, 10), List.of(1.0, 1L), List.of(2, 20), List.of(1.0, 1L), List.of(2, 30), List.of(11.0, 3L)));
   }
 
   /// More combinations in one row than an int holds fail the query as a resource limit.
@@ -347,8 +348,8 @@ public class MvAggregateOperatorTest {
 
     MseBlock block = operator.nextBlock();
 
-    assertTrue(block.isError(), "Expected an error block, got: " + block);
-    assertEquals(((ErrorMseBlock) block).getMainErrorCode(), QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    assertThat(block.isError()).as("Expected an error block, got: " + block).isTrue();
+    assertThat(((ErrorMseBlock) block).getMainErrorCode()).isEqualTo(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
   }
 
   /// An empty MV key gives no combination, also when it comes after keys whose product does not fit in an int.
@@ -367,7 +368,7 @@ public class MvAggregateOperatorTest {
     MvAggregateOperator operator = getOperator(resultSchema, List.of(getCountStar()), List.of(-1),
         List.of(0, 1, 2, 3), List.of(0, 1, 2, 3));
 
-    assertEquals(getResult(operator, 4), Map.of(List.of(1, 2, 3, 4), List.of(1L)));
+    assertThat(getResult(operator, 4)).isEqualTo(Map.of(List.of(1, 2, 3, 4), List.of(1L)));
   }
 
   /// A filtered aggregation only sees the matched rows, each once per element of its MV key.
@@ -387,7 +388,7 @@ public class MvAggregateOperatorTest {
     expected.put(List.of("a"), List.of(2L, 1L));
     expected.put(List.of("b"), List.of(3L, 3L));
     expected.put(Arrays.asList((Object) null), List.of(1L, 0L));
-    assertEquals(result, expected);
+    assertThat(result).isEqualTo(expected);
   }
 
   /// With only filtered aggregations and empty groups skipped, a group exists only when a matched row forms it.
@@ -402,7 +403,7 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 1);
 
-    assertEquals(result, Map.of(List.of("a"), List.of(1L), List.of("b"), List.of(1L)));
+    assertThat(result).isEqualTo(Map.of(List.of("a"), List.of(1L), List.of("b"), List.of(1L)));
   }
 
   /// Elements past the groups limit are dropped and the stat is set. Without ORDER BY, which groups survive is not
@@ -419,15 +420,13 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 1);
 
-    assertEquals(result.size(), 2, result.toString());
+    assertThat(result).hasSize(2);
     Map<List<Object>, List<Object>> fullCounts =
         Map.of(List.of("a"), List.of(2L), List.of("b"), List.of(1L), List.of("c"), List.of(2L));
-    for (Map.Entry<List<Object>, List<Object>> entry : result.entrySet()) {
-      assertEquals(entry.getValue(), fullCounts.get(entry.getKey()), result.toString());
-    }
+    assertThat(result).allSatisfy((key, counts) -> assertThat(counts).isEqualTo(fullCounts.get(key)));
     StatMap<AggregateOperator.StatKey> statMap = getStatMap(operator);
-    assertTrue(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED));
-    assertEquals(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS), 2);
+    assertThat(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED)).isTrue();
+    assertThat(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS)).isEqualTo(2);
   }
 
   /// The stats are reported with the type and the stat keys of the plain aggregate.
@@ -440,15 +439,16 @@ public class MvAggregateOperatorTest {
         getOperator(resultSchema, List.of(getCountStar()), List.of(-1), List.of(0), List.of(0));
 
     getResult(operator, 1);
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
 
     MultiStageQueryStats.StageStats stageStats = operator.calculateStats().getCurrentStats();
     // The type of the plain aggregate, so that a server that predates the MV aggregate can read the stats
-    assertSame(stageStats.getOperatorType(stageStats.getLastOperatorIndex()), MultiStageOperator.Type.AGGREGATE);
+    assertThat(stageStats.getOperatorType(stageStats.getLastOperatorIndex()))
+        .isSameAs(MultiStageOperator.Type.AGGREGATE);
     StatMap<AggregateOperator.StatKey> statMap = getStatMap(operator);
-    assertEquals(statMap.getLong(AggregateOperator.StatKey.EMITTED_ROWS), 2);
-    assertEquals(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS), 2);
-    assertFalse(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED));
+    assertThat(statMap.getLong(AggregateOperator.StatKey.EMITTED_ROWS)).isEqualTo(2);
+    assertThat(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS)).isEqualTo(2);
+    assertThat(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED)).isFalse();
   }
 
   /// Scalar functions can produce a `List` (for example a `LongArrayList`) or a primitive array.
@@ -465,8 +465,8 @@ public class MvAggregateOperatorTest {
 
     Map<List<Object>, List<Object>> result = getResult(operator, 2);
 
-    assertEquals(result,
-        Map.of(List.of(1L, 0.5), List.of(1L), List.of(2L, 0.5), List.of(2L), List.of(2L, 1.5), List.of(1L)));
+    assertThat(result)
+        .isEqualTo(Map.of(List.of(1L, 0.5), List.of(1L), List.of(2L, 0.5), List.of(2L), List.of(2L, 1.5), List.of(1L)));
   }
 
   @Test
@@ -476,7 +476,7 @@ public class MvAggregateOperatorTest {
     MvAggregateOperator operator =
         getOperator(resultSchema, List.of(getCountStar()), List.of(-1), List.of(0), List.of(0));
 
-    assertTrue(operator.nextBlock().isError(), "Input errors should propagate immediately");
+    assertThat(operator.nextBlock().isError()).as("Input errors should propagate immediately").isTrue();
   }
 
   @Test
@@ -486,7 +486,7 @@ public class MvAggregateOperatorTest {
     MvAggregateOperator operator =
         getOperator(resultSchema, List.of(getCountStar()), List.of(-1), List.of(0), List.of(0));
 
-    assertTrue(operator.nextBlock().isSuccess(), "EOS blocks should propagate");
+    assertThat(operator.nextBlock().isSuccess()).as("EOS blocks should propagate").isTrue();
   }
 
   /// The MV keys only change raw input, so the operator rejects intermediate input.
@@ -496,8 +496,8 @@ public class MvAggregateOperatorTest {
     MvAggregateNode node =
         new MvAggregateNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(), List.of(getCountStar()),
             List.of(-1), List.of(0), AggType.FINAL, false, null, 0, List.of(0));
-    assertThrows(IllegalStateException.class,
-        () -> new MvAggregateOperator(OperatorTestUtil.getContext(Map.of()), _input, node));
+    assertThatThrownBy(() -> new MvAggregateOperator(OperatorTestUtil.getContext(Map.of()), _input, node))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   @Test
@@ -508,7 +508,7 @@ public class MvAggregateOperatorTest {
         getOperator(resultSchema, List.of(getCountStar()), List.of(-1), List.of(0, 1), List.of(1));
 
     Map<String, Plan.ExplainNode.AttributeValue> attributes = operator.getExplainInfo().getAttributes();
-    assertEquals(attributes.get("mvKeys").getStringList().getValuesList(), List.of("1"));
+    assertThat(attributes.get("mvKeys").getStringList().getValuesList()).containsExactly("1");
   }
 
   /// The op chain builder turns an `MvAggregateNode` into an [MvAggregateOperator].
@@ -523,7 +523,7 @@ public class MvAggregateOperatorTest {
 
     MultiStageOperator root = PlanNodeToOpChain.convert(node, OperatorTestUtil.getContext(Map.of())).getRoot();
 
-    assertTrue(root instanceof MvAggregateOperator, "Unexpected operator: " + root);
+    assertThat(root).isInstanceOf(MvAggregateOperator.class);
   }
 
   private void mockInput(boolean serialized, DataSchema schema, Object[]... rows) {
@@ -544,14 +544,14 @@ public class MvAggregateOperatorTest {
   /// Returns the output rows keyed by their group keys.
   private static Map<List<Object>, List<Object>> getResult(MvAggregateOperator operator, int numKeys) {
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isData(), "Expected a data block, got: " + block);
+    assertThat(block.isData()).as("Expected a data block, got: " + block).isTrue();
     Map<List<Object>, List<Object>> result = new HashMap<>();
     for (Object[] row : ((MseBlock.Data) block).asRowHeap().getRows()) {
       List<Object> values = Arrays.asList(row);
       List<Object> previous =
           result.put(new ArrayList<>(values.subList(0, numKeys)), new ArrayList<>(values.subList(numKeys,
               row.length)));
-      assertEquals(previous, null, "Duplicate group: " + values);
+      assertThat(previous).as("Duplicate group: " + values).isNull();
     }
     return result;
   }
@@ -559,7 +559,7 @@ public class MvAggregateOperatorTest {
   private static StatMap<AggregateOperator.StatKey> getStatMap(MvAggregateOperator operator) {
     StatMap<AggregateOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(AggregateOperator.StatKey.class, operator.calculateStats());
-    assertNotNull(statMap);
+    assertThat(statMap).isNotNull();
     return statMap;
   }
 

@@ -23,10 +23,8 @@ import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 /// Verifies identity conversion and numeric coercions at the single-stage to multi-stage boundary.
@@ -45,24 +43,25 @@ public class TypeUtilsTest {
   @Test(dataProvider = "numericValues")
   public void testNumericConversions(Number value) {
     Object converted = TypeUtils.convert(value, ColumnDataType.INT);
-    assertEquals(converted, Integer.valueOf(value.intValue()));
+    assertThat(converted).isEqualTo(value.intValue());
     if (value instanceof Integer) {
-      assertSame(converted, value);
+      assertThat(converted).isSameAs(value);
     }
     converted = TypeUtils.convert(value, ColumnDataType.LONG);
-    assertEquals(converted, Long.valueOf(value.longValue()));
+    assertThat(converted).isEqualTo(value.longValue());
     if (value instanceof Long) {
-      assertSame(converted, value);
+      assertThat(converted).isSameAs(value);
     }
     converted = TypeUtils.convert(value, ColumnDataType.FLOAT);
-    assertEquals(Float.floatToRawIntBits((Float) converted), Float.floatToRawIntBits(value.floatValue()));
+    assertThat(Float.floatToRawIntBits((Float) converted)).isEqualTo(Float.floatToRawIntBits(value.floatValue()));
     if (value instanceof Float) {
-      assertSame(converted, value);
+      assertThat(converted).isSameAs(value);
     }
     converted = TypeUtils.convert(value, ColumnDataType.DOUBLE);
-    assertEquals(Double.doubleToRawLongBits((Double) converted), Double.doubleToRawLongBits(value.doubleValue()));
+    assertThat(Double.doubleToRawLongBits((Double) converted))
+        .isEqualTo(Double.doubleToRawLongBits(value.doubleValue()));
     if (value instanceof Double) {
-      assertSame(converted, value);
+      assertThat(converted).isSameAs(value);
     }
   }
 
@@ -73,36 +72,37 @@ public class TypeUtilsTest {
     Object[] original = row.clone();
     TypeUtils.convertRow(row, new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.DOUBLE, ColumnDataType.FLOAT,
         ColumnDataType.LONG, ColumnDataType.INT, ColumnDataType.DOUBLE});
-    assertSame(row[0], original[0]);
-    assertSame(row[1], original[1]);
-    assertNull(row[2]);
-    assertSame(row[3], original[3]);
-    assertEquals(row[4], Integer.valueOf(9));
-    assertEquals(row[5], Double.valueOf(1024d));
+    assertThat(row[0]).isSameAs(original[0]);
+    assertThat(row[1]).isSameAs(original[1]);
+    assertThat(row[2]).isNull();
+    assertThat(row[3]).isSameAs(original[3]);
+    assertThat(row[4]).isEqualTo(9);
+    assertThat(row[5]).isEqualTo(1024d);
     for (ColumnDataType type : new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.LONG, ColumnDataType.FLOAT,
         ColumnDataType.DOUBLE}) {
-      assertThrows(NullPointerException.class, () -> TypeUtils.convert(null, type));
+      assertThatThrownBy(() -> TypeUtils.convert(null, type))
+          .isInstanceOf(NullPointerException.class);
     }
   }
 
   @Test
   public void testNumericArrayKeepsItsType() {
     int[] intArray = {1, 2};
-    assertSame(TypeUtils.convert(intArray, ColumnDataType.INT_ARRAY), intArray);
+    assertThat(TypeUtils.convert(intArray, ColumnDataType.INT_ARRAY)).isSameAs(intArray);
     double[] doubleArray = {1.5, 2.5};
-    assertSame(TypeUtils.convert(doubleArray, ColumnDataType.DOUBLE_ARRAY), doubleArray);
+    assertThat(TypeUtils.convert(doubleArray, ColumnDataType.DOUBLE_ARRAY)).isSameAs(doubleArray);
   }
 
   /// The single-stage engine can compute another element type than the one the multi-stage planner inferred, for
   /// example a `double[]` from `generateArray(intCol, intCol + 1)`, whose `plus` returns DOUBLE.
   @Test
   public void testNumericArrayConvertsToTheStoredType() {
-    assertEquals(TypeUtils.convert(new double[]{1, 2}, ColumnDataType.INT_ARRAY), new int[]{1, 2});
-    assertEquals(TypeUtils.convert(new double[]{1, 2}, ColumnDataType.LONG_ARRAY), new long[]{1, 2});
-    assertEquals(TypeUtils.convert(new int[]{1, 2}, ColumnDataType.LONG_ARRAY), new long[]{1, 2});
-    assertEquals(TypeUtils.convert(new long[]{1, 2}, ColumnDataType.INT_ARRAY), new int[]{1, 2});
-    assertEquals(TypeUtils.convert(new int[]{1, 2}, ColumnDataType.FLOAT_ARRAY), new float[]{1, 2});
-    assertEquals(TypeUtils.convert(new float[]{1.5f}, ColumnDataType.DOUBLE_ARRAY), new double[]{1.5});
-    assertEquals(TypeUtils.convert(new long[]{1L << 40}, ColumnDataType.DOUBLE_ARRAY), new double[]{1L << 40});
+    assertThat(TypeUtils.convert(new double[]{1, 2}, ColumnDataType.INT_ARRAY)).isEqualTo(new int[]{1, 2});
+    assertThat(TypeUtils.convert(new double[]{1, 2}, ColumnDataType.LONG_ARRAY)).isEqualTo(new long[]{1, 2});
+    assertThat(TypeUtils.convert(new int[]{1, 2}, ColumnDataType.LONG_ARRAY)).isEqualTo(new long[]{1, 2});
+    assertThat(TypeUtils.convert(new long[]{1, 2}, ColumnDataType.INT_ARRAY)).isEqualTo(new int[]{1, 2});
+    assertThat(TypeUtils.convert(new int[]{1, 2}, ColumnDataType.FLOAT_ARRAY)).isEqualTo(new float[]{1, 2});
+    assertThat(TypeUtils.convert(new float[]{1.5f}, ColumnDataType.DOUBLE_ARRAY)).isEqualTo(new double[]{1.5});
+    assertThat(TypeUtils.convert(new long[]{1L << 40}, ColumnDataType.DOUBLE_ARRAY)).isEqualTo(new double[]{1L << 40});
   }
 }

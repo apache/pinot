@@ -33,8 +33,9 @@ import org.apache.pinot.common.proto.Worker;
 import org.apache.pinot.query.runtime.operator.AggregateOperator;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.spi.exception.QueryErrorCode;
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Unit tests for [StreamingQuerySession]. Covers the broker-side accumulator, early completion (returns true
@@ -56,8 +57,8 @@ public class StreamingQuerySessionTest {
       session.recordOpChainComplete(first);
       session.recordOpChainComplete(incomplete);
       StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
-      Assert.assertEquals((int) coverage.getRespondedByStage().get(1), 1);
-      Assert.assertEquals((int) coverage.getMergeFailedByStage().get(1), 1);
+      assertThat(coverage.getRespondedByStage()).containsEntry(1, 1);
+      assertThat(coverage.getMergeFailedByStage()).containsEntry(1, 1);
     }
   }
 
@@ -75,9 +76,9 @@ public class StreamingQuerySessionTest {
     boolean done = session.awaitCompletion(10, TimeUnit.SECONDS);
     long elapsedMs = (System.nanoTime() - start) / 1_000_000;
 
-    Assert.assertTrue(done, "expected early completion");
-    Assert.assertTrue(elapsedMs < 1000, "expected immediate return, took " + elapsedMs + "ms");
-    Assert.assertEquals(session.getOutstandingCount(), 0L);
+    assertThat(done).as("expected early completion").isTrue();
+    assertThat(elapsedMs).as("expected immediate return").isLessThan(1000);
+    assertThat(session.getOutstandingCount()).isEqualTo(0L);
   }
 
   /// Timeout fall-through: awaitCompletion returns false when the timeout fires before all opchains have reported,
@@ -89,12 +90,12 @@ public class StreamingQuerySessionTest {
     session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
     // Only 1 of 3 reports.
     boolean done = session.awaitCompletion(50, TimeUnit.MILLISECONDS);
-    Assert.assertFalse(done, "expected timeout, not early completion");
-    Assert.assertEquals(session.getOutstandingCount(), 2L);
+    assertThat(done).as("expected timeout, not early completion").isFalse();
+    assertThat(session.getOutstandingCount()).isEqualTo(2L);
 
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
-    Assert.assertEquals((int) coverage.getRespondedByStage().getOrDefault(0, 0), 1);
-    Assert.assertEquals((int) coverage.getMergeFailedByStage().getOrDefault(0, 0), 0);
+    assertThat(coverage.getRespondedByStage().getOrDefault(0, 0)).isEqualTo(1);
+    assertThat(coverage.getMergeFailedByStage().getOrDefault(0, 0)).isEqualTo(0);
   }
 
   /// Cross-worker stats sum: two opchains for the same stage merge into one accumulator entry by tree-shape match.
@@ -105,13 +106,13 @@ public class StreamingQuerySessionTest {
     session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 5));
     session.recordOpChainComplete(buildOpChainComplete(0, 1, 1, 7));
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS));
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS)).isTrue();
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
-    Assert.assertEquals((int) coverage.getRespondedByStage().get(0), 2);
+    assertThat(coverage.getRespondedByStage()).containsEntry(0, 2);
     @SuppressWarnings("unchecked")
     StatMap<AggregateOperator.StatKey> merged =
         (StatMap<AggregateOperator.StatKey>) coverage.getStageAccumulator().get(0).getStatMap();
-    Assert.assertEquals(merged.getLong(AggregateOperator.StatKey.EMITTED_ROWS), 12);
+    assertThat(merged.getLong(AggregateOperator.StatKey.EMITTED_ROWS)).isEqualTo(12);
   }
 
   /// Regression for the snapshot data race: [StreamingQuerySession#snapshotCoverage()] must hand back a snapshot
@@ -131,24 +132,27 @@ public class StreamingQuerySessionTest {
     StreamingQuerySession.Coverage snapshot = session.snapshotCoverage();
     StatMap<AggregateOperator.StatKey> snapshotStat =
         (StatMap<AggregateOperator.StatKey>) snapshot.getStageAccumulator().get(0).getStatMap();
-    Assert.assertEquals(snapshotStat.getLong(AggregateOperator.StatKey.EMITTED_ROWS), 5);
+    assertThat(snapshotStat.getLong(AggregateOperator.StatKey.EMITTED_ROWS)).isEqualTo(5);
 
     // A late worker reports another 7 rows for the same stage AFTER the snapshot was taken. With the old shallow copy
     // + no finalize guard this merged into the snapshot's StatMap (5 -> 12).
     session.recordOpChainComplete(buildOpChainComplete(0, 1, 1, 7));
 
     // The already-handed-out snapshot must be untouched...
-    Assert.assertEquals(snapshotStat.getLong(AggregateOperator.StatKey.EMITTED_ROWS), 5,
-        "snapshot StatMap must not be mutated by a post-snapshot report");
+    assertThat(snapshotStat.getLong(AggregateOperator.StatKey.EMITTED_ROWS))
+        .as("snapshot StatMap must not be mutated by a post-snapshot report")
+        .isEqualTo(5);
     // ...and the late report must have been dropped entirely (session finalized), so a fresh snapshot also shows 5
     // and the responded counter did not advance.
     StreamingQuerySession.Coverage after = session.snapshotCoverage();
     StatMap<AggregateOperator.StatKey> afterStat =
         (StatMap<AggregateOperator.StatKey>) after.getStageAccumulator().get(0).getStatMap();
-    Assert.assertEquals(afterStat.getLong(AggregateOperator.StatKey.EMITTED_ROWS), 5,
-        "late report after finalize must be ignored");
-    Assert.assertEquals((int) after.getRespondedByStage().getOrDefault(0, 0), 1,
-        "responded count must not advance after finalize");
+    assertThat(afterStat.getLong(AggregateOperator.StatKey.EMITTED_ROWS))
+        .as("late report after finalize must be ignored")
+        .isEqualTo(5);
+    assertThat(after.getRespondedByStage().getOrDefault(0, 0))
+        .as("responded count must not advance after finalize")
+        .isEqualTo(1);
   }
 
   /// A failed opchain (success=false) records as merge-failed-or-responded depending on whether stats are present,
@@ -168,11 +172,11 @@ public class StreamingQuerySessionTest {
     // Server B reports an error; should fan-out cancel to A and C (and B itself, since fan-out walks all open
     // streams — they're best-effort anyway).
     session.recordOpChainComplete(buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "boom"));
-    Assert.assertEquals(cancelCalls.get(), 3);
+    assertThat(cancelCalls).hasValue(3);
 
     // A second error does not re-fire fan-out (idempotent).
     session.recordOpChainComplete(buildErrorOpChainComplete(0, 2, QueryErrorCode.QUERY_EXECUTION, "boom2"));
-    Assert.assertEquals(cancelCalls.get(), 3);
+    assertThat(cancelCalls).hasValue(3);
   }
 
   /// The session keeps the opchain failure that triggered the fan-out cancel. Later failures, usually the
@@ -182,15 +186,16 @@ public class StreamingQuerySessionTest {
       throws IOException {
     StreamingQuerySession session = new StreamingQuerySession(1L, 3);
     session.recordOpChainComplete(buildOpChainComplete(1, 0, 1, 5));
-    Assert.assertNull(session.getFanOutCause(), "a successful report must not set a cause");
+    assertThat(session.getFanOutCause()).as("a successful report must not set a cause").isNull();
 
     session.recordOpChainComplete(
         buildErrorOpChainComplete(2, 1, QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, "too many groups"));
     session.recordOpChainComplete(
         buildErrorOpChainComplete(1, 2, QueryErrorCode.QUERY_CANCELLATION, "Cancelled on: Server_1"));
 
-    Assert.assertEquals(session.getFanOutCause(), new StreamingQuerySession.OpChainFailure(
-        QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.getId(), "too many groups"));
+    assertThat(session.getFanOutCause())
+        .isEqualTo(new StreamingQuerySession.OpChainFailure(
+            QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.getId(), "too many groups"));
   }
 
   /// A server older than `OpChainComplete.error_code` sends no error code, and the cause keeps 0 for it.
@@ -204,7 +209,7 @@ public class StreamingQuerySessionTest {
         .setErrorMsg("boom")
         .build());
 
-    Assert.assertEquals(session.getFanOutCause(), new StreamingQuerySession.OpChainFailure(0, "boom"));
+    assertThat(session.getFanOutCause()).isEqualTo(new StreamingQuerySession.OpChainFailure(0, "boom"));
   }
 
   /// When a stream error triggers the fan-out cancel, no opchain failure caused it.
@@ -217,7 +222,7 @@ public class StreamingQuerySessionTest {
     session.recordStreamError(dead, new RuntimeException("transport"), 1);
     session.recordOpChainComplete(buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "boom"));
 
-    Assert.assertNull(session.getFanOutCause());
+    assertThat(session.getFanOutCause()).isNull();
   }
 
   /// After the broker has started a cancel itself, a failure can be a side effect of that cancel, so it does not
@@ -229,13 +234,13 @@ public class StreamingQuerySessionTest {
     fannedOut.fanOutCancel();
     fannedOut.recordOpChainComplete(
         buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "Mailbox closed"));
-    Assert.assertNull(fannedOut.getFanOutCause());
+    assertThat(fannedOut.getFanOutCause()).isNull();
 
     StreamingQuerySession userCancelled = new StreamingQuerySession(2L, 1);
     userCancelled.markCancelStarted();
     userCancelled.recordOpChainComplete(
         buildErrorOpChainComplete(0, 1, QueryErrorCode.QUERY_EXECUTION, "Mailbox closed"));
-    Assert.assertNull(userCancelled.getFanOutCause());
+    assertThat(userCancelled.getFanOutCause()).isNull();
   }
 
   /// Stream onError (transport failure) drains the latch and triggers fan-out cancel; the dispatcher's
@@ -255,8 +260,8 @@ public class StreamingQuerySessionTest {
     // 'other' delivered its 1 opchain.
     session.recordOpChainComplete(buildOpChainComplete(0, 0, 1, 1));
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS), "expected completion after dead drained");
-    Assert.assertEquals(cancelCalls.get(), 1, "fan-out cancel should hit only 'other' (dead removed first)");
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS)).as("expected completion after dead drained").isTrue();
+    assertThat(cancelCalls).as("fan-out cancel should hit only 'other' (dead removed first)").hasValue(1);
   }
 
   /// Concurrent opchain reports across many threads: latch drains correctly with no lost updates.
@@ -284,16 +289,16 @@ public class StreamingQuerySessionTest {
       threads.add(t);
     }
     start.countDown();
-    Assert.assertTrue(session.awaitCompletion(5, TimeUnit.SECONDS));
+    assertThat(session.awaitCompletion(5, TimeUnit.SECONDS)).isTrue();
     for (Thread t : threads) {
       t.join();
     }
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
-    Assert.assertEquals((int) coverage.getRespondedByStage().get(0), n);
+    assertThat(coverage.getRespondedByStage()).containsEntry(0, n);
     @SuppressWarnings("unchecked")
     StatMap<AggregateOperator.StatKey> merged =
         (StatMap<AggregateOperator.StatKey>) coverage.getStageAccumulator().get(0).getStatMap();
-    Assert.assertEquals(merged.getLong(AggregateOperator.StatKey.EMITTED_ROWS), n);
+    assertThat(merged.getLong(AggregateOperator.StatKey.EMITTED_ROWS)).isEqualTo(n);
   }
 
   /// An opchain whose stats tree contains an operator type id absent from
@@ -309,15 +314,19 @@ public class StreamingQuerySessionTest {
     // Type id 9999 is not in the registry — decode throws DecodeFailedException.
     session.recordOpChainComplete(buildOpChainCompleteWithTypeId(0, 1, 9999, ByteString.EMPTY));
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
-        "query should complete despite unknown operator type id");
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS))
+        .as("query should complete despite unknown operator type id")
+        .isTrue();
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
-    Assert.assertEquals((int) coverage.getRespondedByStage().getOrDefault(0, 0), 1,
-        "only the successfully decoded opchain should be counted as responded");
-    Assert.assertEquals((int) coverage.getMergeFailedByStage().getOrDefault(0, 0), 1,
-        "the unknown-type opchain should be counted as merge-failed");
-    Assert.assertNotNull(coverage.getStageAccumulator().get(0),
-        "first worker's valid stats should remain in the accumulator");
+    assertThat(coverage.getRespondedByStage().getOrDefault(0, 0))
+        .as("only the successfully decoded opchain should be counted as responded")
+        .isEqualTo(1);
+    assertThat(coverage.getMergeFailedByStage().getOrDefault(0, 0))
+        .as("the unknown-type opchain should be counted as merge-failed")
+        .isEqualTo(1);
+    assertThat(coverage.getStageAccumulator().get(0))
+        .as("first worker's valid stats should remain in the accumulator")
+        .isNotNull();
   }
 
   /// When two workers report the same stage with incompatible tree shapes (different operator types), the second
@@ -343,17 +352,21 @@ public class StreamingQuerySessionTest {
     session.recordOpChainComplete(
         buildOpChainCompleteWithTypeId(0, 1, MultiStageOperator.Type.HASH_JOIN.getId(), emptyStatBytes()));
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
-        "query should complete despite shape mismatch");
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS))
+        .as("query should complete despite shape mismatch")
+        .isTrue();
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
     // The mismatch drops the stage tree, so worker 0's cleanly-merged data is gone too: both workers count as
     // merge-failed and none as responded. responded + mergeFailed = 2 = expected (reconciles).
-    Assert.assertEquals((int) coverage.getRespondedByStage().getOrDefault(0, 0), 0,
-        "no worker counts as responded once the stage tree is dropped");
-    Assert.assertEquals((int) coverage.getMergeFailedByStage().getOrDefault(0, 0), 2,
-        "both the pre-mismatch and the mismatching worker should be counted as merge-failed");
-    Assert.assertNull(coverage.getStageAccumulator().get(0),
-        "the partially-merged stage entry should be discarded from the accumulator after the failed merge");
+    assertThat(coverage.getRespondedByStage().getOrDefault(0, 0))
+        .as("no worker counts as responded once the stage tree is dropped")
+        .isEqualTo(0);
+    assertThat(coverage.getMergeFailedByStage().getOrDefault(0, 0))
+        .as("both the pre-mismatch and the mismatching worker should be counted as merge-failed")
+        .isEqualTo(2);
+    assertThat(coverage.getStageAccumulator().get(0))
+        .as("the partially-merged stage entry should be discarded from the accumulator after the failed merge")
+        .isNull();
   }
 
   /// After a shape mismatch poisons a stage, a later report that decodes cleanly must NOT re-seed the accumulator:
@@ -371,14 +384,17 @@ public class StreamingQuerySessionTest {
     // Worker 2 decodes cleanly, but the stage is poisoned.
     session.recordOpChainComplete(buildOpChainComplete(0, 2, 1, 15));
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS));
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS)).isTrue();
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
-    Assert.assertEquals((int) coverage.getRespondedByStage().getOrDefault(0, 0), 0,
-        "no worker counts as responded for a poisoned stage");
-    Assert.assertEquals((int) coverage.getMergeFailedByStage().getOrDefault(0, 0), 3,
-        "all reports for a poisoned stage count as merge-failed");
-    Assert.assertNull(coverage.getStageAccumulator().get(0),
-        "a poisoned stage must not be re-seeded by a later clean report");
+    assertThat(coverage.getRespondedByStage().getOrDefault(0, 0))
+        .as("no worker counts as responded for a poisoned stage")
+        .isEqualTo(0);
+    assertThat(coverage.getMergeFailedByStage().getOrDefault(0, 0))
+        .as("all reports for a poisoned stage count as merge-failed")
+        .isEqualTo(3);
+    assertThat(coverage.getStageAccumulator().get(0))
+        .as("a poisoned stage must not be re-seeded by a later clean report")
+        .isNull();
   }
 
   /// When a stat-map payload is unreadable (truncated bytes — not enough data for even the count header), the
@@ -396,15 +412,19 @@ public class StreamingQuerySessionTest {
     session.recordOpChainComplete(
         buildOpChainCompleteWithTypeId(0, 1, MultiStageOperator.Type.AGGREGATE.getId(), ByteString.EMPTY));
 
-    Assert.assertTrue(session.awaitCompletion(1, TimeUnit.SECONDS),
-        "query should complete despite corrupted stat bytes");
+    assertThat(session.awaitCompletion(1, TimeUnit.SECONDS))
+        .as("query should complete despite corrupted stat bytes")
+        .isTrue();
     StreamingQuerySession.Coverage coverage = session.snapshotCoverage();
-    Assert.assertEquals((int) coverage.getRespondedByStage().getOrDefault(0, 0), 1,
-        "only the successfully decoded opchain should be counted as responded");
-    Assert.assertEquals((int) coverage.getMergeFailedByStage().getOrDefault(0, 0), 1,
-        "the opchain with corrupted stat bytes should be counted as merge-failed");
-    Assert.assertNotNull(coverage.getStageAccumulator().get(0),
-        "first worker's valid stats should remain in the accumulator");
+    assertThat(coverage.getRespondedByStage().getOrDefault(0, 0))
+        .as("only the successfully decoded opchain should be counted as responded")
+        .isEqualTo(1);
+    assertThat(coverage.getMergeFailedByStage().getOrDefault(0, 0))
+        .as("the opchain with corrupted stat bytes should be counted as merge-failed")
+        .isEqualTo(1);
+    assertThat(coverage.getStageAccumulator().get(0))
+        .as("first worker's valid stats should remain in the accumulator")
+        .isNotNull();
   }
 
   // ---- helpers ----

@@ -39,8 +39,8 @@ import org.apache.pinot.query.testutils.MockDataBlockOperatorFactory;
 import org.apache.pinot.segment.spi.memory.DataBuffer;
 import org.apache.pinot.spi.query.QueryExecutionContext;
 import org.apache.pinot.spi.utils.CommonConstants;
-import org.testng.Assert;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -143,8 +143,9 @@ public class OperatorTestUtil {
   /// Verifies that the last operator stats in the current stage stats is of the given key class and returns it.
   public static <K extends Enum<K> & StatMap.Key> StatMap<K> getStatMap(Class<K> keyClass, MultiStageQueryStats stats) {
     MultiStageQueryStats.StageStats stageStats = stats.getCurrentStats();
-    Assert.assertEquals(stageStats.getLastOperatorStats().getKeyClass(), keyClass,
-        "Key class should be " + keyClass.getName());
+    assertThat(stageStats.getLastOperatorStats().getKeyClass())
+        .as("Key class should be " + keyClass.getName())
+        .isEqualTo(keyClass);
 
     @SuppressWarnings("unchecked")
     StatMap<K> lastOperatorStats = (StatMap<K>) stageStats.getLastOperatorStats();

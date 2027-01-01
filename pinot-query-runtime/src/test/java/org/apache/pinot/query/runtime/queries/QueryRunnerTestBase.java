@@ -78,9 +78,7 @@ import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.SqlNodeAndOptions;
 import org.h2.jdbc.JdbcArray;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public abstract class QueryRunnerTestBase extends QueryTestSet {
@@ -246,10 +244,11 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
   protected void compareRowEquals(ResultTable resultTable, List<Object[]> expectedRows, boolean keepOutputRowsInOrder) {
     List<Object[]> resultRows = resultTable.getRows();
     int numRows = resultRows.size();
-    assertEquals(numRows, expectedRows.size(),
-        String.format("Mismatched number of results.\nExpected Rows:\n%s\nActual Rows:\n%s",
+    assertThat(numRows)
+        .as(String.format("Mismatched number of results.\nExpected Rows:\n%s\nActual Rows:\n%s",
             expectedRows.stream().map(Arrays::toString).collect(Collectors.joining(",\n")),
-            resultRows.stream().map(Arrays::toString).collect(Collectors.joining(",\n"))));
+            resultRows.stream().map(Arrays::toString).collect(Collectors.joining(",\n"))))
+        .isEqualTo(expectedRows.size());
 
     DataSchema dataSchema = resultTable.getDataSchema();
     resultRows.forEach(row -> canonicalizeRow(dataSchema, row));
@@ -261,13 +260,15 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
     for (int i = 0; i < numRows; i++) {
       Object[] resultRow = resultRows.get(i);
       Object[] expectedRow = expectedRows.get(i);
-      assertEquals(resultRow.length, expectedRow.length,
-          String.format("Mismatched row size at row id: %d. Expected Row: %s, Actual Row: %s", i,
-              Arrays.toString(expectedRow), Arrays.toString(resultRow)));
+      assertThat(resultRow)
+          .as(String.format("Mismatched row size at row id: %d. Expected Row: %s, Actual Row: %s", i,
+              Arrays.toString(expectedRow), Arrays.toString(resultRow)))
+          .hasSize(expectedRow.length);
       for (int j = 0; j < resultRow.length; j++) {
-        assertTrue(typeCompatibleFuzzyEquals(dataSchema.getColumnDataType(j), resultRow[j], expectedRow[j]),
-            String.format("Mismatched value at row id: %d, column id: %d. Expected Row: %s, Actual Row: %s", i, j,
-                Arrays.toString(expectedRow), Arrays.toString(resultRow)));
+        assertThat(typeCompatibleFuzzyEquals(dataSchema.getColumnDataType(j), resultRow[j], expectedRow[j]))
+            .as(String.format("Mismatched value at row id: %d, column id: %d. Expected Row: %s, Actual Row: %s", i, j,
+                Arrays.toString(expectedRow), Arrays.toString(resultRow)))
+            .isTrue();
       }
     }
   }
@@ -295,30 +296,25 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
         if (value instanceof String) {
           return new BigDecimal((String) value);
         }
-        assertTrue(value instanceof BigDecimal, "Got unexpected value type: " + value.getClass()
-            + " for BIG_DECIMAL column, expected: String or BigDecimal");
+        assertThat(value).as("BIG_DECIMAL column accepts String or BigDecimal").isInstanceOf(BigDecimal.class);
         return value;
       case BOOLEAN:
-        assertTrue(value instanceof Boolean,
-            "Got unexpected value type: " + value.getClass() + " for BOOLEAN column, expected: Boolean");
+        assertThat(value).as("BOOLEAN column accepts Boolean").isInstanceOf(Boolean.class);
         return value;
       case TIMESTAMP:
         if (value instanceof String) {
           return Timestamp.valueOf((String) value);
         }
-        assertTrue(value instanceof Timestamp,
-            "Got unexpected value type: " + value.getClass() + " for TIMESTAMP column, expected: String or Timestamp");
+        assertThat(value).as("TIMESTAMP column accepts String or Timestamp").isInstanceOf(Timestamp.class);
         return value;
       case STRING:
-        assertTrue(value instanceof String,
-            "Got unexpected value type: " + value.getClass() + " for STRING column, expected: String");
+        assertThat(value).as("STRING column accepts String").isInstanceOf(String.class);
         return value;
       case BYTES:
         if (value instanceof byte[]) {
           return BytesUtils.toHexString((byte[]) value);
         }
-        assertTrue(value instanceof String,
-            "Got unexpected value type: " + value.getClass() + " for BYTES column, expected: String or byte[]");
+        assertThat(value).as("BYTES column accepts String or byte[]").isInstanceOf(String.class);
         return value;
       case UUID:
         return UuidUtils.toUUID(value).toString();
@@ -338,8 +334,7 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
             throw new RuntimeException(e);
           }
         }
-        assertTrue(value instanceof int[],
-            "Got unexpected value type: " + value.getClass() + " for INT_ARRAY column, expected: int[] or JdbcArray");
+        assertThat(value).as("INT_ARRAY column accepts int[] or JdbcArray").isInstanceOf(int[].class);
         return value;
       case STRING_ARRAY:
         if (value instanceof List) {
@@ -357,8 +352,7 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
             throw new RuntimeException(e);
           }
         }
-        assertTrue(value instanceof String[], "Got unexpected value type: " + value.getClass()
-            + " for STRING_ARRAY column, expected: String[], List or JdbcArray");
+        assertThat(value).as("STRING_ARRAY column accepts String[], List or JdbcArray").isInstanceOf(String[].class);
         return value;
       default:
         throw new UnsupportedOperationException("Unsupported ColumnDataType: " + columnDataType);
@@ -487,7 +481,7 @@ public abstract class QueryRunnerTestBase extends QueryTestSet {
 
   protected void setH2Connection()
       throws Exception {
-    assertNull(_h2Connection);
+    assertThat(_h2Connection).isNull();
     Class.forName("org.h2.Driver");
     _h2Connection = DriverManager.getConnection("jdbc:h2:mem:");
   }

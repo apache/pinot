@@ -62,6 +62,8 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -70,11 +72,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+
 
 
 /// A broker dispatching a stage plan to the wrong server after the target's address is handed to another server that
@@ -133,8 +131,8 @@ public class DispatchMisrouteTest {
 
     AsyncResponse<Worker.QueryResponse> response = submit(TARGET_A);
     // B runs the plan meant for A and reports success
-    assertNull(response.getThrowable());
-    assertNotNull(response.getResponse());
+    assertThat(response.getThrowable()).isNull();
+    assertThat(response.getResponse()).isNotNull();
     verify(swap._serverB, timeout(10_000L)).submit(any(), any());
     verify(swap._restartedServerA, never()).submit(any(), any());
   }
@@ -150,26 +148,25 @@ public class DispatchMisrouteTest {
         BrokerMetrics.get().getMeteredValue(BrokerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED_BY_PEER).count();
 
     AsyncResponse<Worker.QueryResponse> response = submit(TARGET_A);
-    assertNull(response.getResponse());
-    assertEquals(Status.fromThrowable(response.getThrowable()).getCode(), Status.Code.FAILED_PRECONDITION);
+    assertThat(response.getResponse()).isNull();
+    assertThat(Status.fromThrowable(response.getThrowable()).getCode()).isEqualTo(Status.Code.FAILED_PRECONDITION);
     String misroutedTo = ReceiverIdentity.getMisroutedTo(response.getThrowable());
-    assertNotNull(misroutedTo);
-    assertTrue(misroutedTo.contains(SERVER_B_ID), misroutedTo);
+    assertThat(misroutedTo).contains(SERVER_B_ID);
     verify(swap._serverB, never()).submit(any(), any());
-    assertEquals(ServerMetrics.get().getMeteredValue(ServerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED).count(),
-        rejectedBefore + 1);
-    assertEquals(
-        BrokerMetrics.get().getMeteredValue(BrokerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED_BY_PEER).count(),
-        rejectedByPeerBefore + 1);
+    assertThat(ServerMetrics.get().getMeteredValue(ServerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED).count())
+        .isEqualTo(rejectedBefore + 1);
+    assertThat(BrokerMetrics.get().getMeteredValue(BrokerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED_BY_PEER).count())
+        .isEqualTo(rejectedByPeerBefore + 1);
 
     // The dispatcher fails the query with a clear error, and does not blame the server
-    QueryException e = expectThrows(QueryException.class, () -> processResults(response));
-    assertEquals(e.getErrorCode(), QueryErrorCode.SERVER_NOT_RESPONDING);
-    assertTrue(e.getMessage().contains(SERVER_B_ID) && e.getMessage().contains("stale"), e.getMessage());
+    assertThatThrownBy(() -> processResults(response))
+        .isInstanceOfSatisfying(QueryException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(QueryErrorCode.SERVER_NOT_RESPONDING))
+        .hasMessageContainingAll(SERVER_B_ID, "stale");
     verify(_failureDetector, never()).markServerUnhealthy(anyString(), anyString());
 
     // The channel resolved the hostname again: the next plan reaches A
-    assertNull(submit(TARGET_A).getThrowable());
+    assertThat(submit(TARGET_A).getThrowable()).isNull();
     verify(swap._restartedServerA, timeout(10_000L)).submit(any(), any());
     verify(swap._serverB, never()).submit(any(), any());
   }
@@ -181,13 +178,13 @@ public class DispatchMisrouteTest {
     Swap swap = swapAddresses(true);
 
     Throwable t = sendRequest(requestKind);
-    assertTrue(ReceiverIdentity.isMisrouted(t), String.valueOf(t));
+    assertThat(ReceiverIdentity.isMisrouted(t)).as(String.valueOf(t)).isTrue();
     verify(swap._serverB, never()).cancel(any(), any());
     verify(swap._serverB, never()).explain(any(), any());
     verify(swap._serverB, never()).submitWithStream(any());
 
     // The channel resolved the hostname again: the next plan reaches A
-    assertNull(submit(TARGET_A).getThrowable());
+    assertThat(submit(TARGET_A).getThrowable()).isNull();
     verify(swap._restartedServerA, timeout(10_000L)).submit(any(), any());
   }
 
@@ -208,7 +205,7 @@ public class DispatchMisrouteTest {
     CompletableFuture<AsyncResponse<Worker.QueryResponse>> future = new CompletableFuture<>();
     PinotQueryWorkerGrpc.newStub(channel).withDeadline(Deadline.after(10, TimeUnit.SECONDS))
         .submit(request(), new LastValueDispatchObserver<>(TARGET_A, future::complete));
-    assertNull(future.get(10, TimeUnit.SECONDS).getThrowable());
+    assertThat(future.get(10, TimeUnit.SECONDS).getThrowable()).isNull();
     verify(serverA).submit(any(), any());
   }
 
@@ -220,7 +217,7 @@ public class DispatchMisrouteTest {
     QueryServer serverA = startQueryServer(SERVER_A_ID, portA, rejectMisrouted);
     _addressX = new TcpRelay(portA);
     _dns.map(SERVER_A, _addressX.getPort());
-    assertNull(submit(TARGET_A).getThrowable());
+    assertThat(submit(TARGET_A).getThrowable()).isNull();
     verify(serverA, times(1)).submit(any(), any());
 
     // A's pod goes away; gRPC resolves A's hostname right then, while DNS still returns X

@@ -40,14 +40,11 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotSame;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.expectThrows;
+
 
 
 /// Tests lazy, per-operand caching. Fixtures live in a function package for registry discovery; invocation counters
@@ -81,50 +78,50 @@ public class FunctionOperandTest {
   @Test(dataProvider = "cacheableFunctions")
   public void testLazyCaching(String name, List<RexExpression> arguments, int expected) {
     FunctionOperand operand = operand(name, ColumnDataType.LONG, arguments);
-    assertEquals(INVOCATIONS.get()[0], 0, "Construction must not evaluate the function");
+    assertThat(INVOCATIONS.get()[0]).as("Construction must not evaluate the function").isEqualTo(0);
     for (int i = 0; i < 3; i++) {
-      assertEquals(operand.apply(List.of(i)), (long) expected, "Cache the converted result");
+      assertThat(operand.apply(List.of(i))).as("Cache the converted result").isEqualTo((long) expected);
     }
-    assertEquals(INVOCATIONS.get()[0], 1);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(1);
   }
 
   @Test
   public void testImmutableNonFoldableMetadata() {
     FunctionInfo info = FunctionRegistry.lookupFunctionInfo("operandcachenonfoldable", 1);
-    assertFalse(info.isDeterministic());
-    assertEquals(info.getVolatility(), FunctionVolatility.IMMUTABLE);
+    assertThat(info.isDeterministic()).isFalse();
+    assertThat(info.getVolatility()).isEqualTo(FunctionVolatility.IMMUTABLE);
   }
 
   @Test
   public void testNullResultIsCached() {
     FunctionOperand operand = operand("operandCacheIdentity", ColumnDataType.INT,
         List.of(new RexExpression.Literal(ColumnDataType.INT, null)));
-    assertNull(operand.apply(List.of(1)));
-    assertNull(operand.apply(List.of(2)));
-    assertEquals(INVOCATIONS.get()[0], 1, "A computed null must not mean uninitialized");
+    assertThat(operand.apply(List.of(1))).isNull();
+    assertThat(operand.apply(List.of(2))).isNull();
+    assertThat(INVOCATIONS.get()[0]).as("A computed null must not mean uninitialized").isEqualTo(1);
   }
 
   @Test
   public void testStableCacheIsolation() {
     FunctionOperand first = operand("operandCacheStable", ColumnDataType.INT, List.of(literal(7)));
     FunctionOperand second = operand("operandCacheStable", ColumnDataType.INT, List.of(literal(7)));
-    assertEquals(INVOCATIONS.get()[0], 0);
-    assertEquals(first.apply(List.of(1)), 7);
-    assertEquals(first.apply(List.of(2)), 7);
-    assertEquals(INVOCATIONS.get()[0], 1);
-    assertEquals(second.apply(List.of(3)), 7);
-    assertEquals(second.apply(List.of(4)), 7);
-    assertEquals(INVOCATIONS.get()[0], 2, "Each operand must evaluate its own STABLE result");
-    assertEquals(first.apply(List.of(5)), 7);
-    assertEquals(INVOCATIONS.get()[0], 2);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(0);
+    assertThat(first.apply(List.of(1))).isEqualTo(7);
+    assertThat(first.apply(List.of(2))).isEqualTo(7);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(1);
+    assertThat(second.apply(List.of(3))).isEqualTo(7);
+    assertThat(second.apply(List.of(4))).isEqualTo(7);
+    assertThat(INVOCATIONS.get()[0]).as("Each operand must evaluate its own STABLE result").isEqualTo(2);
+    assertThat(first.apply(List.of(5))).isEqualTo(7);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(2);
   }
 
   @Test
   public void testVolatileFunctionIsNotCached() {
     FunctionOperand operand = operand("operandCacheVolatile", ColumnDataType.INT, List.of());
-    assertEquals(operand.apply(List.of(1)), 1);
-    assertEquals(operand.apply(List.of(2)), 2);
-    assertEquals(INVOCATIONS.get()[0], 2);
+    assertThat(operand.apply(List.of(1))).isEqualTo(1);
+    assertThat(operand.apply(List.of(2))).isEqualTo(2);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(2);
   }
 
   @DataProvider
@@ -135,38 +132,40 @@ public class FunctionOperandTest {
   @Test(dataProvider = "rowDependentFunctions")
   public void testColumnArgumentIsNotCached(String name) {
     FunctionOperand operand = operand(name, ColumnDataType.INT, List.of(new RexExpression.InputRef(0)));
-    assertEquals(operand.apply(List.of(3)), 3);
-    assertEquals(operand.apply(List.of(4)), 4);
-    assertEquals(INVOCATIONS.get()[0], 2);
+    assertThat(operand.apply(List.of(3))).isEqualTo(3);
+    assertThat(operand.apply(List.of(4))).isEqualTo(4);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(2);
   }
 
   @Test
   public void testNestedFunctionIsNotTreatedAsLiteral() {
     RexExpression child = new RexExpression.FunctionCall(ColumnDataType.INT, "operandCacheVolatile", List.of());
     FunctionOperand operand = operand("operandCacheIdentity", ColumnDataType.INT, List.of(child));
-    assertEquals(operand.apply(List.of()), 1);
-    assertEquals(operand.apply(List.of()), 3);
-    assertEquals(INVOCATIONS.get()[0], 4);
+    assertThat(operand.apply(List.of())).isEqualTo(1);
+    assertThat(operand.apply(List.of())).isEqualTo(3);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(4);
   }
 
   @Test
   public void testArgumentConversion() {
     FunctionOperand operand = operand("operandCacheIdentity", ColumnDataType.INT,
         List.of(new RexExpression.Literal(ColumnDataType.LONG, 7L)));
-    assertEquals(operand.apply(List.of()), 7);
-    assertEquals(operand.apply(List.of()), 7);
-    assertEquals(INVOCATIONS.get()[0], 1);
+    assertThat(operand.apply(List.of())).isEqualTo(7);
+    assertThat(operand.apply(List.of())).isEqualTo(7);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(1);
   }
 
   @Test
   public void testFailureRemainsLazyAndIsNotCached() {
     FunctionOperand operand = operand("operandCacheIdentity", ColumnDataType.INT, List.of(literal(-1)));
-    assertEquals(INVOCATIONS.get()[0], 0);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(0);
     for (int i = 0; i < 2; i++) {
-      QueryException error = expectThrows(QueryException.class, () -> operand.apply(List.of()));
-      assertEquals(error.getCause().getMessage(), "negative value: -1");
+      assertThatThrownBy(() -> operand.apply(List.of()))
+          .isInstanceOf(QueryException.class)
+          .cause()
+          .hasMessage("negative value: -1");
     }
-    assertEquals(INVOCATIONS.get()[0], 2);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(2);
   }
 
   @Test
@@ -175,12 +174,12 @@ public class FunctionOperandTest {
     FunctionOperand second = operand("operandCacheArray", ColumnDataType.INT_ARRAY, List.of(literal(8)));
     Object firstResult = first.apply(List.of());
     Object secondResult = second.apply(List.of());
-    assertEquals((int[]) firstResult, new int[]{7});
-    assertEquals((int[]) secondResult, new int[]{8});
-    assertNotSame(firstResult, secondResult);
-    assertSame(first.apply(List.of()), firstResult);
-    assertSame(second.apply(List.of()), secondResult);
-    assertEquals(INVOCATIONS.get()[0], 2);
+    assertThat((int[]) firstResult).isEqualTo(new int[]{7});
+    assertThat((int[]) secondResult).isEqualTo(new int[]{8});
+    assertThat(firstResult).isNotSameAs(secondResult);
+    assertThat(first.apply(List.of())).isSameAs(firstResult);
+    assertThat(second.apply(List.of())).isSameAs(secondResult);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(2);
   }
 
   @Test
@@ -194,17 +193,17 @@ public class FunctionOperandTest {
         new RexExpression.FunctionCall(ColumnDataType.INT_ARRAY, "operandCacheArray", List.of(literal(7))));
     TransformOperator operator = new TransformOperator(OperatorTestUtil.getTracingContext(), input, INPUT_SCHEMA,
         new ProjectNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(), projects));
-    assertEquals(INVOCATIONS.get()[0], 0);
-    assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().size(), 0);
-    assertEquals(INVOCATIONS.get()[0], 0, "Empty input must not evaluate the function");
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(0);
+    assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows()).isEmpty();
+    assertThat(INVOCATIONS.get()[0]).as("Empty input must not evaluate the function").isEqualTo(0);
     List<Object[]> first = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
     List<Object[]> second = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(first.size(), 2);
-    assertEquals(second.size(), 1);
-    assertEquals((int[]) first.get(0)[0], new int[]{7});
-    assertSame(first.get(1)[0], first.get(0)[0]);
-    assertSame(second.get(0)[0], first.get(0)[0]);
-    assertEquals(INVOCATIONS.get()[0], 1);
+    assertThat(first).hasSize(2);
+    assertThat(second).hasSize(1);
+    assertThat((int[]) first.get(0)[0]).isEqualTo(new int[]{7});
+    assertThat(first.get(1)[0]).isSameAs(first.get(0)[0]);
+    assertThat(second.get(0)[0]).isSameAs(first.get(0)[0]);
+    assertThat(INVOCATIONS.get()[0]).isEqualTo(1);
   }
 
   private static RexExpression literal(int value) {

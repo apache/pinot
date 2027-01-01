@@ -29,7 +29,7 @@ import org.apache.pinot.tsdb.spi.series.TimeSeries;
 import org.apache.pinot.tsdb.spi.series.TimeSeriesBlock;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.*;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class TimeSeriesBlockSerdeTest {
@@ -54,7 +54,7 @@ public class TimeSeriesBlockSerdeTest {
           Map.of());
       String serializedBlockString2 = TimeSeriesBlockSerde.serializeTimeSeriesBlock(block2).toStringUtf8();
       // Serialized blocks in both cases should be the same since serialization is deterministic.
-      assertEquals(serializedBlockString1, serializedBlockString2);
+      assertThat(serializedBlockString1).isEqualTo(serializedBlockString2);
       // Compare block1 and block2
       compareBlocks(block1, block2);
     }
@@ -70,7 +70,7 @@ public class TimeSeriesBlockSerdeTest {
     for (double[] input : inputs) {
       byte[][] encodedBytes = TimeSeriesBlockSerde.toBytesArray(input);
       double[] decodedValues = TimeSeriesBlockSerde.fromBytesArray(encodedBytes);
-      assertEquals(decodedValues, input);
+      assertThat(decodedValues).isEqualTo(input);
     }
   }
 
@@ -82,17 +82,20 @@ public class TimeSeriesBlockSerdeTest {
     };
     String[] encodedValues = TimeSeriesBlockSerde.encodeAsHex(input);
     byte[][] decodedValues = TimeSeriesBlockSerde.decodeFromHex(encodedValues);
-    assertEquals(decodedValues, input);
+    assertThat(decodedValues).isEqualTo(input);
   }
 
   /// Compares time series blocks in a way which makes it easy to debug test failures when/if they happen in CI.
   private static void compareBlocks(TimeSeriesBlock block1, TimeSeriesBlock block2) {
-    assertEquals(block1.getTimeBuckets(), block2.getTimeBuckets(), "Time buckets are different across blocks");
-    assertEquals(block1.getSeriesMap().size(), block2.getSeriesMap().size(), String.format(
-        "Different number of series in blocks: %s and %s", block1.getSeriesMap().size(), block2.getSeriesMap().size()));
-    assertEquals(block1.getSeriesMap().keySet(), block2.getSeriesMap().keySet(),
-        String.format("Series blocks have different keys: %s vs %s",
-            block1.getSeriesMap().keySet(), block2.getSeriesMap().keySet()));
+    assertThat(block1.getTimeBuckets())
+        .as("Time buckets are different across blocks")
+        .isEqualTo(block2.getTimeBuckets());
+    assertThat(block1.getSeriesMap())
+        .as("Different number of series in blocks")
+        .hasSize(block2.getSeriesMap().size());
+    assertThat(block1.getSeriesMap().keySet())
+        .as("Series blocks have different keys")
+        .isEqualTo(block2.getSeriesMap().keySet());
     for (long seriesHash : block1.getSeriesMap().keySet()) {
       List<TimeSeries> seriesList1 = block1.getSeriesMap().get(seriesHash);
       List<TimeSeries> seriesList2 = block2.getSeriesMap().get(seriesHash);
@@ -101,13 +104,14 @@ public class TimeSeriesBlockSerdeTest {
   }
 
   private static void compareTimeSeries(List<TimeSeries> series1, List<TimeSeries> series2) {
-    assertEquals(series1.size(), series2.size(),
-        String.format("Different count of series with the same id: %s vs %s", series1.size(), series2.size()));
+    assertThat(series1)
+        .as("Different count of series with the same id")
+        .hasSize(series2.size());
     for (int index = 0; index < series1.size(); index++) {
       TimeSeries seriesOne = series1.get(index);
       TimeSeries seriesTwo = series2.get(index);
-      assertEquals(seriesOne.getTagNames(), seriesTwo.getTagNames());
-      assertEquals(seriesOne.getValues(), seriesTwo .getValues());
+      assertThat(seriesOne.getTagNames()).isEqualTo(seriesTwo.getTagNames());
+      assertThat(seriesOne.getValues()).isEqualTo(seriesTwo.getValues());
     }
   }
 

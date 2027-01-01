@@ -30,10 +30,11 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
-import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class SingletonExchangeTest {
@@ -73,7 +74,7 @@ public class SingletonExchangeTest {
     ArgumentCaptor<MseBlock.Data> captor = ArgumentCaptor.forClass(MseBlock.Data.class);
     // Then:
     Mockito.verify(_mailbox1, Mockito.times(1)).send(captor.capture());
-    Assert.assertEquals(captor.getValue(), _block);
+    assertThat(captor.getValue()).isEqualTo(_block);
   }
 
   @Test(expectedExceptions = IllegalArgumentException.class)

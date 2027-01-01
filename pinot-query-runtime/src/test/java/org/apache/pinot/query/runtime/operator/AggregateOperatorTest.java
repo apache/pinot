@@ -53,14 +53,11 @@ import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.BOOLEAN;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.DOUBLE;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.INT;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.STRING;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertEqualsNoOrder;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
 
 
 public class AggregateOperatorTest {
@@ -97,7 +94,7 @@ public class AggregateOperatorTest {
 
     // Then:
     verify(_input, times(1)).nextBlock();
-    assertTrue(block.isError(), "Input errors should propagate immediately");
+    assertThat(block.isError()).as("Input errors should propagate immediately").isTrue();
   }
 
   @Test
@@ -115,7 +112,7 @@ public class AggregateOperatorTest {
 
     // Then:
     verify(_input, times(1)).nextBlock();
-    assertTrue(block.isEos(), "EOS blocks should propagate");
+    assertThat(block.isEos()).as("EOS blocks should propagate").isTrue();
   }
 
   @Test
@@ -134,10 +131,10 @@ public class AggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, 1.0},
-        "Expected two columns (group by key, agg value), agg value is final result");
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(resultRows)
+        .as("Expected two columns (group by key, agg value), agg value is final result")
+        .containsExactly(new Object[]{2, 1.0});
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -158,14 +155,15 @@ public class AggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, 6.0},
-        "Expected two columns (group by key, agg value), agg value is final result");
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(resultRows)
+        .as("Expected two columns (group by key, agg value), agg value is final result")
+        .containsExactly(new Object[]{2, 6.0});
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
     MultiStageQueryStats stats = operator.calculateStats();
     StatMap<AggregateOperator.StatKey> statMap = OperatorTestUtil.getStatMap(AggregateOperator.StatKey.class, stats);
-    assertEquals(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS), 1,
-        "Num groups should equal the number of distinct group keys");
+    assertThat(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS))
+        .as("Num groups should equal the number of distinct group keys")
+        .isEqualTo(1);
   }
 
   @Test
@@ -189,10 +187,10 @@ public class AggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, 6.0, 5.0},
-        "Expected three columns (group by key, agg value, agg value with filter), agg value is final result");
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(resultRows)
+        .as("Expected three columns (group by key, agg value, agg value with filter), agg value is final result")
+        .containsExactly(new Object[]{2, 6.0, 5.0});
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -217,10 +215,10 @@ public class AggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{2, 6.0, 5.0},
-        "Expected three columns (group by key, agg value, agg value with filter), agg value is final result");
-    assertTrue(operator.nextBlock().isSuccess(), "Second block is EOS (done processing)");
+    assertThat(resultRows)
+        .as("Expected three columns (group by key, agg value, agg value with filter), agg value is final result")
+        .containsExactly(new Object[]{2, 6.0, 5.0});
+    assertThat(operator.nextBlock().isSuccess()).as("Second block is EOS (done processing)").isTrue();
   }
 
   @Test
@@ -235,15 +233,8 @@ public class AggregateOperatorTest {
     AggregateOperator operator = getOperator(resultSchema, aggCalls, filterArgs, groupKeys);
 
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    if (resultRows.get(0)[0].equals("Aa")) {
-      assertEquals(resultRows.get(0), new Object[]{"Aa", 1.0});
-      assertEquals(resultRows.get(1), new Object[]{"BB", 5.0});
-    } else {
-      assertEquals(resultRows.get(0), new Object[]{"BB", 5.0});
-      assertEquals(resultRows.get(1), new Object[]{"Aa", 1.0});
-    }
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(resultRows).containsExactlyInAnyOrder(new Object[]{"Aa", 1.0}, new Object[]{"BB", 5.0});
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test(expectedExceptions = IllegalStateException.class, expectedExceptionsMessageRegExp = ".*AVERAGE.*")
@@ -278,10 +269,10 @@ public class AggregateOperatorTest {
     MseBlock block = operator.nextBlock();
 
     // Then:
-    assertTrue(block.isError(), "expected ERROR block from invalid computation");
-    assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN)
-            .contains("cannot be cast to class"),
-        "expected it to fail with class cast exception");
+    assertThat(block.isError()).as("expected ERROR block from invalid computation").isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN))
+        .as("expected it to fail with class cast exception")
+        .contains("cannot be cast to class");
   }
 
   @Test
@@ -312,38 +303,43 @@ public class AggregateOperatorTest {
 
     // Then:
     verify(_input).earlyTerminate();
-    assertEquals(((MseBlock.Data) block1).getNumRows(), 1,
-        "when group limit reach it should only return that many groups");
-    assertTrue(block2.isEos(), "Second block is EOS (done processing)");
+    assertThat(((MseBlock.Data) block1).getNumRows())
+        .as("when group limit reach it should only return that many groups")
+        .isEqualTo(1);
+    assertThat(block2.isEos()).as("Second block is EOS (done processing)").isTrue();
 
     MultiStageQueryStats stats = operator.calculateStats();
     StatMap<AggregateOperator.StatKey> statMap = OperatorTestUtil.getStatMap(AggregateOperator.StatKey.class, stats);
-    assertTrue(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED),
-        "num groups limit should be reached");
-    assertTrue(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_WARNING_LIMIT_REACHED),
-        "num groups warning limit should be reached");
-    assertEquals(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS), 1,
-        "Num groups should equal the limit since only one group was accepted");
+    assertThat(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED))
+        .as("num groups limit should be reached")
+        .isTrue();
+    assertThat(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_WARNING_LIMIT_REACHED))
+        .as("num groups warning limit should be reached")
+        .isTrue();
+    assertThat(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS))
+        .as("Num groups should equal the limit since only one group was accepted")
+        .isEqualTo(1);
   }
 
   @Test
   public void testDefaultGroupTrimSize() {
     OpChainExecutionContext context = OperatorTestUtil.getTracingContext();
 
-    assertEquals(getAggregateOperator(context, null, 0, null).getGroupTrimSize(), Integer.MAX_VALUE);
-    assertEquals(getAggregateOperator(context, null, 10, null).getGroupTrimSize(), 10);
+    assertThat(getAggregateOperator(context, null, 0, null).getGroupTrimSize()).isEqualTo(Integer.MAX_VALUE);
+    assertThat(getAggregateOperator(context, null, 10, null).getGroupTrimSize()).isEqualTo(10);
 
     List<RelFieldCollation> collations = List.of(new RelFieldCollation(1));
-    assertEquals(getAggregateOperator(context, null, 0, collations).getGroupTrimSize(), Integer.MAX_VALUE);
-    assertEquals(getAggregateOperator(context, null, 10, collations).getGroupTrimSize(),
-        Server.DEFAULT_MSE_MIN_GROUP_TRIM_SIZE);
+    assertThat(getAggregateOperator(context, null, 0, collations).getGroupTrimSize()).isEqualTo(Integer.MAX_VALUE);
+    assertThat(getAggregateOperator(context, null, 10, collations).getGroupTrimSize())
+        .isEqualTo(Server.DEFAULT_MSE_MIN_GROUP_TRIM_SIZE);
   }
 
   @Test
   public void testGroupTrimSizeDependsOnContextValue() {
     OpChainExecutionContext context =
         OperatorTestUtil.getContext(Map.of(QueryOptionKey.MSE_MIN_GROUP_TRIM_SIZE, "100"));
-    assertEquals(getAggregateOperator(context, null, 5, List.of(new RelFieldCollation(1))).getGroupTrimSize(), 100);
+    assertThat(getAggregateOperator(context, null, 5, List.of(new RelFieldCollation(1))).getGroupTrimSize())
+        .isEqualTo(100);
   }
 
   @Test
@@ -352,7 +348,8 @@ public class AggregateOperatorTest {
         Map.of(PinotHintOptions.AggregateOptions.MSE_MIN_GROUP_TRIM_SIZE, "30")));
     OpChainExecutionContext context =
         OperatorTestUtil.getContext(Map.of(QueryOptionKey.MSE_MIN_GROUP_TRIM_SIZE, "100"));
-    assertEquals(getAggregateOperator(context, nodeHint, 5, List.of(new RelFieldCollation(1))).getGroupTrimSize(), 30);
+    assertThat(getAggregateOperator(context, nodeHint, 5, List.of(new RelFieldCollation(1))).getGroupTrimSize())
+        .isEqualTo(30);
   }
 
   @DataProvider
@@ -408,22 +405,23 @@ public class AggregateOperatorTest {
           new AggregateNode(-1, intermediateSchema, PlanNode.NodeHint.EMPTY, List.of(), aggCalls, List.of(-1),
               List.of(0), AggType.LEAF, leafReturnFinalResult, collations, 1));
       partials.addBlock(leaf.nextBlock());
-      assertTrue(leaf.nextBlock().isSuccess());
+      assertThat(leaf.nextBlock().isSuccess()).isTrue();
     }
     AggregateOperator result = new AggregateOperator(context, partials.buildWithEos(),
         new AggregateNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(), aggCalls, List.of(-1), List.of(0),
             AggType.FINAL, leafReturnFinalResult, null, 0));
 
     List<Object[]> rows = ((MseBlock.Data) result.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), minGroupTrimSize == 1 ? 5 : 6);
+    assertThat(rows).hasSize(minGroupTrimSize == 1 ? 5 : 6);
     Map<Integer, Long> counts = new HashMap<>();
     for (Object[] row : rows) {
       counts.put((Integer) row[0], ((Number) row[1]).longValue());
     }
-    assertEquals(counts, minGroupTrimSize == 1
-        ? Map.of(2, 4L, 3, 6L, 4, 8L, 5, 10L, 6, 12L)
-        : Map.of(1, 2L, 2, 4L, 3, 6L, 4, 8L, 5, 10L, 6, 12L));
-    assertTrue(result.nextBlock().isSuccess());
+    assertThat(counts)
+        .isEqualTo(minGroupTrimSize == 1
+            ? Map.of(2, 4L, 3, 6L, 4, 8L, 5, 10L, 6, 12L)
+            : Map.of(1, 2L, 2, 4L, 3, 6L, 4, 8L, 5, 10L, 6, 12L));
+    assertThat(result.nextBlock().isSuccess()).isTrue();
   }
 
   /// Each leaf returns the final results over its own partition of values, and the final stage merges them.
@@ -448,19 +446,17 @@ public class AggregateOperatorTest {
               AggType.LEAF, true, null, 0));
       MseBlock leafBlock = leaf.nextBlock();
       List<Object[]> leafRows = ((MseBlock.Data) leafBlock).asRowHeap().getRows();
-      assertEquals(leafRows.size(), 1);
-      assertEquals(leafRows.get(0), new Object[]{5, 10.0});
+      assertThat(leafRows).containsExactly(new Object[]{5, 10.0});
       partials.addBlock(leafBlock);
-      assertTrue(leaf.nextBlock().isSuccess());
+      assertThat(leaf.nextBlock().isSuccess()).isTrue();
     }
     AggregateOperator result = new AggregateOperator(context, partials.buildWithEos(),
         new AggregateNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(), aggCalls, List.of(-1, -1), List.of(),
             AggType.FINAL, true, null, 0));
 
     List<Object[]> rows = ((MseBlock.Data) result.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
-    assertEquals(rows.get(0), new Object[]{10, 20.0});
-    assertTrue(result.nextBlock().isSuccess());
+    assertThat(rows).containsExactly(new Object[]{10, 20.0});
+    assertThat(result.nextBlock().isSuccess()).isTrue();
   }
 
   /// Without any input row, the final stage returns the results of the empty input.
@@ -477,9 +473,8 @@ public class AggregateOperatorTest {
             AggType.FINAL, true, null, 0));
 
     List<Object[]> rows = ((MseBlock.Data) result.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
-    assertEquals(rows.get(0), new Object[]{0, null});
-    assertTrue(result.nextBlock().isSuccess());
+    assertThat(rows).containsExactly(new Object[]{0, null});
+    assertThat(result.nextBlock().isSuccess()).isTrue();
   }
 
   /// When `leafReturnFinalResult` is true and a leaf sends `null` for a group (e.g., an older server running
@@ -497,9 +492,8 @@ public class AggregateOperatorTest {
             AggType.FINAL, true, null, 0));
 
     List<Object[]> rows = ((MseBlock.Data) result.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
-    assertEquals(rows.get(0), new Object[]{1, 0.0});
-    assertTrue(result.nextBlock().isSuccess());
+    assertThat(rows).containsExactly(new Object[]{1, 0.0});
+    assertThat(result.nextBlock().isSuccess()).isTrue();
   }
 
   @DataProvider
@@ -538,16 +532,15 @@ public class AggregateOperatorTest {
               AggType.LEAF, true, null, 0));
       MseBlock.Data leafBlock = (MseBlock.Data) leaf.nextBlock();
       leafResults.addBlock(step == 1 ? leafBlock : leafBlock.asSerialized());
-      assertTrue(leaf.nextBlock().isSuccess());
+      assertThat(leaf.nextBlock().isSuccess()).isTrue();
     }
     AggregateOperator result = new AggregateOperator(context, leafResults.buildWithEos(),
         new AggregateNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(), aggCalls, List.of(-1), groupKeys,
             AggType.FINAL, true, null, 0));
 
     List<Object[]> rows = ((MseBlock.Data) result.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
-    assertEquals(rows.get(0), groupBy ? new Object[]{1, new int[]{1}} : new Object[]{new int[]{1}});
-    assertTrue(result.nextBlock().isSuccess());
+    assertThat(rows).containsExactly(groupBy ? new Object[]{1, new int[]{1}} : new Object[]{new int[]{1}});
+    assertThat(result.nextBlock().isSuccess()).isTrue();
   }
 
   @DataProvider
@@ -574,15 +567,15 @@ public class AggregateOperatorTest {
         new AggregateNode(-1, resultSchema, PlanNode.NodeHint.EMPTY, List.of(), aggCalls, List.of(-1), groupKeys,
             AggType.DIRECT, false, null, 0));
 
-    assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().size(), 1);
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows()).hasSize(1);
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
     StatMap<AggregateOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(AggregateOperator.StatKey.class, operator.calculateStats());
-    assertEquals(statMap.getBoolean(AggregateOperator.StatKey.APPROXIMATED_RESULT), expected);
+    assertThat(statMap.getBoolean(AggregateOperator.StatKey.APPROXIMATED_RESULT)).isEqualTo(expected);
 
     BrokerResponseNativeV2 brokerResponse = new BrokerResponseNativeV2();
     MultiStageOperator.Type.AGGREGATE.mergeInto(brokerResponse, statMap);
-    assertEquals(brokerResponse.isApproximatedResult(), expected);
+    assertThat(brokerResponse.isApproximatedResult()).isEqualTo(expected);
   }
 
   @Test
@@ -606,10 +599,10 @@ public class AggregateOperatorTest {
             AggType.FINAL, false, null, 0));
 
     List<Object[]> rows = ((MseBlock.Data) result.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 5);
-    assertEquals(rows.stream().map(row -> row[0]).sorted().toList(), List.of(2, 3, 4, 5, 6));
-    assertEquals(rows.stream().filter(row -> row[0].equals(6)).findFirst().orElseThrow()[1], BigDecimal.valueOf(100));
-    assertTrue(result.nextBlock().isSuccess());
+    assertThat(rows).extracting(row -> row[0]).containsExactlyInAnyOrder(2, 3, 4, 5, 6);
+    assertThat(rows.stream().filter(row -> row[0].equals(6)).findFirst().orElseThrow()[1])
+        .isEqualTo(BigDecimal.valueOf(100));
+    assertThat(result.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -635,9 +628,9 @@ public class AggregateOperatorTest {
             AggType.FINAL, false, null, 0));
 
     List<Object[]> rows = ((MseBlock.Data) result.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.stream().map(row -> row[0]).sorted().toList(), List.of(1, 2, 3, 4, 5));
-    rows.forEach(row -> assertEquals(row[1], 1));
-    assertTrue(result.nextBlock().isSuccess());
+    assertThat(rows).extracting(row -> row[0]).containsExactlyInAnyOrder(1, 2, 3, 4, 5);
+    assertThat(rows).allSatisfy(row -> assertThat(row[1]).isEqualTo(1));
+    assertThat(result.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -672,10 +665,11 @@ public class AggregateOperatorTest {
     List<Object[]> expected = ((MseBlock.Data) direct.nextBlock()).asRowHeap().getRows().stream()
         .filter(row -> !row[0].equals(1)).toList();
     List<Object[]> actual = ((MseBlock.Data) result.nextBlock()).asRowHeap().getRows();
-    assertEquals(actual.stream().map(row -> row[0]).sorted().toList(), List.of(2, 3, 4, 5, 6));
-    assertEqualsNoOrder(actual.stream().map(row -> List.of(row)).toArray(),
-        expected.stream().map(row -> List.of(row)).toArray());
-    assertTrue(result.nextBlock().isSuccess());
+    assertThat(actual).extracting(row -> row[0]).containsExactlyInAnyOrder(2, 3, 4, 5, 6);
+    assertThat(actual)
+        .allSatisfy(row -> assertThat(row).doesNotContainNull())
+        .containsExactlyInAnyOrderElementsOf(expected);
+    assertThat(result.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -704,9 +698,10 @@ public class AggregateOperatorTest {
             AggType.FINAL, false, null, 0));
 
     List<Object[]> rows = ((MseBlock.Data) result.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.stream().map(row -> row[0]).sorted().toList(), List.of(2, 3, 4, 5, 6));
-    rows.forEach(row -> assertEquals(((double[]) row[1])[1], ((Integer) row[0]).doubleValue()));
-    assertTrue(result.nextBlock().isSuccess());
+    assertThat(rows).extracting(row -> row[0]).containsExactlyInAnyOrder(2, 3, 4, 5, 6);
+    assertThat(rows)
+        .allSatisfy(row -> assertThat(((double[]) row[1])[1]).isEqualTo(((Integer) row[0]).doubleValue()));
+    assertThat(result.nextBlock().isSuccess()).isTrue();
   }
 
   private AggregateOperator getAggregateOperator(OpChainExecutionContext context, PlanNode.NodeHint nodeHint, int limit,
@@ -741,14 +736,14 @@ public class AggregateOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertTrue(operator.nextBlock().isEos());
+    assertThat(resultRows).hasSize(1);
+    assertThat(operator.nextBlock().isEos()).isTrue();
     MultiStageQueryStats stats = operator.calculateStats();
     StatMap<AggregateOperator.StatKey> statMap = OperatorTestUtil.getStatMap(AggregateOperator.StatKey.class, stats);
-    assertFalse(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED),
-        "Num groups limit should not be reached when groups are below limit");
-    assertEquals(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS), 1,
-        "Num groups should equal 1");
+    assertThat(statMap.getBoolean(AggregateOperator.StatKey.NUM_GROUPS_LIMIT_REACHED))
+        .as("Num groups limit should not be reached when groups are below limit")
+        .isFalse();
+    assertThat(statMap.getLong(AggregateOperator.StatKey.NUM_GROUPS)).as("Num groups should equal 1").isEqualTo(1);
   }
 
   private static RexExpression.FunctionCall getSum(RexExpression arg) {

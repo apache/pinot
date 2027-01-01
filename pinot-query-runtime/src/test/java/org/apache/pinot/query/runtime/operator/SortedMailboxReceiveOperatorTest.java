@@ -50,12 +50,10 @@ import org.testng.annotations.Test;
 
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.INT;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.STRING;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
 
 
 public class SortedMailboxReceiveOperatorTest {
@@ -120,8 +118,8 @@ public class SortedMailboxReceiveOperatorTest {
     try (SortedMailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON,
         DATA_SCHEMA, FIELD_COLLATIONS, System.currentTimeMillis() + 100L)) {
       MseBlock block = operator.nextBlock();
-      assertTrue(block.isError());
-      assertTrue(((ErrorMseBlock) block).getErrorMessages().containsKey(QueryErrorCode.EXECUTION_TIMEOUT));
+      assertThat(block.isError()).isTrue();
+      assertThat(((ErrorMseBlock) block).getErrorMessages()).containsKey(QueryErrorCode.EXECUTION_TIMEOUT);
     }
   }
 
@@ -130,7 +128,7 @@ public class SortedMailboxReceiveOperatorTest {
     when(_mailboxService.getReceivingMailbox(eq(MAILBOX_ID_1))).thenReturn(_mailbox1);
     when(_mailbox1.poll()).thenReturn(OperatorTestUtil.eosWithEmptyStats());
     try (SortedMailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON)) {
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
     }
   }
 
@@ -143,9 +141,8 @@ public class SortedMailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     try (SortedMailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON)) {
       List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-      assertEquals(resultRows.size(), 1);
-      assertEquals(resultRows.get(0), row);
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(resultRows).containsExactly(row);
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
     }
   }
 
@@ -157,8 +154,8 @@ public class SortedMailboxReceiveOperatorTest {
         OperatorTestUtil.errorWithEmptyStats(new RuntimeException(errorMessage)));
     try (SortedMailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON)) {
       MseBlock block = operator.nextBlock();
-      assertTrue(block.isError());
-      assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN).contains(errorMessage));
+      assertThat(block.isError()).isTrue();
+      assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN)).contains(errorMessage);
     }
   }
 
@@ -174,9 +171,8 @@ public class SortedMailboxReceiveOperatorTest {
     try (SortedMailboxReceiveOperator operator = getOperator(_stageMetadataBoth,
         RelDistribution.Type.HASH_DISTRIBUTED)) {
       List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-      assertEquals(resultRows.size(), 1);
-      assertEquals(resultRows.get(0), row);
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(resultRows).containsExactly(row);
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
     }
   }
 
@@ -194,8 +190,8 @@ public class SortedMailboxReceiveOperatorTest {
     try (SortedMailboxReceiveOperator operator = getOperator(_stageMetadataBoth,
         RelDistribution.Type.HASH_DISTRIBUTED)) {
       MseBlock block = operator.nextBlock();
-      assertTrue(block.isError());
-      assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN).contains(errorMessage));
+      assertThat(block.isError()).isTrue();
+      assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN)).contains(errorMessage);
     }
   }
 
@@ -219,8 +215,9 @@ public class SortedMailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     try (SortedMailboxReceiveOperator operator = getOperator(_stageMetadataBoth,
         RelDistribution.Type.HASH_DISTRIBUTED)) {
-      assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows(), List.of(row5, row2, row4, row1, row3));
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows())
+          .isEqualTo(List.of(row5, row2, row4, row1, row3));
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
     }
   }
 
@@ -248,8 +245,9 @@ public class SortedMailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     try (SortedMailboxReceiveOperator operator = getOperator(_stageMetadataBoth, RelDistribution.Type.HASH_DISTRIBUTED,
         dataSchema, collations, Long.MAX_VALUE)) {
-      assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows(), List.of(row1, row2, row3, row5, row4));
-      assertTrue(operator.nextBlock().isSuccess());
+      assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows())
+          .isEqualTo(List.of(row1, row2, row3, row5, row4));
+      assertThat(operator.nextBlock().isSuccess()).isTrue();
     }
   }
 
@@ -264,12 +262,11 @@ public class SortedMailboxReceiveOperatorTest {
         OperatorTestUtil.eosWithEmptyStats());
     SortedMailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 1);
+    assertThat(resultRows).hasSize(1);
 
     operator.close();
 
-    assertEquals(resultRows.size(), 1, "the emitted block must survive the operator being closed");
-    assertEquals(resultRows.get(0), row);
+    assertThat(resultRows).as("the emitted block must survive the operator being closed").containsExactly(row);
   }
 
   /// The buffered rows must be gone on the error path too, not only once the sorted block has been produced.
@@ -279,11 +276,11 @@ public class SortedMailboxReceiveOperatorTest {
     when(_mailbox1.poll()).thenReturn(OperatorTestUtil.blockWithStats(DATA_SCHEMA, new Object[]{1, 1}),
         OperatorTestUtil.errorWithEmptyStats(new RuntimeException("TEST ERROR")));
     SortedMailboxReceiveOperator operator = getOperator(_stageMetadata1, RelDistribution.Type.SINGLETON);
-    assertTrue(operator.nextBlock().isError());
+    assertThat(operator.nextBlock().isError()).isTrue();
 
     operator.cancel(new RuntimeException("TEST ERROR"));
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   private SortedMailboxReceiveOperator getOperator(StageMetadata stageMetadata, RelDistribution.Type distributionType,

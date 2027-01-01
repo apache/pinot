@@ -38,12 +38,9 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
-import static org.testng.internal.junit.ArrayAsserts.assertArrayEquals;
 
 
 public class HashJoinOperatorTest {
@@ -84,10 +81,10 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.INNER, List.of(1), List.of(1), List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 2, "Aa"});
-    assertEquals(resultRows.get(1), new Object[]{2, "BB", 2, "BB"});
-    assertEquals(resultRows.get(2), new Object[]{2, "BB", 3, "BB"});
+    assertThat(resultRows).containsExactly(
+        new Object[]{1, "Aa", 2, "Aa"},
+        new Object[]{2, "BB", 2, "BB"},
+        new Object[]{2, "BB", 3, "BB"});
   }
 
   @Test
@@ -105,13 +102,12 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.INNER, List.of(0), List.of(0), List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{2, "BB", 2, "Aa"});
-    assertEquals(resultRows.get(1), new Object[]{2, "BB", 2, "BB"});
+    assertThat(resultRows).containsExactly(new Object[]{2, "BB", 2, "Aa"}, new Object[]{2, "BB", 2, "BB"});
     StatMap<HashJoinOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
-    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 3,
-        "Max rows in join should equal right table size");
+    assertThat(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN))
+        .as("Max rows in join should equal right table size")
+        .isEqualTo(3);
   }
 
   @Test
@@ -129,9 +125,7 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.LEFT, List.of(1), List.of(1), List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 2, "Aa"});
-    assertEquals(resultRows.get(1), new Object[]{2, "CC", null, null});
+    assertThat(resultRows).containsExactly(new Object[]{1, "Aa", 2, "Aa"}, new Object[]{2, "CC", null, null});
   }
 
   @Test
@@ -148,7 +142,7 @@ public class HashJoinOperatorTest {
         });
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.INNER, List.of(0), List.of(0), List.of());
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isEos());
+    assertThat(block.isEos()).isTrue();
   }
 
   @Test
@@ -165,9 +159,7 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.LEFT, List.of(0), List.of(0), List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 1, "BB"});
-    assertEquals(resultRows.get(1), new Object[]{1, "Aa", 1, "CC"});
+    assertThat(resultRows).containsExactly(new Object[]{1, "Aa", 1, "BB"}, new Object[]{1, "Aa", 1, "CC"});
   }
 
   @Test
@@ -183,7 +175,7 @@ public class HashJoinOperatorTest {
             ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING
         });
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.INNER, List.of(0), List.of(0), List.of());
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -201,15 +193,12 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.RIGHT, List.of(0), List.of(0), List.of());
     List<Object[]> resultRows1 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows1.size(), 2);
-    assertEquals(resultRows1.get(0), new Object[]{2, "BB", 2, "Aa"});
-    assertEquals(resultRows1.get(1), new Object[]{2, "BB", 2, "BB"});
+    assertThat(resultRows1).containsExactly(new Object[]{2, "BB", 2, "Aa"}, new Object[]{2, "BB", 2, "BB"});
     // Second block should be non-matched broadcast rows
     List<Object[]> resultRows2 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows2.size(), 1);
-    assertEquals(resultRows2.get(0), new Object[]{null, null, 3, "BB"});
+    assertThat(resultRows2).containsExactly(new Object[]{null, null, 3, "BB"});
     // Third block is EOS block.
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -228,10 +217,8 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.SEMI, List.of(1), List.of(1), List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa"});
-    assertEquals(resultRows.get(1), new Object[]{2, "BB"});
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(resultRows).containsExactly(new Object[]{1, "Aa"}, new Object[]{2, "BB"});
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -250,17 +237,16 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.FULL, List.of(0), List.of(0), List.of());
     List<Object[]> resultRows1 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows1.size(), 4);
-    assertEquals(resultRows1.get(0), new Object[]{1, "Aa", null, null});
-    assertEquals(resultRows1.get(1), new Object[]{2, "BB", 2, "Aa"});
-    assertEquals(resultRows1.get(2), new Object[]{2, "BB", 2, "BB"});
-    assertEquals(resultRows1.get(3), new Object[]{4, "CC", null, null});
+    assertThat(resultRows1).containsExactly(
+        new Object[]{1, "Aa", null, null},
+        new Object[]{2, "BB", 2, "Aa"},
+        new Object[]{2, "BB", 2, "BB"},
+        new Object[]{4, "CC", null, null});
     // Second block should be non-matched broadcast rows
     List<Object[]> resultRows2 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows2.size(), 1);
-    assertEquals(resultRows2.get(0), new Object[]{null, null, 3, "BB"});
+    assertThat(resultRows2).containsExactly(new Object[]{null, null, 3, "BB"});
     // Third block is EOS block.
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -279,9 +265,8 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.ANTI, List.of(1), List.of(1), List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{4, "CC"});
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(resultRows).containsExactly(new Object[]{4, "CC"});
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -297,9 +282,9 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.INNER, List.of(0), List.of(0), List.of());
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isError());
-    assertTrue(((ErrorMseBlock) block).getErrorMessages()
-        .get(QueryErrorCode.UNKNOWN).contains("testInnerJoinRightError"));
+    assertThat(block.isError()).isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN))
+        .contains("testInnerJoinRightError");
   }
 
   @Test
@@ -315,9 +300,9 @@ public class HashJoinOperatorTest {
         new ColumnDataType[]{ColumnDataType.INT, ColumnDataType.STRING, ColumnDataType.INT, ColumnDataType.STRING});
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.INNER, List.of(0), List.of(0), List.of());
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isError());
-    assertTrue(((ErrorMseBlock) block).getErrorMessages()
-        .get(QueryErrorCode.UNKNOWN).contains("testInnerJoinLeftError"));
+    assertThat(block.isError()).isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.UNKNOWN))
+        .contains("testInnerJoinLeftError");
   }
 
   @Test
@@ -341,15 +326,14 @@ public class HashJoinOperatorTest {
     HashJoinOperator operator =
         getOperator(resultSchema, JoinRelType.INNER, List.of(0), List.of(0), List.of(), nodeHint);
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isError());
-    assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED)
-        .contains("reached number of rows limit"));
-    assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED)
-        .contains("Cannot build in memory hash table"));
+    assertThat(block.isError()).isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED))
+        .contains("reached number of rows limit", "Cannot build in memory hash table");
     StatMap<HashJoinOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
-    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 3,
-        "Max rows in join should be recorded even on THROW");
+    assertThat(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN))
+        .as("Max rows in join should be recorded even on THROW")
+        .isEqualTo(3);
   }
 
   @Test
@@ -373,17 +357,19 @@ public class HashJoinOperatorTest {
         getOperator(resultSchema, JoinRelType.INNER, List.of(0), List.of(0), List.of(), nodeHint);
     List<Object[]> resultRows1 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
     Mockito.verify(_rightInput).earlyTerminate();
-    assertEquals(resultRows1.size(), 1);
+    assertThat(resultRows1).hasSize(1);
     MseBlock block2 = operator.nextBlock();
-    assertTrue(block2.isSuccess());
+    assertThat(block2.isSuccess()).isTrue();
 
 
     StatMap<HashJoinOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
-    assertTrue(statMap.getBoolean(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN_REACHED),
-        "Max rows in join should be reached");
-    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 1,
-        "Max rows in join should equal the truncated right table size");
+    assertThat(statMap.getBoolean(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN_REACHED))
+        .as("Max rows in join should be reached")
+        .isTrue();
+    assertThat(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN))
+        .as("Max rows in join should equal the truncated right table size")
+        .isEqualTo(1);
   }
 
   @Test
@@ -405,15 +391,14 @@ public class HashJoinOperatorTest {
     HashJoinOperator operator =
         getOperator(resultSchema, JoinRelType.INNER, List.of(1), List.of(1), List.of(), nodeHint);
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isError());
-    assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED)
-        .contains("reached number of rows limit"));
-    assertTrue(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED)
-        .contains("Cannot process join"));
+    assertThat(block.isError()).isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED))
+        .contains("reached number of rows limit", "Cannot process join");
     StatMap<HashJoinOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
-    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 2,
-        "Max rows in join should be recorded even on THROW during output phase");
+    assertThat(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN))
+        .as("Max rows in join should be recorded even on THROW during output phase")
+        .isEqualTo(2);
   }
 
   @Test
@@ -449,15 +434,17 @@ public class HashJoinOperatorTest {
 
     // Then
     Mockito.verify(_leftInput).earlyTerminate();
-    assertEquals(resultRows.size(), 2);
+    assertThat(resultRows).hasSize(2);
     MseBlock block2 = operator.nextBlock();
-    assertTrue(block2.isSuccess());
+    assertThat(block2.isSuccess()).isTrue();
     StatMap<HashJoinOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
-    assertTrue(statMap.getBoolean(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN_REACHED),
-        "Max rows in join should be reached");
-    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 2,
-        "Max rows in join should equal the truncated right table size");
+    assertThat(statMap.getBoolean(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN_REACHED))
+        .as("Max rows in join should be reached")
+        .isTrue();
+    assertThat(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN))
+        .as("Max rows in join should equal the truncated right table size")
+        .isEqualTo(2);
   }
 
   @Test
@@ -484,11 +471,11 @@ public class HashJoinOperatorTest {
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.LEFT, List.of(1), List.of(1), List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
-    assertEquals(resultRows.size(), 4);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 2, "Aa"});     // Hash collision match
-    assertEquals(resultRows.get(1), new Object[]{2, "BB", 2, "BB"});     // Hash collision match
-    assertEquals(resultRows.get(2), new Object[]{3, null, null, null});  // Left null preserved, no match
-    assertEquals(resultRows.get(3), new Object[]{4, "CC", null, null});  // Left unmatched preserved
+    assertThat(resultRows).containsExactly(
+        new Object[]{1, "Aa", 2, "Aa"}, // Hash collision match
+        new Object[]{2, "BB", 2, "BB"}, // Hash collision match
+        new Object[]{3, null, null, null}, // Left null preserved, no match
+        new Object[]{4, "CC", null, null}); // Left unmatched preserved
   }
 
   @Test
@@ -512,17 +499,16 @@ public class HashJoinOperatorTest {
 
     // First block: only non-null match
     List<Object[]> resultRows1 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(1, resultRows1.size());
-    assertTrue(containsRow(resultRows1, new Object[]{1, "Aa", 2, "Aa"}));
+    assertThat(resultRows1).containsExactly(new Object[]{1, "Aa", 2, "Aa"});
 
     // Second block: unmatched right rows
     List<Object[]> resultRows2 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(2, resultRows2.size());
-    assertTrue(containsRow(resultRows2, new Object[]{null, null, 3, null}));
-    assertTrue(containsRow(resultRows2, new Object[]{null, null, 4, "BB"}));
+    assertThat(resultRows2).containsExactlyInAnyOrder(
+        new Object[]{null, null, 3, null},
+        new Object[]{null, null, 4, "BB"});
 
     // Third block should be EOS
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -547,27 +533,16 @@ public class HashJoinOperatorTest {
 
     // First block
     List<Object[]> resultRows1 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(3, resultRows1.size());
-
-    assertTrue(containsRow(resultRows1, new Object[]{1, "Aa", 2, "Aa"}));   // Match
-    assertTrue(containsRow(resultRows1, new Object[]{2, null, null, null})); // Left null unmatched
-    assertTrue(containsRow(resultRows1, new Object[]{4, "CC", null, null})); // Left unmatched
+    assertThat(resultRows1).containsExactlyInAnyOrder(
+        new Object[]{1, "Aa", 2, "Aa"}, // Match
+        new Object[]{2, null, null, null}, // Left null unmatched
+        new Object[]{4, "CC", null, null}); // Left unmatched
 
     // Second block
     List<Object[]> resultRows2 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(2, resultRows2.size());
-
-    assertTrue(containsRow(resultRows2, new Object[]{null, null, 2, null})); // Right null unmatched
-    assertTrue(containsRow(resultRows2, new Object[]{null, null, 3, "BB"})); // Right unmatched
-  }
-
-  private boolean containsRow(List<Object[]> rows, Object[] expectedRow) {
-    for (Object[] row : rows) {
-      if (java.util.Arrays.equals(row, expectedRow)) {
-        return true;
-      }
-    }
-    return false;
+    assertThat(resultRows2).containsExactlyInAnyOrder(
+        new Object[]{null, null, 2, null}, // Right null unmatched
+        new Object[]{null, null, 3, "BB"}); // Right unmatched
   }
 
 
@@ -593,8 +568,7 @@ public class HashJoinOperatorTest {
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.SEMI, List.of(1), List.of(1), List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa"}); // Only non-null match
+    assertThat(resultRows).containsExactly(new Object[]{1, "Aa"}); // Only non-null match
   }
 
   @Test
@@ -619,9 +593,9 @@ public class HashJoinOperatorTest {
     HashJoinOperator operator = getOperator(resultSchema, JoinRelType.ANTI, List.of(1), List.of(1), List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{2, null}); // Left null preserved (no match)
-    assertEquals(resultRows.get(1), new Object[]{4, "CC"}); // Left unmatched preserved
+    assertThat(resultRows).containsExactly(
+        new Object[]{2, null}, // Left null preserved (no match)
+        new Object[]{4, "CC"}); // Left unmatched preserved
   }
 
   @Test
@@ -666,11 +640,11 @@ public class HashJoinOperatorTest {
     // - Row 3: (3, "Cc", null) should NOT match (3, "Cc", null) -> left preserved with nulls
     // - Row 4: (4, "Dd", 4.0) has no match -> left preserved with nulls
 
-    assertEquals(resultRows.size(), 4);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 1.0, 1, "Aa", 1.0});      // Match
-    assertEquals(resultRows.get(1), new Object[]{2, null, 2.0, null, null, null});  // Left null preserved
-    assertEquals(resultRows.get(2), new Object[]{3, "Cc", null, null, null, null}); // Left null preserved
-    assertEquals(resultRows.get(3), new Object[]{4, "Dd", 4.0, null, null, null});  // Left unmatched preserved
+    assertThat(resultRows).containsExactly(
+        new Object[]{1, "Aa", 1.0, 1, "Aa", 1.0}, // Match
+        new Object[]{2, null, 2.0, null, null, null}, // Left null preserved
+        new Object[]{3, "Cc", null, null, null, null}, // Left null preserved
+        new Object[]{4, "Dd", 4.0, null, null, null}); // Left unmatched preserved
   }
 
   @Test
@@ -706,8 +680,7 @@ public class HashJoinOperatorTest {
 
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
     // Only the non-null key match should be returned
-    assertEquals(resultRows.size(), 1);
-    assertArrayEquals(resultRows.get(0), new Object[]{1, "Aa", 1.0, 1, "Aa", 1.0});
+    assertThat(resultRows).containsExactly(new Object[]{1, "Aa", 1.0, 1, "Aa", 1.0});
   }
 
   @Test
@@ -741,8 +714,7 @@ public class HashJoinOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Only left rows with non-null keys that have matches should be returned
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 1.0});
+    assertThat(resultRows).containsExactly(new Object[]{1, "Aa", 1.0});
   }
 
   @Test
@@ -777,9 +749,9 @@ public class HashJoinOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Left rows with null keys and unmatched non-null keys should be returned
-    assertEquals(resultRows.size(), 2);
-    assertTrue(containsRow(resultRows, new Object[]{2, null, 2.0}));  // Null key preserved
-    assertTrue(containsRow(resultRows, new Object[]{3, "Cc", 3.0}));  // Unmatched preserved
+    assertThat(resultRows).containsExactlyInAnyOrder(
+        new Object[]{2, null, 2.0}, // Null key preserved
+        new Object[]{3, "Cc", 3.0}); // Unmatched preserved
   }
 
   @Test
@@ -804,10 +776,12 @@ public class HashJoinOperatorTest {
 
     StatMap<HashJoinOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
-    assertFalse(statMap.getBoolean(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN_REACHED),
-        "Max rows in join should not be reached when right table fits exactly at limit");
-    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 2,
-        "Max rows in join should equal right table size");
+    assertThat(statMap.getBoolean(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN_REACHED))
+        .as("Max rows in join should not be reached when right table fits exactly at limit")
+        .isFalse();
+    assertThat(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN))
+        .as("Max rows in join should equal right table size")
+        .isEqualTo(2);
   }
 
   @Test
@@ -825,8 +799,9 @@ public class HashJoinOperatorTest {
 
     StatMap<HashJoinOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
-    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 0,
-        "Max rows in join should be 0 when right table is empty");
+    assertThat(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN))
+        .as("Max rows in join should be 0 when right table is empty")
+        .isEqualTo(0);
   }
 
   @Test
@@ -858,15 +833,17 @@ public class HashJoinOperatorTest {
 
     // Then
     Mockito.verify(_leftInput).earlyTerminate();
-    assertEquals(resultRows.size(), 5, "Should have exactly 5 joined rows (truncated from potential 8)");
+    assertThat(resultRows).as("Should have exactly 5 joined rows (truncated from potential 8)").hasSize(5);
     MseBlock block2 = operator.nextBlock();
-    assertTrue(block2.isSuccess());
+    assertThat(block2.isSuccess()).isTrue();
     StatMap<HashJoinOperator.StatKey> statMap =
         OperatorTestUtil.getStatMap(HashJoinOperator.StatKey.class, operator.calculateStats());
-    assertTrue(statMap.getBoolean(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN_REACHED),
-        "Max rows in join should be reached");
-    assertEquals(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN), 5,
-        "Max rows in join should reflect the joined output size, not the right table size");
+    assertThat(statMap.getBoolean(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN_REACHED))
+        .as("Max rows in join should be reached")
+        .isTrue();
+    assertThat(statMap.getLong(HashJoinOperator.StatKey.MAX_ROWS_IN_JOIN))
+        .as("Max rows in join should reflect the joined output size, not the right table size")
+        .isEqualTo(5);
   }
 
   private HashJoinOperator getOperator(DataSchema leftSchema, DataSchema resultSchema, JoinRelType joinType,

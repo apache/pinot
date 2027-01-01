@@ -30,11 +30,9 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
 
 
 /// Unit coverage for [RepeatOperator]'s per-set row expansion. Output rows have the shape
@@ -89,15 +87,15 @@ public class RepeatOperatorTest {
         List.of(List.of(0, 1), List.of(0), List.of()), RESULT_SCHEMA);
 
     List<Object[]> rows = collectRows(operator);
-    assertEquals(rows.size(), 3); /// one input row x three sets
+    assertThat(rows).hasSize(3); /// one input row x three sets
 
     /// {d1,d2} (ordinal 0): both key copies carry the values.
-    assertEquals(rows.get(0), new Object[]{"a", "x", 5, "a", "x", 0});
+    assertThat(rows.get(0)).containsExactly("a", "x", 5, "a", "x", 0);
     /// {d1} (ordinal 1): the d2 key copy is NULLed — but the ORIGINAL d2 column must stay untouched, because
     /// aggregation arguments may reference it (e.g. SUM(d2) under ROLLUP(d1, d2)).
-    assertEquals(rows.get(1), new Object[]{"a", "x", 5, "a", null, 1});
+    assertThat(rows.get(1)).containsExactly("a", "x", 5, "a", null, 1);
     /// {} (ordinal 2): both key copies NULLed, originals untouched.
-    assertEquals(rows.get(2), new Object[]{"a", "x", 5, null, null, 2});
+    assertThat(rows.get(2)).containsExactly("a", "x", 5, null, null, 2);
   }
 
   @Test
@@ -110,9 +108,9 @@ public class RepeatOperatorTest {
         List.of(List.of(0, 1), List.of(0), List.of(1), List.of()), RESULT_SCHEMA);
 
     List<Object[]> rows = collectRows(operator);
-    assertEquals(rows.size(), 4);
+    assertThat(rows).hasSize(4);
     /// {d2} (ordinal 2): the d1 key copy NULLed, the d2 key copy kept.
-    assertEquals(rows.get(2), new Object[]{"a", "x", 5, null, "x", 2});
+    assertThat(rows.get(2)).containsExactly("a", "x", 5, null, "x", 2);
   }
 
   @Test
@@ -133,9 +131,9 @@ public class RepeatOperatorTest {
         List.of(List.of(0, 2)), resultSchema);
 
     List<Object[]> rows = collectRows(operator);
-    assertEquals(rows.size(), 2); /// two input rows x one set
-    assertEquals(rows.get(0), new Object[]{"a", "m", "x", 1, "a", null, "x", 0});
-    assertEquals(rows.get(1), new Object[]{"b", "n", "y", 2, "b", null, "y", 0});
+    assertThat(rows).hasSize(2); /// two input rows x one set
+    assertThat(rows.get(0)).containsExactly("a", "m", "x", 1, "a", null, "x", 0);
+    assertThat(rows.get(1)).containsExactly("b", "n", "y", 2, "b", null, "y", 0);
   }
 
   @Test
@@ -151,18 +149,18 @@ public class RepeatOperatorTest {
         List.of(List.of(0, 1), List.of()), RESULT_SCHEMA);
 
     /// Block 0, set 0: first input row, both keys kept.
-    assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0),
-        new Object[]{"a", "x", 1, "a", "x", 0});
+    assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0))
+        .containsExactly("a", "x", 1, "a", "x", 0);
     /// Block 0, set 1: first input row, grand total (keys NULLed).
-    assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0),
-        new Object[]{"a", "x", 1, null, null, 1});
+    assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0))
+        .containsExactly("a", "x", 1, null, null, 1);
     /// Block 1, set 0: SECOND input block pulled only now.
-    assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0),
-        new Object[]{"b", "y", 2, "b", "y", 0});
+    assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0))
+        .containsExactly("b", "y", 2, "b", "y", 0);
     /// Block 1, set 1.
-    assertEquals(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0),
-        new Object[]{"b", "y", 2, null, null, 1});
-    assertTrue(operator.nextBlock().isEos());
+    assertThat(((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows().get(0))
+        .containsExactly("b", "y", 2, null, null, 1);
+    assertThat(operator.nextBlock().isEos()).isTrue();
   }
 
   @Test
@@ -175,14 +173,12 @@ public class RepeatOperatorTest {
         List.of(List.of(0, 1), List.of()), RESULT_SCHEMA);
 
     List<Object[]> block0 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(block0.size(), 2);
-    assertEquals(block0.get(0), new Object[]{"a", "x", 1, "a", "x", 0});
-    assertEquals(block0.get(1), new Object[]{"b", "y", 2, "b", "y", 0});
+    assertThat(block0).containsExactly(new Object[]{"a", "x", 1, "a", "x", 0}, new Object[]{"b", "y", 2, "b", "y", 0});
     List<Object[]> block1 = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(block1.size(), 2);
-    assertEquals(block1.get(0), new Object[]{"a", "x", 1, null, null, 1});
-    assertEquals(block1.get(1), new Object[]{"b", "y", 2, null, null, 1});
-    assertTrue(operator.nextBlock().isEos());
+    assertThat(block1).containsExactly(
+        new Object[]{"a", "x", 1, null, null, 1},
+        new Object[]{"b", "y", 2, null, null, 1});
+    assertThat(operator.nextBlock().isEos()).isTrue();
   }
 
   @Test
@@ -192,8 +188,8 @@ public class RepeatOperatorTest {
         List.of(List.of(0, 1), List.of()), RESULT_SCHEMA);
 
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isError(), "upstream error must pass through unexpanded");
-    assertTrue(((ErrorMseBlock) block).getErrorMessages().values().toString().contains("boom!"));
+    assertThat(block.isError()).as("upstream error must pass through unexpanded").isTrue();
+    assertThat(((ErrorMseBlock) block).getErrorMessages().values().toString()).contains("boom!");
   }
 
   @Test
@@ -202,7 +198,7 @@ public class RepeatOperatorTest {
     RepeatOperator operator = new RepeatOperator(OperatorTestUtil.getTracingContext(), _input, new int[]{0, 1},
         List.of(List.of(0, 1), List.of()), RESULT_SCHEMA);
 
-    assertTrue(operator.nextBlock().isEos(), "EOS must pass through with no expansion");
+    assertThat(operator.nextBlock().isEos()).as("EOS must pass through with no expansion").isTrue();
   }
 
   @Test
@@ -212,7 +208,7 @@ public class RepeatOperatorTest {
     RepeatOperator operator = new RepeatOperator(OperatorTestUtil.getTracingContext(), _input, new int[]{0, 1},
         List.of(List.of(0, 1), List.of()), RESULT_SCHEMA);
 
-    assertEquals(collectRows(operator).size(), 0);
+    assertThat(collectRows(operator)).isEmpty();
   }
 
   @Test
@@ -254,19 +250,19 @@ public class RepeatOperatorTest {
         List.of(allColumns, List.of()), resultSchema);
 
     List<Object[]> rows = collectRows(operator);
-    assertEquals(rows.size(), 2);
+    assertThat(rows).hasSize(2);
     /// Set (all columns), ordinal 0: every key copy carries the value.
     for (int i = 0; i < numColumns; i++) {
-      assertEquals(rows.get(0)[numColumns + 1 + i], "v" + i);
+      assertThat(rows.get(0)[numColumns + 1 + i]).isEqualTo("v" + i);
     }
-    assertEquals(rows.get(0)[numResultColumns - 1], 0);
+    assertThat(rows.get(0)[numResultColumns - 1]).isEqualTo(0);
     /// Grand-total set (), ordinal 1: every key copy NULLed — including the ones past the 32-bit boundary — while
     /// the original columns stay untouched.
     for (int i = 0; i < numColumns; i++) {
-      assertNull(rows.get(1)[numColumns + 1 + i]);
-      assertEquals(rows.get(1)[i], "v" + i);
+      assertThat(rows.get(1)[numColumns + 1 + i]).isNull();
+      assertThat(rows.get(1)[i]).isEqualTo("v" + i);
     }
-    assertEquals(rows.get(1)[numColumns], 7);
-    assertEquals(rows.get(1)[numResultColumns - 1], 1);
+    assertThat(rows.get(1)[numColumns]).isEqualTo(7);
+    assertThat(rows.get(1)[numResultColumns - 1]).isEqualTo(1);
   }
 }

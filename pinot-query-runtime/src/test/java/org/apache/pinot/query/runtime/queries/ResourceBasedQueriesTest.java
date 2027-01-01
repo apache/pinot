@@ -81,15 +81,15 @@ import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
-import org.assertj.core.api.Assertions;
 import org.mockito.ArgumentMatchers;
-import org.testng.Assert;
 import org.testng.SkipException;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.fail;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -446,10 +446,10 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
     // query pinot
     runQuery(sql, expectErrorMsg, false).ifPresent(queryResult -> {
       try {
-        Assert.assertNull(queryResult.getProcessingException(), "Expected no exception");
+        assertThat(queryResult.getProcessingException()).as("Expected no exception").isNull();
         compareRowEquals(queryResult.getResultTable(), queryH2(h2Sql), keepOutputRowOrder);
       } catch (Exception e) {
-        Assert.fail(e.getMessage(), e);
+        fail(e.getMessage(), e);
       }
     });
   }
@@ -469,7 +469,7 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
       try {
         compareRowEquals(queryResult.getResultTable(), queryH2(h2Sql), keepOutputRowOrder);
       } catch (Exception e) {
-        Assert.fail(e.getMessage(), e);
+        fail(e.getMessage(), e);
       }
     });
   }
@@ -552,7 +552,7 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
         stageStats.forEach((type, stats) -> type.mergeInto(brokerResponseNative, stats));
       }
 
-      Assert.assertEquals(brokerResponseNative.getNumSegmentsQueried(), numSegments);
+      assertThat(brokerResponseNative.getNumSegmentsQueried()).isEqualTo(numSegments);
 
       Map<String, JsonNode> tableToStats = tableToStats(sql, queryResult);
       for (Map.Entry<String, JsonNode> entry : tableToStats.entrySet()) {
@@ -562,10 +562,10 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
           tableName = TableNameBuilder.OFFLINE.tableNameWithType(tableName);
         }
 
-        Assert.assertNotNull(_tableToSegmentMap.get(tableName));
+        assertThat(_tableToSegmentMap.get(tableName)).isNotNull();
         String statName = LeafOperator.StatKey.NUM_SEGMENTS_QUERIED.getStatName();
         int numSegmentsQueried = entry.getValue().get(statName).asInt();
-        Assert.assertEquals(numSegmentsQueried, _tableToSegmentMap.get(tableName).size());
+        assertThat(numSegmentsQueried).isEqualTo(_tableToSegmentMap.get(tableName).size());
       }
     });
   }
@@ -576,29 +576,31 @@ public class ResourceBasedQueriesTest extends QueryRunnerTestBase {
       // query pinot
       QueryDispatcher.QueryResult queryResult = queryRunner(sql, trace);
       if (expectedErrorMsg == null) {
-        Assert.assertTrue(queryResult.getProcessingException() == null,
-            "Unexpected exception: " + JsonUtils.objectToPrettyString(queryResult.getProcessingException()));
+        assertThat(queryResult.getProcessingException())
+            .as("Unexpected exception: " + JsonUtils.objectToPrettyString(queryResult.getProcessingException()))
+            .isNull();
       } else {
-        Assert.assertTrue(queryResult.getProcessingException() != null,
-            "Expected error with message '" + expectedErrorMsg + "'. But instead no error was thrown.");
+        assertThat(queryResult.getProcessingException())
+            .as("Expected error with message '" + expectedErrorMsg + "'. But instead no error was thrown.")
+            .isNotNull();
         Pattern pattern = Pattern.compile(expectedErrorMsg, Pattern.DOTALL);
-        Assertions.assertThat(queryResult.getProcessingException().getMessage()).matches(pattern);
+        assertThat(queryResult.getProcessingException().getMessage()).matches(pattern);
         return Optional.empty();
       }
-      Assert.assertNull(expectedErrorMsg,
-          "Expected error with message '" + expectedErrorMsg + "'. But instead rows were returned: "
-              + JsonUtils.objectToPrettyString(queryResult.getResultTable()));
-      Assert.assertNotNull(queryResult.getResultTable(),
-          "Result table is null: " + JsonUtils.objectToPrettyString(queryResult));
+      assertThat(expectedErrorMsg)
+          .as("Expected error with message '" + expectedErrorMsg + "'. But instead rows were returned: "
+              + JsonUtils.objectToPrettyString(queryResult.getResultTable()))
+          .isNull();
+      assertThat(queryResult.getResultTable())
+          .as("Result table is null: " + JsonUtils.objectToPrettyString(queryResult))
+          .isNotNull();
       return Optional.of(queryResult);
     } catch (Exception e) {
       if (expectedErrorMsg == null) {
         throw e;
       } else {
         Pattern pattern = Pattern.compile(expectedErrorMsg, Pattern.DOTALL);
-        Assert.assertTrue(pattern.matcher(e.getMessage()).matches(),
-            String.format("Caught exception '%s', but it did not match the expected pattern '%s'.", e.getMessage(),
-                expectedErrorMsg));
+        assertThat(e.getMessage()).matches(pattern);
       }
     }
 

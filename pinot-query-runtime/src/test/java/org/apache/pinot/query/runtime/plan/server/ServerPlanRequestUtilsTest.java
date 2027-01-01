@@ -50,11 +50,9 @@ import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
 
 
 /// Verifies how the leaf stage builds its server requests: request ID allocation for leaf workers sharing a server,
@@ -74,9 +72,9 @@ public class ServerPlanRequestUtilsTest {
     var workers = List.of(new WorkerMetadata(11, Map.of()), new WorkerMetadata(37, Map.of()));
     long offline = 4321L << 16;
     for (long base : List.of(offline, offline + 1)) {
-      assertEquals(ServerPlanRequestUtils.localLeafRequestId(base, 11, workers), base);
-      assertEquals(ServerPlanRequestUtils.localLeafRequestId(base, 37, workers), base + 2);
-      assertEquals(ServerPlanRequestUtils.localLeafRequestId(base, 37, List.of(workers.get(1))), base);
+      assertThat(ServerPlanRequestUtils.localLeafRequestId(base, 11, workers)).isEqualTo(base);
+      assertThat(ServerPlanRequestUtils.localLeafRequestId(base, 37, workers)).isEqualTo(base + 2);
+      assertThat(ServerPlanRequestUtils.localLeafRequestId(base, 37, List.of(workers.get(1)))).isEqualTo(base);
     }
   }
 
@@ -95,14 +93,14 @@ public class ServerPlanRequestUtilsTest {
     for (int i = 0; i < 2; i++) {
       List<InstanceRequest> requests =
           ServerPlanRequestUtils.constructServerQueryRequests(context, pinotQuery, instanceDataManager);
-      assertEquals(requests.size(), 2);
+      assertThat(requests).hasSize(2);
       PinotQuery offlineQuery = requests.get(0).getQuery().getPinotQuery();
-      assertEquals(offlineQuery.getDataSource().getTableName(), "testTable_OFFLINE");
-      assertEquals(offlineQuery.getFilterExpression(), offlineFilter);
+      assertThat(offlineQuery.getDataSource().getTableName()).isEqualTo("testTable_OFFLINE");
+      assertThat(offlineQuery.getFilterExpression()).isEqualTo(offlineFilter);
       PinotQuery realtimeQuery = requests.get(1).getQuery().getPinotQuery();
-      assertEquals(realtimeQuery.getDataSource().getTableName(), "testTable_REALTIME");
-      assertEquals(realtimeQuery.getFilterExpression(), realtimeFilter);
-      assertEquals(pinotQuery, givenQuery);
+      assertThat(realtimeQuery.getDataSource().getTableName()).isEqualTo("testTable_REALTIME");
+      assertThat(realtimeQuery.getFilterExpression()).isEqualTo(realtimeFilter);
+      assertThat(pinotQuery).isEqualTo(givenQuery);
     }
   }
 
@@ -119,11 +117,11 @@ public class ServerPlanRequestUtilsTest {
     for (int i = 0; i < 2; i++) {
       List<InstanceRequest> requests =
           ServerPlanRequestUtils.constructServerQueryRequests(context, pinotQuery, instanceDataManager);
-      assertEquals(requests.size(), 1);
+      assertThat(requests).hasSize(1);
       PinotQuery query = requests.get(0).getQuery().getPinotQuery();
-      assertEquals(query.getDataSource().getTableName(), "testTable_" + tableType);
-      assertEquals(query.getFilterExpression(), filter);
-      assertEquals(pinotQuery, givenQuery);
+      assertThat(query.getDataSource().getTableName()).isEqualTo("testTable_" + tableType);
+      assertThat(query.getFilterExpression()).isEqualTo(filter);
+      assertThat(pinotQuery).isEqualTo(givenQuery);
     }
   }
 
@@ -139,16 +137,17 @@ public class ServerPlanRequestUtilsTest {
         List.of(countStar()), List.of(-1), List.of(0), AggType.LEAF, false, null, 0);
 
     PinotQuery pinotQuery = walk(leafAgg);
-    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "500");
+    assertThat(pinotQuery.getQueryOptions()).containsEntry(QueryOptionKey.NUM_GROUPS_LIMIT, "500");
 
     // Query-level option or server config in opChainMetadata must not overwrite the hint.
     OpChainExecutionContext context = OperatorTestUtil.getContext(
         Map.of(QueryOptionKey.NUM_GROUPS_LIMIT, "10", QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"));
     ServerPlanRequestUtils.updateQueryOptions(pinotQuery, context);
 
-    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "500");
-    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT), "true");
-    assertTrue(pinotQuery.getQueryOptions().containsKey(QueryOptionKey.TIMEOUT_MS));
+    assertThat(pinotQuery.getQueryOptions())
+        .containsEntry(QueryOptionKey.NUM_GROUPS_LIMIT, "500")
+        .containsEntry(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true")
+        .containsKey(QueryOptionKey.TIMEOUT_MS);
   }
 
   @Test
@@ -158,11 +157,11 @@ public class ServerPlanRequestUtilsTest {
         List.of(countStar()), List.of(-1), List.of(1), AggType.LEAF, false, null, 0, List.of(0));
 
     PinotQuery pinotQuery = walk(mvAgg);
-    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "250");
+    assertThat(pinotQuery.getQueryOptions()).containsEntry(QueryOptionKey.NUM_GROUPS_LIMIT, "250");
 
     ServerPlanRequestUtils.updateQueryOptions(pinotQuery,
         OperatorTestUtil.getContext(Map.of(QueryOptionKey.NUM_GROUPS_LIMIT, "10")));
-    assertEquals(pinotQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "250");
+    assertThat(pinotQuery.getQueryOptions()).containsEntry(QueryOptionKey.NUM_GROUPS_LIMIT, "250");
   }
 
   @Test
@@ -172,17 +171,17 @@ public class ServerPlanRequestUtilsTest {
     AggregateNode nonGroupByAgg = new AggregateNode(1, aggOnlySchema, numGroupsLimitHint("500"), List.of(scan),
         List.of(countStar()), List.of(-1), List.of(), AggType.LEAF, false, null, 0);
     PinotQuery nonGroupByQuery = walk(nonGroupByAgg);
-    assertNull(nonGroupByQuery.getQueryOptions());
+    assertThat(nonGroupByQuery.getQueryOptions()).isNull();
 
     AggregateNode unhintedAgg = new AggregateNode(1, GROUP_BY_SCHEMA, PlanNode.NodeHint.EMPTY, List.of(scan),
         List.of(countStar()), List.of(-1), List.of(0), AggType.LEAF, false, null, 0);
     PinotQuery unhintedQuery = walk(unhintedAgg);
-    assertNull(unhintedQuery.getQueryOptions());
+    assertThat(unhintedQuery.getQueryOptions()).isNull();
 
     // Without a hint, opChainMetadata provides numGroupsLimit.
     ServerPlanRequestUtils.updateQueryOptions(unhintedQuery,
         OperatorTestUtil.getContext(Map.of(QueryOptionKey.NUM_GROUPS_LIMIT, "10")));
-    assertEquals(unhintedQuery.getQueryOptions().get(QueryOptionKey.NUM_GROUPS_LIMIT), "10");
+    assertThat(unhintedQuery.getQueryOptions()).containsEntry(QueryOptionKey.NUM_GROUPS_LIMIT, "10");
   }
 
   @Test
@@ -205,13 +204,14 @@ public class ServerPlanRequestUtilsTest {
 
     List<InstanceRequest> requests =
         ServerPlanRequestUtils.constructServerQueryRequests(context, pinotQuery, mock(InstanceDataManager.class));
-    assertEquals(requests.size(), 2);
+    assertThat(requests).hasSize(2);
     for (InstanceRequest request : requests) {
       Map<String, String> options = request.getQuery().getPinotQuery().getQueryOptions();
-      assertEquals(options.get(QueryOptionKey.NUM_GROUPS_LIMIT), "500");
-      assertEquals(options.get(QueryOptionKey.SERVER_RETURN_FINAL_RESULT), "true");
+      assertThat(options)
+          .containsEntry(QueryOptionKey.NUM_GROUPS_LIMIT, "500")
+          .containsEntry(QueryOptionKey.SERVER_RETURN_FINAL_RESULT, "true");
     }
-    assertEquals(pinotQuery, givenQuery);
+    assertThat(pinotQuery).isEqualTo(givenQuery);
   }
 
   /// Returns the context of a leaf worker of the hybrid table `testTable`, with time boundary `ts = 100`, that has

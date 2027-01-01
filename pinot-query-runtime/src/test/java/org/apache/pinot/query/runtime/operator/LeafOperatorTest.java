@@ -27,7 +27,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -84,6 +83,7 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -91,12 +91,6 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotSame;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
 
 
 public class LeafOperatorTest {
@@ -178,21 +172,24 @@ public class LeafOperatorTest {
   /// [ServerQueryRequest#hasSegmentsToQuery()]'s business and is stubbed out here.
   @Test
   public void shouldNotReportIdleWorkerWhenSegmentsAreAssigned() {
-    assertEquals(idleWorkers(List.of(mockQueryRequest(true))), 0,
-        "expected a worker with a segment assigned not to count as idle");
+    assertThat(idleWorkers(List.of(mockQueryRequest(true))))
+        .as("expected a worker with a segment assigned not to count as idle")
+        .isEqualTo(0);
   }
 
   @Test
   public void shouldReportIdleWorkerWhenNoSegmentIsAssigned() {
-    assertEquals(idleWorkers(List.of(mockQueryRequest(false))), 1,
-        "expected a worker with no segment assigned to be counted as idle");
+    assertThat(idleWorkers(List.of(mockQueryRequest(false))))
+        .as("expected a worker with no segment assigned to be counted as idle")
+        .isEqualTo(1);
   }
 
   /// A hybrid table produces one request per table type; having segments in either of them is enough.
   @Test
   public void shouldNotReportIdleWorkerWhenOnlyTheSecondRequestHasSegments() {
-    assertEquals(idleWorkers(List.of(mockQueryRequest(false), mockQueryRequest(true))), 0,
-        "expected segments on any of the requests to keep the worker out of the idle count");
+    assertThat(idleWorkers(List.of(mockQueryRequest(false), mockQueryRequest(true))))
+        .as("expected segments on any of the requests to keep the worker out of the idle count")
+        .isEqualTo(0);
   }
 
   @Test
@@ -215,9 +212,8 @@ public class LeafOperatorTest {
 
     // Then:
     List<Object[]> rows = ((MseBlock.Data) resultBlock).asRowHeap().getRows();
-    assertEquals(rows.get(0), new Object[]{"foo", 1});
-    assertEquals(rows.get(1), new Object[]{"", 2});
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading 2 blocks");
+    assertThat(rows).startsWith(new Object[]{"foo", 1}, new Object[]{"", 2});
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading 2 blocks").isTrue();
 
     operator.close();
   }
@@ -262,8 +258,8 @@ public class LeafOperatorTest {
 
     // MAILBOX_RECEIVE + PIPELINE_BREAKER (folded) + LEAF (this operator) = 3. A shared upstream instance would
     // append LEAF a second time on the second call, yielding 4.
-    assertEquals(firstCount, 3, "Expected MAILBOX_RECEIVE, PIPELINE_BREAKER, LEAF");
-    assertEquals(secondCount, firstCount, "calculateStats() must be idempotent for a pipeline-breaker leaf");
+    assertThat(firstCount).as("Expected MAILBOX_RECEIVE, PIPELINE_BREAKER, LEAF").isEqualTo(3);
+    assertThat(secondCount).as("calculateStats() must be idempotent for a pipeline-breaker leaf").isEqualTo(firstCount);
 
     operator.close();
   }
@@ -293,9 +289,8 @@ public class LeafOperatorTest {
 
     // Then:
     List<Object[]> rows = ((MseBlock.Data) resultBlock).asRowHeap().getRows();
-    assertEquals(rows.get(0), new Object[]{1, 1660000000000L, 1});
-    assertEquals(rows.get(1), new Object[]{0, 1600000000000L, 0});
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading 2 blocks");
+    assertThat(rows).startsWith(new Object[]{1, 1660000000000L, 1}, new Object[]{0, 1600000000000L, 0});
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading 2 blocks").isTrue();
 
     operator.close();
   }
@@ -324,11 +319,9 @@ public class LeafOperatorTest {
     // Then:
     List<Object[]> rows1 = ((MseBlock.Data) resultBlock1).asRowHeap().getRows();
     List<Object[]> rows2 = ((MseBlock.Data) resultBlock2).asRowHeap().getRows();
-    assertEquals(rows1.get(0), new Object[]{"foo", 1});
-    assertEquals(rows1.get(1), new Object[]{"", 2});
-    assertEquals(rows2.get(0), new Object[]{"bar", 3});
-    assertEquals(rows2.get(1), new Object[]{"foo", 4});
-    assertTrue(resultBlock3.isEos(), "Expected EOS after reading 2 blocks");
+    assertThat(rows1).startsWith(new Object[]{"foo", 1}, new Object[]{"", 2});
+    assertThat(rows2).startsWith(new Object[]{"bar", 3}, new Object[]{"foo", 4});
+    assertThat(resultBlock3.isEos()).as("Expected EOS after reading 2 blocks").isTrue();
 
     operator.close();
   }
@@ -350,11 +343,11 @@ public class LeafOperatorTest {
     _operatorRef.set(operator);
 
     // Then: the 5th block should be EOS
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading 5 blocks");
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading 5 blocks").isTrue();
 
     operator.close();
   }
@@ -365,10 +358,10 @@ public class LeafOperatorTest {
   public void shouldGetErrorBlockWhenOneHybridTableExecutionThrows() {
     MseBlock lastBlock = runHybridTableWithOneFailingExecution(new RuntimeException("boom"));
 
-    assertTrue(lastBlock.isError(), "Expected an error block, got: " + lastBlock);
+    assertThat(lastBlock.isError()).as("Expected an error block, got: " + lastBlock).isTrue();
     Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) lastBlock).getErrorMessages();
-    assertEquals(errorMessages.keySet(), Set.of(QueryErrorCode.INTERNAL));
-    assertTrue(errorMessages.get(QueryErrorCode.INTERNAL).contains("boom"));
+    assertThat(errorMessages).containsOnlyKeys(QueryErrorCode.INTERNAL);
+    assertThat(errorMessages.get(QueryErrorCode.INTERNAL)).contains("boom");
   }
 
   /// A terminated execution of one table of a hybrid table keeps the error code of the termination.
@@ -377,9 +370,9 @@ public class LeafOperatorTest {
     MseBlock lastBlock = runHybridTableWithOneFailingExecution(
         new TerminationException(QueryErrorCode.QUERY_CANCELLATION, "cancelled by test"));
 
-    assertTrue(lastBlock.isError(), "Expected an error block, got: " + lastBlock);
+    assertThat(lastBlock.isError()).as("Expected an error block, got: " + lastBlock).isTrue();
     Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) lastBlock).getErrorMessages();
-    assertEquals(errorMessages, Map.of(QueryErrorCode.QUERY_CANCELLATION, "cancelled by test"));
+    assertThat(errorMessages).isEqualTo(Map.of(QueryErrorCode.QUERY_CANCELLATION, "cancelled by test"));
   }
 
   /// When one table of a hybrid table fails, the operator cancels the other one instead of waiting for it. Here the
@@ -415,10 +408,11 @@ public class LeafOperatorTest {
     try {
       MseBlock block = operator.nextBlock();
 
-      assertTrue(block.isError(), "Expected an error block, got: " + block);
-      assertEquals(((ErrorMseBlock) block).getErrorMessages().keySet(), Set.of(QueryErrorCode.INTERNAL));
-      assertTrue(blockingExecutionInterrupted.await(5, TimeUnit.SECONDS),
-          "The other execution of the hybrid table was not interrupted");
+      assertThat(block.isError()).as("Expected an error block, got: " + block).isTrue();
+      assertThat(((ErrorMseBlock) block).getErrorMessages()).containsOnlyKeys(QueryErrorCode.INTERNAL);
+      assertThat(blockingExecutionInterrupted.await(5, TimeUnit.SECONDS))
+          .as("The other execution of the hybrid table was not interrupted")
+          .isTrue();
     } finally {
       operator.close();
     }
@@ -439,10 +433,10 @@ public class LeafOperatorTest {
     try {
       MseBlock block = operator.nextBlock();
 
-      assertTrue(block.isError(), "Expected an error block, got: " + block);
+      assertThat(block.isError()).as("Expected an error block, got: " + block).isTrue();
       Map<QueryErrorCode, String> errorMessages = ((ErrorMseBlock) block).getErrorMessages();
-      assertEquals(errorMessages.keySet(), Set.of(QueryErrorCode.INTERNAL));
-      assertTrue(errorMessages.get(QueryErrorCode.INTERNAL).contains("deep filter"));
+      assertThat(errorMessages).containsOnlyKeys(QueryErrorCode.INTERNAL);
+      assertThat(errorMessages.get(QueryErrorCode.INTERNAL)).contains("deep filter");
     } finally {
       operator.close();
     }
@@ -501,7 +495,7 @@ public class LeafOperatorTest {
 
     // Then: error block can be returned as first or second block depending on the sequence of the execution
     if (!resultBlock.isError()) {
-      assertTrue(operator.nextBlock().isError());
+      assertThat(operator.nextBlock().isError()).isTrue();
     }
 
     operator.close();
@@ -528,7 +522,7 @@ public class LeafOperatorTest {
     MseBlock resultBlock = operator.nextBlock();
 
     // Then:
-    assertTrue(resultBlock.isEos());
+    assertThat(resultBlock.isEos()).isTrue();
 
     operator.close();
   }
@@ -633,24 +627,24 @@ public class LeafOperatorTest {
               resultsBlockAdded.countDown();
               addResultsBlock(dataBlock);
             } catch (Exception e) {
-              assertTrue(e instanceof InterruptedException);
+              assertThat(e).isInstanceOf(InterruptedException.class);
             }
           }
         };
 
     // Main thread read the next block to start the execution
-    assertTrue(operator.getNextBlock() instanceof MseBlock.Data);
+    assertThat(operator.getNextBlock()).isInstanceOf(MseBlock.Data.class);
 
     // Wait for blocking queue to fill up
     resultsBlockAdded.await();
 
     // Early terminate the operator, which will also clear the queue and interrupt the child
     operator.earlyTerminate();
-    assertSame(operator.getNextBlock(), SuccessMseBlock.INSTANCE);
+    assertThat(operator.getNextBlock()).isSameAs(SuccessMseBlock.INSTANCE);
 
     // Child thread should exit
     executorService.shutdown();
-    assertTrue(executorService.awaitTermination(10, TimeUnit.SECONDS));
+    assertThat(executorService.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
 
     operator.close();
   }
@@ -671,24 +665,25 @@ public class LeafOperatorTest {
     _operatorRef.set(operator);
 
     // When:
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the metadata block");
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the metadata block").isTrue();
 
     // Then:
     StatMap<LeafOperator.StatKey> leafStats = operator.copyStatMaps();
-    assertEquals(List.copyOf(leafStats.getStringSet(LeafOperator.StatKey.EARLY_TERMINATION_REASONS)),
-        List.of(EarlyTerminationReason.DISTINCT_MAX_ROWS.name()));
+    assertThat(leafStats.getStringSet(LeafOperator.StatKey.EARLY_TERMINATION_REASONS))
+        .containsExactly(EarlyTerminationReason.DISTINCT_MAX_ROWS.name());
 
     BrokerResponseNativeV2 brokerResponse = new BrokerResponseNativeV2();
     MultiStageOperator.Type.LEAF.mergeInto(brokerResponse, leafStats);
-    assertEquals(brokerResponse.getEarlyTerminationReasons(), List.of(EarlyTerminationReason.DISTINCT_MAX_ROWS.name()));
-    assertTrue(brokerResponse.isPartialResult());
+    assertThat(brokerResponse.getEarlyTerminationReasons())
+        .containsExactly(EarlyTerminationReason.DISTINCT_MAX_ROWS.name());
+    assertThat(brokerResponse.isPartialResult()).isTrue();
     JsonNode responseJson = JsonUtils.objectToJsonNode(brokerResponse);
-    assertEquals(responseJson.path("earlyTerminationReasons").path(0).asText(),
-        EarlyTerminationReason.DISTINCT_MAX_ROWS.name());
-    assertFalse(responseJson.has("maxRowsInDistinctReached"));
-    assertFalse(responseJson.has("maxRowsWithoutChangeInDistinctReached"));
-    assertFalse(responseJson.has("maxExecutionTimeInDistinctReached"));
-    assertTrue(responseJson.path("partialResult").asBoolean(false));
+    assertThat(responseJson.path("earlyTerminationReasons").path(0).asText())
+        .isEqualTo(EarlyTerminationReason.DISTINCT_MAX_ROWS.name());
+    assertThat(responseJson.has("maxRowsInDistinctReached")).isFalse();
+    assertThat(responseJson.has("maxRowsWithoutChangeInDistinctReached")).isFalse();
+    assertThat(responseJson.has("maxExecutionTimeInDistinctReached")).isFalse();
+    assertThat(responseJson.path("partialResult").asBoolean(false)).isTrue();
 
     operator.close();
   }
@@ -710,26 +705,26 @@ public class LeafOperatorTest {
     _operatorRef.set(operator);
 
     // When:
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the metadata block");
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the metadata block").isTrue();
 
     // Then:
     StatMap<LeafOperator.StatKey> leafStats = operator.copyStatMaps();
-    assertEquals(leafStats.getLong(LeafOperator.StatKey.NUM_REMOTE_ACCESSES), 7L);
-    assertEquals(leafStats.getLong(LeafOperator.StatKey.REMOTE_ACCESS_BYTES), 700L);
-    assertEquals(leafStats.getLong(LeafOperator.StatKey.NUM_DIRECT_REMOTE_ACCESSES), 2L);
-    assertEquals(leafStats.getLong(LeafOperator.StatKey.DIRECT_REMOTE_ACCESS_BYTES), 20L);
+    assertThat(leafStats.getLong(LeafOperator.StatKey.NUM_REMOTE_ACCESSES)).isEqualTo(7L);
+    assertThat(leafStats.getLong(LeafOperator.StatKey.REMOTE_ACCESS_BYTES)).isEqualTo(700L);
+    assertThat(leafStats.getLong(LeafOperator.StatKey.NUM_DIRECT_REMOTE_ACCESSES)).isEqualTo(2L);
+    assertThat(leafStats.getLong(LeafOperator.StatKey.DIRECT_REMOTE_ACCESS_BYTES)).isEqualTo(20L);
 
     BrokerResponseNativeV2 brokerResponse = new BrokerResponseNativeV2();
     MultiStageOperator.Type.LEAF.mergeInto(brokerResponse, leafStats);
-    assertEquals(brokerResponse.getNumRemoteAccesses(), 7L);
-    assertEquals(brokerResponse.getRemoteAccessBytes(), 700L);
-    assertEquals(brokerResponse.getNumDirectRemoteAccesses(), 2L);
-    assertEquals(brokerResponse.getDirectRemoteAccessBytes(), 20L);
+    assertThat(brokerResponse.getNumRemoteAccesses()).isEqualTo(7L);
+    assertThat(brokerResponse.getRemoteAccessBytes()).isEqualTo(700L);
+    assertThat(brokerResponse.getNumDirectRemoteAccesses()).isEqualTo(2L);
+    assertThat(brokerResponse.getDirectRemoteAccessBytes()).isEqualTo(20L);
     JsonNode responseJson = JsonUtils.objectToJsonNode(brokerResponse);
-    assertEquals(responseJson.path("numRemoteAccesses").asLong(), 7L);
-    assertEquals(responseJson.path("remoteAccessBytes").asLong(), 700L);
-    assertEquals(responseJson.path("numDirectRemoteAccesses").asLong(), 2L);
-    assertEquals(responseJson.path("directRemoteAccessBytes").asLong(), 20L);
+    assertThat(responseJson.path("numRemoteAccesses").asLong()).isEqualTo(7L);
+    assertThat(responseJson.path("remoteAccessBytes").asLong()).isEqualTo(700L);
+    assertThat(responseJson.path("numDirectRemoteAccesses").asLong()).isEqualTo(2L);
+    assertThat(responseJson.path("directRemoteAccessBytes").asLong()).isEqualTo(20L);
 
     operator.close();
   }
@@ -747,14 +742,14 @@ public class LeafOperatorTest {
             _executorService);
     _operatorRef.set(operator);
 
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the metadata block");
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the metadata block").isTrue();
     StatMap<LeafOperator.StatKey> leafStats = operator.copyStatMaps();
-    assertTrue(leafStats.getBoolean(LeafOperator.StatKey.APPROXIMATED_RESULT));
+    assertThat(leafStats.getBoolean(LeafOperator.StatKey.APPROXIMATED_RESULT)).isTrue();
 
     BrokerResponseNativeV2 brokerResponse = new BrokerResponseNativeV2();
     MultiStageOperator.Type.LEAF.mergeInto(brokerResponse, leafStats);
-    assertTrue(brokerResponse.isApproximatedResult());
-    assertTrue(JsonUtils.objectToJsonNode(brokerResponse).path("approximatedResult").asBoolean());
+    assertThat(brokerResponse.isApproximatedResult()).isTrue();
+    assertThat(JsonUtils.objectToJsonNode(brokerResponse).path("approximatedResult").asBoolean()).isTrue();
     operator.close();
   }
 
@@ -793,16 +788,16 @@ public class LeafOperatorTest {
     _operatorRef.set(operator);
 
     // When:
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the metadata block");
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the metadata block").isTrue();
 
     // Then:
     StatMap<LeafOperator.StatKey> leafStats = operator.copyStatMaps();
-    assertTrue(leafStats.getStringSet(LeafOperator.StatKey.EARLY_TERMINATION_REASONS).isEmpty());
+    assertThat(leafStats.getStringSet(LeafOperator.StatKey.EARLY_TERMINATION_REASONS)).isEmpty();
 
     BrokerResponseNativeV2 brokerResponse = new BrokerResponseNativeV2();
     MultiStageOperator.Type.LEAF.mergeInto(brokerResponse, leafStats);
-    assertTrue(brokerResponse.getEarlyTerminationReasons().isEmpty());
-    assertFalse(brokerResponse.isPartialResult());
+    assertThat(brokerResponse.getEarlyTerminationReasons()).isEmpty();
+    assertThat(brokerResponse.isPartialResult()).isFalse();
 
     operator.close();
   }
@@ -829,9 +824,8 @@ public class LeafOperatorTest {
 
     // Then:
     List<Object[]> rows = ((MseBlock.Data) resultBlock).asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
-    assertEquals(rows.get(0), new Object[]{2L, 10.0});
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the aggregation block");
+    assertThat(rows).containsExactly(new Object[]{2L, 10.0});
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the aggregation block").isTrue();
 
     operator.close();
   }
@@ -867,24 +861,22 @@ public class LeafOperatorTest {
 
     // Then:
     RowHeapDataBlock rowBlock = ((MseBlock.Data) resultBlock).asRowHeap();
-    assertTrue(rowBlock.isTableBacked());
-    assertEquals(rowBlock.getNumRows(), 2);
+    assertThat(rowBlock.isTableBacked()).isTrue();
+    assertThat(rowBlock.getNumRows()).isEqualTo(2);
     verify(table, never()).iterator();
     Iterator<Object[]> iterator = rowBlock.getRowIterator();
-    assertSame(iterator.next(), records.get(0).getValues());
-    assertSame(iterator.next(), records.get(1).getValues());
-    assertFalse(iterator.hasNext());
-    assertSame(rowBlock.getRowIterator().next(), records.get(0).getValues());
+    assertThat(iterator.next()).isSameAs(records.get(0).getValues());
+    assertThat(iterator.next()).isSameAs(records.get(1).getValues());
+    assertThat(iterator).isExhausted();
+    assertThat(rowBlock.getRowIterator().next()).isSameAs(records.get(0).getValues());
     List<Object[]> rows = rowBlock.getRows();
-    assertFalse(rowBlock.isTableBacked());
-    assertEquals(rows.size(), 2);
-    assertEquals(rows.get(0), new Object[]{"a", 3L});
-    assertEquals(rows.get(1), new Object[]{null, 5L});
-    assertSame(rows.get(0), records.get(0).getValues());
-    assertSame(rowBlock.getRows(), rows);
-    assertSame(rowBlock.getRowIterator().next(), rows.get(0));
+    assertThat(rowBlock.isTableBacked()).isFalse();
+    assertThat(rows).containsExactly(new Object[]{"a", 3L}, new Object[]{null, 5L});
+    assertThat(rows.get(0)).isSameAs(records.get(0).getValues());
+    assertThat(rowBlock.getRows()).isSameAs(rows);
+    assertThat(rowBlock.getRowIterator().next()).isSameAs(rows.get(0));
     verify(table, times(3)).iterator();
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the group-by block");
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the group-by block").isTrue();
 
     operator.close();
   }
@@ -914,9 +906,8 @@ public class LeafOperatorTest {
 
     // Then:
     List<Object[]> rows = ((MseBlock.Data) resultBlock).asSerialized().asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
-    assertEquals(rows.get(0), new Object[]{new int[]{1}});
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the aggregation block");
+    assertThat(rows).containsExactly(new Object[]{new int[]{1}});
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the aggregation block").isTrue();
 
     operator.close();
   }
@@ -946,9 +937,9 @@ public class LeafOperatorTest {
 
     // Then: the raw sketch final result is stored as the serialized sketch
     List<Object[]> rows = ((MseBlock.Data) resultBlock).asSerialized().asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
-    assertEquals(rows.get(0)[0], aggFunctions[0].extractFinalResult(hyperLogLog).toString());
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the aggregation block");
+    assertThat(rows).hasSize(1);
+    assertThat(rows.get(0)[0]).isEqualTo(aggFunctions[0].extractFinalResult(hyperLogLog).toString());
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the aggregation block").isTrue();
 
     operator.close();
   }
@@ -973,11 +964,11 @@ public class LeafOperatorTest {
         _executorService)) {
       _operatorRef.set(operator);
       RowHeapDataBlock rowBlock = ((MseBlock.Data) operator.nextBlock()).asRowHeap();
-      assertFalse(rowBlock.isTableBacked());
+      assertThat(rowBlock.isTableBacked()).isFalse();
       List<Object[]> rows = rowBlock.asSerialized().asRowHeap().getRows();
-      assertEquals(rows.get(0), new Object[]{"a", finalResult.toString()});
-      assertEquals(rows.get(1), new Object[]{null, null});
-      assertTrue(operator.nextBlock().isEos());
+      assertThat(rows.get(0)).containsExactly("a", finalResult.toString());
+      assertThat(rows.get(1)).containsExactly(null, null);
+      assertThat(operator.nextBlock().isEos()).isTrue();
     }
   }
 
@@ -997,14 +988,14 @@ public class LeafOperatorTest {
         outputSchema, queryExecutor, _executorService)) {
       _operatorRef.set(operator);
       RowHeapDataBlock rowBlock = ((MseBlock.Data) operator.nextBlock()).asRowHeap();
-      assertFalse(rowBlock.isTableBacked());
+      assertThat(rowBlock.isTableBacked()).isFalse();
       verify(table).iterator();
       List<Object[]> rows = rowBlock.getRows();
-      assertEquals(rows.get(0), new Object[]{"a", 3L});
-      assertEquals(rows.get(1), new Object[]{null, null});
-      assertSame(rows.get(0), records.get(0).getValues());
-      assertEquals(rowBlock.getDataSchema(), outputSchema);
-      assertTrue(operator.nextBlock().isEos());
+      assertThat(rows.get(0)).containsExactly("a", 3L);
+      assertThat(rows.get(1)).containsExactly(null, null);
+      assertThat(rows.get(0)).isSameAs(records.get(0).getValues());
+      assertThat(rowBlock.getDataSchema()).isEqualTo(outputSchema);
+      assertThat(operator.nextBlock().isEos()).isTrue();
     }
   }
 
@@ -1029,24 +1020,23 @@ public class LeafOperatorTest {
       RowHeapDataBlock rowBlock = ((MseBlock.Data) operator.nextBlock()).asRowHeap();
       verify(table, never()).iterator();
       // Hash exchange still relies on the deprecated aggregation-function attachment for intermediate-result serde.
-      assertSame(rowBlock.getAggFunctions(), aggFunctions);
-      assertSame(rowBlock.getRowIterator().next()[1], bitmap);
+      assertThat(rowBlock.getAggFunctions()).isSameAs(aggFunctions);
+      assertThat(rowBlock.getRowIterator().next()[1]).isSameAs(bitmap);
       RowHeapDataBlock copy = rowBlock.copyObjectColumns();
-      assertTrue(rowBlock.isTableBacked());
+      assertThat(rowBlock.isTableBacked()).isTrue();
       Object[] copiedRow = copy.getRows().get(0);
-      assertNotSame(copiedRow, records.get(0).getValues());
-      assertNotSame(copiedRow[1], bitmap);
-      assertEquals(copiedRow[1], bitmap);
+      assertThat(copiedRow).isNotSameAs(records.get(0).getValues());
+      assertThat(copiedRow[1]).isNotSameAs(bitmap).isEqualTo(bitmap);
       bitmap.add(3);
-      assertEquals(copiedRow[1], RoaringBitmap.bitmapOf(1, 2));
-      assertEquals(copy.getRows().get(1), new Object[]{null, null});
+      assertThat(copiedRow[1]).isEqualTo(RoaringBitmap.bitmapOf(1, 2));
+      assertThat(copy.getRows().get(1)).containsExactly(null, null);
       DataBlock serialized = rowBlock.asSerialized().getDataBlock();
-      assertFalse(rowBlock.isTableBacked());
-      assertEquals(serialized.getNumberOfRows(), 2);
-      assertEquals(aggFunctions[0].deserializeIntermediateResult(serialized.getCustomObject(0, 1)), bitmap);
-      assertTrue(serialized.getNullRowIds(0).contains(1));
-      assertNull(serialized.getCustomObject(1, 1));
-      assertTrue(operator.nextBlock().isEos());
+      assertThat(rowBlock.isTableBacked()).isFalse();
+      assertThat(serialized.getNumberOfRows()).isEqualTo(2);
+      assertThat(aggFunctions[0].deserializeIntermediateResult(serialized.getCustomObject(0, 1))).isEqualTo(bitmap);
+      assertThat(serialized.getNullRowIds(0).contains(1)).isTrue();
+      assertThat(serialized.getCustomObject(1, 1)).isNull();
+      assertThat(operator.nextBlock().isEos()).isTrue();
     }
   }
 
@@ -1075,11 +1065,8 @@ public class LeafOperatorTest {
 
     // Then:
     List<Object[]> rows = ((MseBlock.Data) resultBlock).asRowHeap().getRows();
-    assertEquals(rows.size(), 3);
-    assertEquals(rows.get(0), new Object[]{1});
-    assertEquals(rows.get(1), new Object[]{2});
-    assertEquals(rows.get(2), new Object[]{3});
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the distinct block");
+    assertThat(rows).containsExactly(new Object[]{1}, new Object[]{2}, new Object[]{3});
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the distinct block").isTrue();
 
     operator.close();
   }
@@ -1099,19 +1086,19 @@ public class LeafOperatorTest {
     _operatorRef.set(operator);
 
     // When:
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the metadata block");
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the metadata block").isTrue();
 
     // Then:
     StatMap<LeafOperator.StatKey> leafStats = operator.copyStatMaps();
-    assertTrue(leafStats.getBoolean(LeafOperator.StatKey.LITE_MODE_LEAF_STAGE_LIMIT_REACHED));
+    assertThat(leafStats.getBoolean(LeafOperator.StatKey.LITE_MODE_LEAF_STAGE_LIMIT_REACHED)).isTrue();
 
     BrokerResponseNativeV2 brokerResponse = new BrokerResponseNativeV2();
     MultiStageOperator.Type.LEAF.mergeInto(brokerResponse, leafStats);
-    assertTrue(brokerResponse.isMseLiteLeafStageLimitReached());
-    assertTrue(brokerResponse.isPartialResult());
+    assertThat(brokerResponse.isMseLiteLeafStageLimitReached()).isTrue();
+    assertThat(brokerResponse.isPartialResult()).isTrue();
     JsonNode responseJson = JsonUtils.objectToJsonNode(brokerResponse);
-    assertTrue(responseJson.path("mseLiteLeafStageLimitReached").asBoolean(false));
-    assertTrue(responseJson.path("partialResult").asBoolean(false));
+    assertThat(responseJson.path("mseLiteLeafStageLimitReached").asBoolean(false)).isTrue();
+    assertThat(responseJson.path("partialResult").asBoolean(false)).isTrue();
 
     operator.close();
   }
@@ -1129,16 +1116,16 @@ public class LeafOperatorTest {
     _operatorRef.set(operator);
 
     // When:
-    assertTrue(operator.nextBlock().isEos(), "Expected EOS after reading the metadata block");
+    assertThat(operator.nextBlock().isEos()).as("Expected EOS after reading the metadata block").isTrue();
 
     // Then:
     StatMap<LeafOperator.StatKey> leafStats = operator.copyStatMaps();
-    assertFalse(leafStats.getBoolean(LeafOperator.StatKey.LITE_MODE_LEAF_STAGE_LIMIT_REACHED));
+    assertThat(leafStats.getBoolean(LeafOperator.StatKey.LITE_MODE_LEAF_STAGE_LIMIT_REACHED)).isFalse();
 
     BrokerResponseNativeV2 brokerResponse = new BrokerResponseNativeV2();
     MultiStageOperator.Type.LEAF.mergeInto(brokerResponse, leafStats);
-    assertFalse(brokerResponse.isMseLiteLeafStageLimitReached());
-    assertFalse(brokerResponse.isPartialResult());
+    assertThat(brokerResponse.isMseLiteLeafStageLimitReached()).isFalse();
+    assertThat(brokerResponse.isPartialResult()).isFalse();
 
     operator.close();
   }
@@ -1165,7 +1152,7 @@ public class LeafOperatorTest {
     MseBlock block = operator.nextBlock();
     assertNumGroupsLimitError(block);
     String message = ((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
-    assertTrue(message.contains("stops at 10 groups per segment"), message);
+    assertThat(message).contains("stops at 10 groups per segment");
     operator.close();
   }
 
@@ -1185,7 +1172,7 @@ public class LeafOperatorTest {
     assertNumGroupsLimitError(aggBlock);
     String aggMessage =
         ((ErrorMseBlock) aggBlock).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
-    assertTrue(aggMessage.contains("stops at 25 groups per segment"), aggMessage);
+    assertThat(aggMessage).contains("stops at 25 groups per segment");
     aggOperator.close();
 
     MvAggregateNode mvBoundary = new MvAggregateNode(0, GROUP_BY_SCHEMA, nodeHint, List.of(), List.of(), List.of(),
@@ -1197,7 +1184,7 @@ public class LeafOperatorTest {
     MseBlock mvBlock = mvOperator.nextBlock();
     assertNumGroupsLimitError(mvBlock);
     String mvMessage = ((ErrorMseBlock) mvBlock).getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
-    assertTrue(mvMessage.contains("stops at 25 groups per segment"), mvMessage);
+    assertThat(mvMessage).contains("stops at 25 groups per segment");
     mvOperator.close();
   }
 
@@ -1221,7 +1208,7 @@ public class LeafOperatorTest {
         aggregateBoundary(null), queryExecutor);
 
     MseBlock block = operator.nextBlock();
-    assertEquals(errorReturned.getCount(), 1, "The SSE must still be running when the leaf fails");
+    assertThat(errorReturned.getCount()).as("The SSE must still be running when the leaf fails").isEqualTo(1);
     errorReturned.countDown();
     assertNumGroupsLimitError(block);
     operator.close();
@@ -1244,7 +1231,7 @@ public class LeafOperatorTest {
     LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"),
         mock(PlanNode.class), mockQueryExecutor(List.of(), numGroupsLimitReachedMetadata()));
 
-    assertTrue(operator.nextBlock().isEos());
+    assertThat(operator.nextBlock().isEos()).isTrue();
     operator.close();
   }
 
@@ -1257,8 +1244,8 @@ public class LeafOperatorTest {
         metadataBlock);
 
     MseBlock block = operator.nextBlock();
-    assertTrue(block.isError(), "Expected an error block but got: " + block);
-    assertEquals(((ErrorMseBlock) block).getMainErrorCode(), QueryErrorCode.SERVER_SEGMENT_MISSING);
+    assertThat(block.isError()).as("Expected an error block but got: " + block).isTrue();
+    assertThat(((ErrorMseBlock) block).getMainErrorCode()).isEqualTo(QueryErrorCode.SERVER_SEGMENT_MISSING);
     operator.close();
   }
 
@@ -1266,8 +1253,8 @@ public class LeafOperatorTest {
   public void shouldReportNumGroupsLimitWithoutErrorOnNumGroupsLimit() {
     LeafOperator operator = groupByLeaf(Map.of(), null, List.of(), numGroupsLimitReachedMetadata());
 
-    assertTrue(operator.nextBlock().isEos());
-    assertTrue(operator.copyStatMaps().getBoolean(LeafOperator.StatKey.NUM_GROUPS_LIMIT_REACHED));
+    assertThat(operator.nextBlock().isEos()).isTrue();
+    assertThat(operator.copyStatMaps().getBoolean(LeafOperator.StatKey.NUM_GROUPS_LIMIT_REACHED)).isTrue();
     operator.close();
   }
 
@@ -1276,7 +1263,7 @@ public class LeafOperatorTest {
     LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"), null, List.of(),
         new InstanceResponseBlock(new MetadataResultsBlock()));
 
-    assertTrue(operator.nextBlock().isEos());
+    assertThat(operator.nextBlock().isEos()).isTrue();
     operator.close();
   }
 
@@ -1287,7 +1274,7 @@ public class LeafOperatorTest {
     LeafOperator operator = groupByLeaf(Map.of(QueryOptionKey.ERROR_ON_NUM_GROUPS_LIMIT, "true"), "false",
         List.of(), numGroupsLimitReachedMetadata());
 
-    assertTrue(operator.nextBlock().isEos());
+    assertThat(operator.nextBlock().isEos()).isTrue();
     operator.close();
   }
 
@@ -1333,11 +1320,11 @@ public class LeafOperatorTest {
   }
 
   private static void assertNumGroupsLimitError(MseBlock block) {
-    assertTrue(block.isError(), "Expected an error block but got: " + block);
+    assertThat(block.isError()).as("Expected an error block but got: " + block).isTrue();
     ErrorMseBlock errorBlock = (ErrorMseBlock) block;
-    assertEquals(errorBlock.getMainErrorCode(), QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+    assertThat(errorBlock.getMainErrorCode()).isEqualTo(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
     String message = errorBlock.getErrorMessages().get(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
-    assertTrue(message.contains("NUM_GROUPS_LIMIT has been reached"), message);
-    assertTrue(message.contains("numGroupsLimit query option or the num_groups_limit hint"), message);
+    assertThat(message)
+        .contains("NUM_GROUPS_LIMIT has been reached", "numGroupsLimit query option or the num_groups_limit hint");
   }
 }

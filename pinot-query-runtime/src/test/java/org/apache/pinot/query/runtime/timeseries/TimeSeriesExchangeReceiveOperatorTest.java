@@ -35,7 +35,9 @@ import org.apache.pinot.tsdb.spi.series.TimeSeries;
 import org.apache.pinot.tsdb.spi.series.TimeSeriesBlock;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
 
 
 public class TimeSeriesExchangeReceiveOperatorTest {
@@ -61,13 +63,14 @@ public class TimeSeriesExchangeReceiveOperatorTest {
 
       TimeSeriesBlock block = operator.nextBlock();
 
-      assertTrue(System.currentTimeMillis() - startMs < 10_000L, "must not wait for the deadline");
-      assertEquals(block.getTimeBuckets(), TIME_BUCKETS);
-      assertTrue(block.getSeriesMap().isEmpty());
-      assertTrue(block.getExceptions().isEmpty());
+      assertThat(System.currentTimeMillis() - startMs).as("must not wait for the deadline").isLessThan(10_000L);
+      assertThat(block.getTimeBuckets()).isEqualTo(TIME_BUCKETS);
+      assertThat(block.getSeriesMap()).isEmpty();
+      assertThat(block.getExceptions()).isEmpty();
     }
-    assertThrows(IllegalArgumentException.class, () -> new TimeSeriesExchangeReceiveOperator(blockingQueue,
-        deadlineMs, 0, SUM_AGG_INFO, SERIES_BUILDER_FACTORY, null));
+    assertThatThrownBy(() -> new TimeSeriesExchangeReceiveOperator(blockingQueue,
+        deadlineMs, 0, SUM_AGG_INFO, SERIES_BUILDER_FACTORY, null))
+        .isInstanceOf(IllegalArgumentException.class);
   }
 
   @Test
@@ -78,10 +81,10 @@ public class TimeSeriesExchangeReceiveOperatorTest {
 
       TimeSeriesBlock block = operator.nextBlock();
 
-      assertEquals(block.getTimeBuckets(), TIME_BUCKETS);
-      assertTrue(block.getSeriesMap().isEmpty());
-      assertEquals(block.getExceptions().size(), 1);
-      assertEquals(block.getExceptions().get(0).getErrorCode(), QueryErrorCode.SERVER_NOT_RESPONDING);
+      assertThat(block.getTimeBuckets()).isEqualTo(TIME_BUCKETS);
+      assertThat(block.getSeriesMap()).isEmpty();
+      assertThat(block.getExceptions()).hasSize(1);
+      assertThat(block.getExceptions().get(0).getErrorCode()).isEqualTo(QueryErrorCode.SERVER_NOT_RESPONDING);
     }
   }
 
@@ -96,17 +99,20 @@ public class TimeSeriesExchangeReceiveOperatorTest {
     // Run test
     TimeSeriesBlock block = operator.nextBlock();
     // Validate results
-    assertEquals(block.getSeriesMap().size(), 2);
-    assertTrue(block.getSeriesMap().containsKey(CHICAGO_SERIES_HASH), "Chicago series not present in received block");
-    assertTrue(block.getSeriesMap().containsKey(SF_SERIES_HASH), "SF series not present in received block");
-    assertEquals(block.getSeriesMap().get(CHICAGO_SERIES_HASH).size(), 1, "Expected 1 series for Chicago");
-    assertEquals(block.getSeriesMap().get(SF_SERIES_HASH).size(), 1, "Expected 1 series for SF");
+    assertThat(block.getSeriesMap())
+        .hasSize(2)
+        .as("Chicago series not present in received block")
+        .containsKey(CHICAGO_SERIES_HASH)
+        .as("SF series not present in received block")
+        .containsKey(SF_SERIES_HASH);
+    assertThat(block.getSeriesMap().get(CHICAGO_SERIES_HASH)).as("Expected 1 series for Chicago").hasSize(1);
+    assertThat(block.getSeriesMap().get(SF_SERIES_HASH)).as("Expected 1 series for SF").hasSize(1);
     // Ensure Chicago had series addition performed
     Double[] chicagoSeriesValues = block.getSeriesMap().get(CHICAGO_SERIES_HASH).get(0).getDoubleValues();
-    assertEquals(chicagoSeriesValues, new Double[]{20.0, 20.0, 20.0, 20.0});
+    assertThat(chicagoSeriesValues).containsExactly(20.0, 20.0, 20.0, 20.0);
     // Ensure SF had input series unmodified
     Double[] sanFranciscoSeriesValues = block.getSeriesMap().get(SF_SERIES_HASH).get(0).getDoubleValues();
-    assertEquals(sanFranciscoSeriesValues, new Double[]{10.0, 10.0, 10.0, 10.0});
+    assertThat(sanFranciscoSeriesValues).containsExactly(10.0, 10.0, 10.0, 10.0);
   }
 
   @Test
@@ -120,19 +126,22 @@ public class TimeSeriesExchangeReceiveOperatorTest {
     // Run test
     TimeSeriesBlock block = operator.nextBlock();
     // Validate results
-    assertEquals(block.getSeriesMap().size(), 2);
-    assertTrue(block.getSeriesMap().containsKey(CHICAGO_SERIES_HASH), "Chicago series not present in received block");
-    assertTrue(block.getSeriesMap().containsKey(SF_SERIES_HASH), "SF series not present in received block");
-    assertEquals(block.getSeriesMap().get(CHICAGO_SERIES_HASH).size(), 2, "Expected 2 series for Chicago");
-    assertEquals(block.getSeriesMap().get(SF_SERIES_HASH).size(), 1, "Expected 1 series for SF");
+    assertThat(block.getSeriesMap())
+        .hasSize(2)
+        .as("Chicago series not present in received block")
+        .containsKey(CHICAGO_SERIES_HASH)
+        .as("SF series not present in received block")
+        .containsKey(SF_SERIES_HASH);
+    assertThat(block.getSeriesMap().get(CHICAGO_SERIES_HASH)).as("Expected 2 series for Chicago").hasSize(2);
+    assertThat(block.getSeriesMap().get(SF_SERIES_HASH)).as("Expected 1 series for SF").hasSize(1);
     // Ensure Chicago has unmodified series values
     Double[] firstChicagoSeriesValues = block.getSeriesMap().get(CHICAGO_SERIES_HASH).get(0).getDoubleValues();
     Double[] secondChicagoSeriesValues = block.getSeriesMap().get(CHICAGO_SERIES_HASH).get(1).getDoubleValues();
-    assertEquals(firstChicagoSeriesValues, new Double[]{10.0, 10.0, 10.0, 10.0});
-    assertEquals(secondChicagoSeriesValues, new Double[]{10.0, 10.0, 10.0, 10.0});
+    assertThat(firstChicagoSeriesValues).containsExactly(10.0, 10.0, 10.0, 10.0);
+    assertThat(secondChicagoSeriesValues).containsExactly(10.0, 10.0, 10.0, 10.0);
     // Ensure SF has input unmodified series values
     Double[] sanFranciscoSeriesValues = block.getSeriesMap().get(SF_SERIES_HASH).get(0).getDoubleValues();
-    assertEquals(sanFranciscoSeriesValues, new Double[]{10.0, 10.0, 10.0, 10.0});
+    assertThat(sanFranciscoSeriesValues).containsExactly(10.0, 10.0, 10.0, 10.0);
   }
 
   @Test
@@ -142,23 +151,13 @@ public class TimeSeriesExchangeReceiveOperatorTest {
     ArrayBlockingQueue<Object> blockingQueue = new ArrayBlockingQueue<>(NUM_SERVERS_QUERIED);
     blockingQueue.add(new TimeoutException("Test error"));
     // Run test with aggregation
-    try {
-      TimeSeriesExchangeReceiveOperator operator = new TimeSeriesExchangeReceiveOperator(blockingQueue, deadlineMs,
-          NUM_SERVERS_QUERIED, SUM_AGG_INFO, SERIES_BUILDER_FACTORY, TIME_BUCKETS);
-      TimeSeriesBlock block = operator.nextBlock();
-      fail();
-    } catch (Throwable t) {
-      assertEquals(t.getMessage(), "Test error");
-    }
+    assertThatThrownBy(() -> new TimeSeriesExchangeReceiveOperator(blockingQueue, deadlineMs, NUM_SERVERS_QUERIED,
+        SUM_AGG_INFO, SERIES_BUILDER_FACTORY, TIME_BUCKETS).nextBlock())
+        .hasMessage("Test error");
     blockingQueue.add(new TimeoutException("Test error"));
-    try {
-      TimeSeriesExchangeReceiveOperator operator = new TimeSeriesExchangeReceiveOperator(blockingQueue, deadlineMs,
-          NUM_SERVERS_QUERIED, null, SERIES_BUILDER_FACTORY, TIME_BUCKETS);
-      TimeSeriesBlock block = operator.nextBlock();
-      fail();
-    } catch (Throwable t) {
-      assertEquals(t.getMessage(), "Test error");
-    }
+    assertThatThrownBy(() -> new TimeSeriesExchangeReceiveOperator(blockingQueue, deadlineMs, NUM_SERVERS_QUERIED,
+        null, SERIES_BUILDER_FACTORY, TIME_BUCKETS).nextBlock())
+        .hasMessage("Test error");
   }
 
   private List<TimeSeriesBlock> generateTimeSeriesBlocks() {

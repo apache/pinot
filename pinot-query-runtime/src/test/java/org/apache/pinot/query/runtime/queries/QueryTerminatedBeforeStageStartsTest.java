@@ -46,9 +46,7 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// A server can terminate a query before some of its stages run, for example when the resource accountant kills the
@@ -168,11 +166,12 @@ public class QueryTerminatedBeforeStageStartsTest extends QueryRunnerTestBase {
   private static void assertKillReported(QueryDispatcher.QueryResult result, long fromTimeMs) {
     long elapsedMs = System.currentTimeMillis() - fromTimeMs;
     QueryProcessingException processingException = result.getProcessingException();
-    assertNotNull(processingException, "Expected the query to fail");
-    assertEquals(processingException.getErrorCode(), QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.getId(),
-        "Unexpected error after " + elapsedMs + "ms: " + processingException.getMessage());
-    assertTrue(processingException.getMessage().contains(KILL_MESSAGE), processingException.getMessage());
-    assertTrue(elapsedMs < MAX_REPORT_TIME_MS, "The kill was reported after " + elapsedMs + "ms");
+    assertThat(processingException).as("Expected the query to fail").isNotNull();
+    assertThat(processingException.getErrorCode())
+        .as("Unexpected error after " + elapsedMs + "ms: " + processingException.getMessage())
+        .isEqualTo(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED.getId());
+    assertThat(processingException.getMessage()).contains(KILL_MESSAGE);
+    assertThat(elapsedMs).as("Time until the kill was reported").isLessThan(MAX_REPORT_TIME_MS);
   }
 
   /// Like the query server, each server runs all the stages of the query in one execution context.

@@ -36,9 +36,7 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Proves the mailbox server's keep-alive **enforcement** actually changes behaviour, which the
@@ -83,18 +81,21 @@ public class MailboxServerPermitKeepAliveBehaviorTest {
       OpenStream onPermissive = openStream(toPermissive);
       OpenStream onRestrictive = openStream(toRestrictive);
 
-      assertTrue(onRestrictive.awaitTermination(WINDOW_MS),
-          "a server that does not permit the client's ping rate must end the stream; without the "
-              + "permit knob this is what every mailbox channel would do once the interval is tuned down");
+      assertThat(onRestrictive.awaitTermination(WINDOW_MS))
+          .as("a server that does not permit the client's ping rate must end the stream; without the "
+              + "permit knob this is what every mailbox channel would do once the interval is tuned down")
+          .isTrue();
       Throwable rejection = onRestrictive._error.get();
-      assertNotNull(rejection);
-      assertTrue(String.valueOf(Status.fromThrowable(rejection).getDescription()).contains("too_many_pings"),
-          "expected GOAWAY(ENHANCE_YOUR_CALM) for too_many_pings, got: " + rejection);
+      assertThat(rejection).isNotNull();
+      assertThat(String.valueOf(Status.fromThrowable(rejection).getDescription()))
+          .as("expected GOAWAY(ENHANCE_YOUR_CALM) for too_many_pings, got: " + rejection)
+          .contains("too_many_pings");
 
       // Same client, same interval, same window — the only difference is the permit.
-      assertNull(onPermissive._error.get(),
-          "the permitted server must keep the stream; if this fails the permit is not reaching the "
-              + "gRPC server builder");
+      assertThat(onPermissive._error.get())
+          .as("the permitted server must keep the stream; if this fails the permit is not reaching the "
+              + "gRPC server builder")
+          .isNull();
     } finally {
       toPermissive.shutdownNow();
       toRestrictive.shutdownNow();

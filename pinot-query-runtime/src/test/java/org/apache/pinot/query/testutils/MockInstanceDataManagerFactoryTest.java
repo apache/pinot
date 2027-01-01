@@ -28,8 +28,7 @@ import org.apache.pinot.spi.data.Schema;
 import org.apache.pinot.spi.data.readers.GenericRow;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertNotEquals;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Verifies filesystem isolation between mock factories. Each test owns its factories and segment files.
@@ -53,16 +52,20 @@ public class MockInstanceDataManagerFactoryTest {
     File firstSegmentDir = firstSegment.getSegmentMetadata().getIndexDir();
     ImmutableSegment secondSegment = null;
     try {
-      assertTrue(firstSegmentDir.isDirectory());
+      assertThat(firstSegmentDir).isDirectory();
       MockInstanceDataManagerFactory secondFactory = new MockInstanceDataManagerFactory(serverName);
       secondFactory.registerTable(schema, tableName);
-      assertTrue(firstSegmentDir.isDirectory(), "Registering another factory must preserve existing segment files");
+      assertThat(firstSegmentDir)
+          .as("Registering another factory must preserve existing segment files")
+          .isDirectory();
 
       secondSegment = secondFactory.addSegment(tableName, rows);
       File secondSegmentDir = secondSegment.getSegmentMetadata().getIndexDir();
-      assertTrue(secondSegmentDir.isDirectory());
-      assertNotEquals(firstSegmentDir.getParentFile(), secondSegmentDir.getParentFile());
-      assertTrue(firstSegmentDir.isDirectory(), "Building another factory's segment must preserve existing files");
+      assertThat(secondSegmentDir).isDirectory();
+      assertThat(firstSegmentDir.getParentFile()).isNotEqualTo(secondSegmentDir.getParentFile());
+      assertThat(firstSegmentDir)
+          .as("Building another factory's segment must preserve existing files")
+          .isDirectory();
     } finally {
       firstSegment.destroy();
       FileUtils.deleteDirectory(firstSegmentDir.getParentFile());

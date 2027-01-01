@@ -34,10 +34,9 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
 
 
 // TODO: Add more tests.
@@ -82,13 +81,13 @@ public class NonEquiJoinOperatorTest {
         });
     NonEquiJoinOperator operator = getOperator(leftSchema, resultSchema, JoinRelType.INNER, List.of());
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 6);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 2, "Aa"});
-    assertEquals(resultRows.get(1), new Object[]{1, "Aa", 2, "BB"});
-    assertEquals(resultRows.get(2), new Object[]{1, "Aa", 3, "BB"});
-    assertEquals(resultRows.get(3), new Object[]{2, "BB", 2, "Aa"});
-    assertEquals(resultRows.get(4), new Object[]{2, "BB", 2, "BB"});
-    assertEquals(resultRows.get(5), new Object[]{2, "BB", 3, "BB"});
+    assertThat(resultRows).containsExactly(
+        new Object[]{1, "Aa", 2, "Aa"},
+        new Object[]{1, "Aa", 2, "BB"},
+        new Object[]{1, "Aa", 3, "BB"},
+        new Object[]{2, "BB", 2, "Aa"},
+        new Object[]{2, "BB", 2, "BB"},
+        new Object[]{2, "BB", 3, "BB"});
   }
 
   @Test
@@ -114,10 +113,10 @@ public class NonEquiJoinOperatorTest {
         });
     NonEquiJoinOperator operator = getOperator(leftSchema, resultSchema, JoinRelType.INNER, nonEquiConditions);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 2, "BB"});
-    assertEquals(resultRows.get(1), new Object[]{1, "Aa", 3, "BB"});
-    assertEquals(resultRows.get(2), new Object[]{2, "BB", 2, "Aa"});
+    assertThat(resultRows).containsExactly(
+        new Object[]{1, "Aa", 2, "BB"},
+        new Object[]{1, "Aa", 3, "BB"},
+        new Object[]{2, "BB", 2, "Aa"});
   }
 
   @Test
@@ -143,9 +142,7 @@ public class NonEquiJoinOperatorTest {
         });
     NonEquiJoinOperator operator = getOperator(leftSchema, resultSchema, JoinRelType.INNER, nonEquiConditions);
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 2, "Aa"});
-    assertEquals(resultRows.get(1), new Object[]{2, "BB", 1, "BB"});
+    assertThat(resultRows).containsExactly(new Object[]{1, "Aa", 2, "Aa"}, new Object[]{2, "BB", 1, "BB"});
   }
 
   private NonEquiJoinOperator getOperator(DataSchema leftSchema, DataSchema resultSchema, JoinRelType joinType,
@@ -186,12 +183,12 @@ public class NonEquiJoinOperatorTest {
     // left(2) < right(5): match -> (2, "BB", 5, "CC")
     // right(2) matched by left(1), right(5) matched by left(1) and left(2)
     // So no unmatched right rows
-    assertEquals(resultRows.size(), 3);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 2, "Aa"});
-    assertEquals(resultRows.get(1), new Object[]{1, "Aa", 5, "CC"});
-    assertEquals(resultRows.get(2), new Object[]{2, "BB", 5, "CC"});
+    assertThat(resultRows).containsExactly(
+        new Object[]{1, "Aa", 2, "Aa"},
+        new Object[]{1, "Aa", 5, "CC"},
+        new Object[]{2, "BB", 5, "CC"});
 
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -222,15 +219,13 @@ public class NonEquiJoinOperatorTest {
     // left(5) < right(2): no (5 < 2 false)
     // left(5) < right(10): yes -> (5, "Aa", 10, "CC")
     // right(2) is unmatched
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{5, "Aa", 10, "CC"});
+    assertThat(resultRows).containsExactly(new Object[]{5, "Aa", 10, "CC"});
     // Second block: unmatched right rows
     MseBlock secondBlock = operator.nextBlock();
     List<Object[]> unmatchedRightRows = ((MseBlock.Data) secondBlock).asRowHeap().getRows();
-    assertEquals(unmatchedRightRows.size(), 1);
-    assertEquals(unmatchedRightRows.get(0), new Object[]{null, null, 2, "BB"});
+    assertThat(unmatchedRightRows).containsExactly(new Object[]{null, null, 2, "BB"});
 
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   @Test
@@ -264,16 +259,13 @@ public class NonEquiJoinOperatorTest {
     // left(10) < right(0): no
     // left(10) has no match -> emitted with nulls on right: (10, "BB", null, null)
     // right(5) matched by left(1), right(0) has no match
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{1, "Aa", 5, "CC"});
-    assertEquals(resultRows.get(1), new Object[]{10, "BB", null, null});
+    assertThat(resultRows).containsExactly(new Object[]{1, "Aa", 5, "CC"}, new Object[]{10, "BB", null, null});
     // Second block: unmatched right rows
     MseBlock secondBlock = operator.nextBlock();
     List<Object[]> unmatchedRightRows = ((MseBlock.Data) secondBlock).asRowHeap().getRows();
-    assertEquals(unmatchedRightRows.size(), 1);
-    assertEquals(unmatchedRightRows.get(0), new Object[]{null, null, 0, "DD"});
+    assertThat(unmatchedRightRows).containsExactly(new Object[]{null, null, 0, "DD"});
 
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   private NonEquiJoinOperator getOperator(DataSchema leftSchema, DataSchema resultSchema, JoinRelType joinType,

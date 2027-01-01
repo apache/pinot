@@ -24,28 +24,25 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class GrpcKeepAliveConfigTest {
 
   @Test
   public void testDisabledWhenTimeNotPositive() {
-    assertFalse(GrpcKeepAliveConfig.DISABLED.isEnabled());
-    assertFalse(new GrpcKeepAliveConfig(0, 30_000, false).isEnabled());
-    assertFalse(new GrpcKeepAliveConfig(-1, 30_000, false).isEnabled());
+    assertThat(GrpcKeepAliveConfig.DISABLED.isEnabled()).isFalse();
+    assertThat(new GrpcKeepAliveConfig(0, 30_000, false).isEnabled()).isFalse();
+    assertThat(new GrpcKeepAliveConfig(-1, 30_000, false).isEnabled()).isFalse();
   }
 
   @Test
   public void testEnabledExposesSettings() {
     GrpcKeepAliveConfig config = new GrpcKeepAliveConfig(300_000, 30_000, true);
-    assertTrue(config.isEnabled());
-    assertEquals(config.timeMs(), 300_000);
-    assertEquals(config.timeoutMs(), 30_000);
-    assertTrue(config.withoutCalls());
+    assertThat(config.isEnabled()).isTrue();
+    assertThat(config.timeMs()).isEqualTo(300_000);
+    assertThat(config.timeoutMs()).isEqualTo(30_000);
+    assertThat(config.withoutCalls()).isTrue();
   }
 
   /// A zero or negative timeout is only rejected when keep-alive is on: gRPC would throw on it, while
@@ -58,7 +55,7 @@ public class GrpcKeepAliveConfigTest {
 
   @Test
   public void testDisabledAllowsAnyTimeout() {
-    assertFalse(new GrpcKeepAliveConfig(-1, 0, false).isEnabled());
+    assertThat(new GrpcKeepAliveConfig(-1, 0, false).isEnabled()).isFalse();
   }
 
   /// The whole point of routing both call sites through `configure`: a disabled policy must not reach gRPC, which
@@ -66,14 +63,14 @@ public class GrpcKeepAliveConfigTest {
   @Test
   public void testConfigureIsNoOpWhenDisabled() {
     NettyChannelBuilder builder = NettyChannelBuilder.forAddress("localhost", 12345).usePlaintext();
-    assertSame(GrpcKeepAliveConfig.DISABLED.configure(builder), builder);
+    assertThat(GrpcKeepAliveConfig.DISABLED.configure(builder)).isSameAs(builder);
     builder.build().shutdownNow();
   }
 
   @Test
   public void testConfigureAppliesWhenEnabled() {
     NettyChannelBuilder builder = NettyChannelBuilder.forAddress("localhost", 12345).usePlaintext();
-    assertSame(new GrpcKeepAliveConfig(30_000, 5_000, true).configure(builder), builder);
+    assertThat(new GrpcKeepAliveConfig(30_000, 5_000, true).configure(builder)).isSameAs(builder);
     builder.build().shutdownNow();
   }
 
@@ -82,11 +79,11 @@ public class GrpcKeepAliveConfigTest {
   @Test
   public void testForMailboxChannelsDefaults() {
     GrpcKeepAliveConfig config = GrpcKeepAliveConfig.forMailboxChannels(new PinotConfiguration(Map.of()));
-    assertTrue(config.isEnabled(), "mailbox channels must ping by default");
-    assertEquals(config.timeMs(), MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIME_MS);
-    assertEquals(config.timeoutMs(), MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIMEOUT_MS);
+    assertThat(config.isEnabled()).as("mailbox channels must ping by default").isTrue();
+    assertThat(config.timeMs()).isEqualTo(MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIME_MS);
+    assertThat(config.timeoutMs()).isEqualTo(MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIMEOUT_MS);
     // Off by default: pings without an active call are refused by a peer left at Netty's own default.
-    assertFalse(config.withoutCalls());
+    assertThat(config.withoutCalls()).isFalse();
   }
 
   /// The default interval must not exceed what an un-upgraded peer permits, or an upgraded instance
@@ -94,9 +91,9 @@ public class GrpcKeepAliveConfigTest {
   /// upgrade.
   @Test
   public void testDefaultIntervalIsSafeAgainstNettyServerDefault() {
-    assertTrue(MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIME_MS
-            >= MultiStageQueryRunner.DEFAULT_OF_MAILBOX_SERVER_PERMIT_KEEP_ALIVE_TIME_MS,
-        "client keep-alive time must be >= the permit enforced by peers");
+    assertThat(MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIME_MS)
+        .as("client keep-alive time must be >= the permit enforced by peers")
+        .isGreaterThanOrEqualTo(MultiStageQueryRunner.DEFAULT_OF_MAILBOX_SERVER_PERMIT_KEEP_ALIVE_TIME_MS);
   }
 
   @Test
@@ -105,15 +102,15 @@ public class GrpcKeepAliveConfigTest {
         MultiStageQueryRunner.KEY_OF_CHANNEL_KEEP_ALIVE_TIME_MS, 30_000,
         MultiStageQueryRunner.KEY_OF_CHANNEL_KEEP_ALIVE_TIMEOUT_MS, 5_000,
         MultiStageQueryRunner.KEY_OF_CHANNEL_KEEP_ALIVE_WITHOUT_CALLS, true)));
-    assertEquals(config.timeMs(), 30_000);
-    assertEquals(config.timeoutMs(), 5_000);
-    assertTrue(config.withoutCalls());
+    assertThat(config.timeMs()).isEqualTo(30_000);
+    assertThat(config.timeoutMs()).isEqualTo(5_000);
+    assertThat(config.withoutCalls()).isTrue();
   }
 
   @Test
   public void testForMailboxChannelsCanTurnKeepAliveOff() {
     GrpcKeepAliveConfig config = GrpcKeepAliveConfig.forMailboxChannels(new PinotConfiguration(Map.of(
         MultiStageQueryRunner.KEY_OF_CHANNEL_KEEP_ALIVE_TIME_MS, -1)));
-    assertFalse(config.isEnabled());
+    assertThat(config.isEnabled()).isFalse();
   }
 }

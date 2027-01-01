@@ -51,11 +51,9 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
 
 
 /// Mailbox data reaching the wrong server after a receiver's address is handed to another server.
@@ -127,8 +125,9 @@ public class MailboxMisdeliveryTest {
       ReceivingMailbox orphan = swap._serverB.getReceivingMailboxIfPresent(mailboxId);
       return orphan != null && orphan.getNumPendingBlocks() > 0;
     }, 10_000L, "The block for server A never reached server B");
-    assertNull(swap._restartedServerA.getReceivingMailboxIfPresent(mailboxId),
-        "Server A received a stream that the stale channel sent to server B");
+    assertThat(swap._restartedServerA.getReceivingMailboxIfPresent(mailboxId))
+        .as("Server A received a stream that the stale channel sent to server B")
+        .isNull();
   }
 
   /// With the receiver's identity in the plan, B rejects the stream. The sender resets the channel, fails its later
@@ -148,26 +147,26 @@ public class MailboxMisdeliveryTest {
       sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"row"}));
     } catch (QueryException e) {
       // The rejection can arrive before the first send returns
-      assertEquals(e.getErrorCode(), QueryErrorCode.SERVER_NOT_RESPONDING);
+      assertThat(e.getErrorCode()).isEqualTo(QueryErrorCode.SERVER_NOT_RESPONDING);
     }
 
     // A receives an error that says what happened, well before any query deadline
     MseBlock block = awaitBlock(atA);
-    assertTrue(block.isError(), "Expected an error block, got: " + block);
+    assertThat(block.isError()).as("Expected an error block, got: " + block).isTrue();
     String errorMessage = ((ErrorMseBlock) block).getErrorMessages().get(QueryErrorCode.SERVER_NOT_RESPONDING);
-    assertNotNull(errorMessage);
-    assertTrue(errorMessage.contains(SERVER_B_ID) && errorMessage.contains("stale"), errorMessage);
+    assertThat(errorMessage).contains(SERVER_B_ID, "stale");
 
     // B rejected the stream before creating a receiving mailbox for it
-    assertNull(swap._serverB.getReceivingMailboxIfPresent(mailboxId));
-    assertEquals(meterCount(ServerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED), rejectedBefore + 1);
-    assertEquals(meterCount(ServerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED_BY_PEER), rejectedByPeerBefore + 1);
+    assertThat(swap._serverB.getReceivingMailboxIfPresent(mailboxId)).isNull();
+    assertThat(meterCount(ServerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED)).isEqualTo(rejectedBefore + 1);
+    assertThat(meterCount(ServerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED_BY_PEER))
+        .isEqualTo(rejectedByPeerBefore + 1);
 
     // The sender fails the stage instead of sending more data into the void
-    QueryException e = expectThrows(QueryException.class,
-        () -> sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"row"})));
-    assertEquals(e.getErrorCode(), QueryErrorCode.SERVER_NOT_RESPONDING);
-    assertTrue(e.getMessage().contains(SERVER_B_ID), e.getMessage());
+    assertThatThrownBy(() -> sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"row"})))
+        .isInstanceOfSatisfying(QueryException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(QueryErrorCode.SERVER_NOT_RESPONDING))
+        .hasMessageContaining(SERVER_B_ID);
 
     // The channel resolved the hostname again: the next stream reaches A
     String nextMailboxId = nextMailboxId();
@@ -194,7 +193,7 @@ public class MailboxMisdeliveryTest {
       sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"row"}));
     } catch (QueryException e) {
       // The rejection can arrive before the first send returns
-      assertEquals(e.getErrorCode(), QueryErrorCode.SERVER_NOT_RESPONDING);
+      assertThat(e.getErrorCode()).isEqualTo(QueryErrorCode.SERVER_NOT_RESPONDING);
     }
 
     // B rejects the data stream and then the stream with the error for A, and the sender counts both rejections
@@ -202,11 +201,11 @@ public class MailboxMisdeliveryTest {
         aVoid -> meterCount(ServerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED) == rejectedBefore + 2
             && meterCount(ServerMeter.MULTI_STAGE_MISROUTED_REQUESTS_REJECTED_BY_PEER) == rejectedByPeerBefore + 2,
         10_000L, "Server B did not reject the stream with the error for server A");
-    assertNull(atA.poll(), "Server A received a block although every stream reached server B");
-    assertNull(swap._serverB.getReceivingMailboxIfPresent(mailboxId));
-    QueryException e = expectThrows(QueryException.class,
-        () -> sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"row"})));
-    assertEquals(e.getErrorCode(), QueryErrorCode.SERVER_NOT_RESPONDING);
+    assertThat(atA.poll()).as("Server A received a block although every stream reached server B").isNull();
+    assertThat(swap._serverB.getReceivingMailboxIfPresent(mailboxId)).isNull();
+    assertThatThrownBy(() -> sendingMailbox.send(OperatorTestUtil.block(DATA_SCHEMA, new Object[]{"row"})))
+        .isInstanceOfSatisfying(QueryException.class,
+            e -> assertThat(e.getErrorCode()).isEqualTo(QueryErrorCode.SERVER_NOT_RESPONDING));
 
     _dns.map(SERVER_A, swap._restartedServerA.getPort());
     List<String> sentMailboxIds = new ArrayList<>();
@@ -373,8 +372,8 @@ public class MailboxMisdeliveryTest {
   private static void assertReceivesBlockAndEos(MailboxService receiver, String mailboxId) {
     ReceivingMailbox receivingMailbox = readMailbox(receiver, mailboxId);
     MseBlock first = awaitBlock(receivingMailbox);
-    assertTrue(first.isData(), "Expected a data block, got: " + first);
-    assertTrue(awaitBlock(receivingMailbox).isSuccess());
+    assertThat(first.isData()).as("Expected a data block, got: " + first).isTrue();
+    assertThat(awaitBlock(receivingMailbox).isSuccess()).isTrue();
   }
 
   private static long meterCount(ServerMeter meter) {

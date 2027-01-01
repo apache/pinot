@@ -38,10 +38,10 @@ import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.query.runtime.operator.MailboxSendOperator;
 import org.apache.pinot.query.runtime.operator.OpChain;
 import org.apache.pinot.spi.exception.QueryErrorCode;
-import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -94,18 +94,18 @@ public class OpChainConverterDispatcherTest {
 
     OpChain opChain = OpChainConverterDispatcher.sendEarlyError(context, stagePlan, errorBlock);
     try {
-      Assert.assertNotNull(opChain);
-      Assert.assertTrue(opChain.getRoot() instanceof MailboxSendOperator,
-          "Default converter should build a mailbox-send opchain for early errors");
+      assertThat(opChain).isNotNull();
+      assertThat(opChain.getRoot())
+          .as("Default converter should build a mailbox-send opchain for early errors")
+          .isInstanceOf(MailboxSendOperator.class);
       MseBlock block = opChain.getRoot().nextBlock();
-      Assert.assertTrue(block.isError(), "Early-error opchain should immediately emit an error block");
-      Assert.assertTrue(block instanceof ErrorMseBlock);
+      assertThat(block.isError()).as("Early-error opchain should immediately emit an error block").isTrue();
+      assertThat(block).isInstanceOf(ErrorMseBlock.class);
       ErrorMseBlock emittedError = (ErrorMseBlock) block;
       QueryErrorCode mainErrorCode = emittedError.getMainErrorCode();
-      Assert.assertEquals(mainErrorCode, QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
+      assertThat(mainErrorCode).isEqualTo(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED);
       String message = emittedError.getErrorMessages().get(mainErrorCode);
-      Assert.assertTrue(message.contains("simulated pipeline failure"),
-          "Unexpected error message from early-error opchain: " + message);
+      assertThat(message).contains("simulated pipeline failure");
       verify(mailboxService).getSendingMailbox(eq("localhost"), eq(18080), eq(1234L), anyString(), anyLong(), any());
     } finally {
       opChain.close();

@@ -25,8 +25,9 @@ import org.apache.pinot.query.runtime.blocks.MseBlock;
 import org.apache.pinot.query.runtime.operator.BlockListMultiStageOperator;
 import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.OperatorTestUtil;
-import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class IntersectAllOperatorTest {
@@ -57,10 +58,7 @@ public class IntersectAllOperatorTest {
     }
     List<Object[]> resultRows = ((MseBlock.Data) result).asRowHeap().getRows();
     List<Object[]> expectedRows = Arrays.asList(new Object[]{1}, new Object[]{2});
-    Assert.assertEquals(resultRows.size(), expectedRows.size());
-    for (int i = 0; i < resultRows.size(); i++) {
-      Assert.assertEquals(resultRows.get(i), expectedRows.get(i));
-    }
+    assertThat(resultRows).containsExactlyElementsOf(expectedRows);
   }
 
   @Test
@@ -93,9 +91,6 @@ public class IntersectAllOperatorTest {
     }
     List<Object[]> resultRows = ((MseBlock.Data) result).asRowHeap().getRows();
     List<Object[]> expectedRows = Arrays.asList(new Object[]{2}, new Object[]{3}, new Object[]{3});
-    Assert.assertEquals(resultRows.size(), expectedRows.size());
-    for (int i = 0; i < resultRows.size(); i++) {
-      Assert.assertEquals(resultRows.get(i), expectedRows.get(i));
-    }
+    assertThat(resultRows).containsExactlyElementsOf(expectedRows);
   }
 }

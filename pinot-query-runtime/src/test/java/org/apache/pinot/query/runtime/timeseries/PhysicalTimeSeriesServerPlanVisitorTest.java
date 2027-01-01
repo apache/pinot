@@ -39,11 +39,10 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+
 
 
 public class PhysicalTimeSeriesServerPlanVisitorTest {
@@ -77,8 +76,9 @@ public class PhysicalTimeSeriesServerPlanVisitorTest {
     TimeSeriesExecutionContext context = new TimeSeriesExecutionContext(LANGUAGE,
         TimeBuckets.ofSeconds(1000L, Duration.ofSeconds(10), 100), DUMMY_DEADLINE_MS, Map.of(), Map.of(), Map.of());
 
-    assertEquals(expectThrows(IllegalArgumentException.class, () -> visitor.compileQueryContext(leaf, context))
-        .getMessage(), "Groovy functions are not supported in time-series worker plans");
+    assertThatThrownBy(() -> visitor.compileQueryContext(leaf, context))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Groovy functions are not supported in time-series worker plans");
   }
 
   @Test
@@ -100,10 +100,10 @@ public class PhysicalTimeSeriesServerPlanVisitorTest {
               filterExpr, "orderCount", aggInfo, List.of("cityName"), SERIES_LIMIT,
               QUERY_OPTIONS);
       QueryContext queryContext = serverPlanVisitor.compileQueryContext(leafNode, context);
-      assertEquals(queryContext.getFilter().toString(),
-          "(cityName = 'Chicago' AND orderTime > '990' AND orderTime <= '1990')");
-      assertTrue(isNumber(queryContext.getQueryOptions().get(QueryOptionKey.TIMEOUT_MS)));
-      assertEquals(queryContext.getLimit(), SERIES_LIMIT);
+      assertThat(queryContext.getFilter().toString())
+          .isEqualTo("(cityName = 'Chicago' AND orderTime > '990' AND orderTime <= '1990')");
+      assertThat(isNumber(queryContext.getQueryOptions().get(QueryOptionKey.TIMEOUT_MS))).isTrue();
+      assertThat(queryContext.getLimit()).isEqualTo(SERIES_LIMIT);
     }
     // Case-2: With offset, complex group-by expression, complex value, non-empty filter, 0 limit, query options.
     {
@@ -116,15 +116,15 @@ public class PhysicalTimeSeriesServerPlanVisitorTest {
               filterExpr, "orderCount*2", aggInfo, List.of("concat(cityName, stateName, '-')"),
               0 /* limit */, queryOptions);
       QueryContext queryContext = serverPlanVisitor.compileQueryContext(leafNode, context);
-      assertNotNull(queryContext);
-      assertNotNull(queryContext.getGroupByExpressions());
-      assertEquals("concat(cityName,stateName,'-')", queryContext.getGroupByExpressions().get(0).toString());
-      assertNotNull(queryContext.getFilter());
-      assertEquals(queryContext.getFilter().toString(),
-          "(cityName = 'Chicago' AND orderTime > '980' AND orderTime <= '1980')");
-      assertTrue(isNumber(queryContext.getQueryOptions().get(QueryOptionKey.TIMEOUT_MS)));
-      assertEquals(queryContext.getLimit(), RangeTimeSeriesRequest.DEFAULT_SERIES_LIMIT);
-      assertEquals(queryContext.getQueryOptions().get("numGroupsLimit"), "1000");
+      assertThat(queryContext).isNotNull();
+      assertThat(queryContext.getGroupByExpressions()).isNotNull();
+      assertThat(queryContext.getGroupByExpressions().get(0).toString()).isEqualTo("concat(cityName,stateName,'-')");
+      assertThat(queryContext.getFilter()).isNotNull();
+      assertThat(queryContext.getFilter().toString())
+          .isEqualTo("(cityName = 'Chicago' AND orderTime > '980' AND orderTime <= '1980')");
+      assertThat(isNumber(queryContext.getQueryOptions().get(QueryOptionKey.TIMEOUT_MS))).isTrue();
+      assertThat(queryContext.getLimit()).isEqualTo(RangeTimeSeriesRequest.DEFAULT_SERIES_LIMIT);
+      assertThat(queryContext.getQueryOptions()).containsEntry("numGroupsLimit", "1000");
     }
   }
 
@@ -142,8 +142,8 @@ public class PhysicalTimeSeriesServerPlanVisitorTest {
 
     ServerQueryRequest request = serverPlanVisitor.compileLeafServerQueryRequest(leafNode, context);
 
-    assertEquals(request.getSegmentsToQuery(), List.of("seg1"));
-    assertEquals(request.getOptionalSegments(), List.of("seg2"));
+    assertThat(request.getSegmentsToQuery()).containsExactly("seg1");
+    assertThat(request.getOptionalSegments()).containsExactly("seg2");
   }
 
   private boolean isNumber(String s) {

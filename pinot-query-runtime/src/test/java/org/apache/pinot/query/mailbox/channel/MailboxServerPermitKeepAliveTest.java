@@ -26,9 +26,7 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Pins the keep-alive enforcement the mailbox server applies to its peers.
@@ -42,9 +40,9 @@ public class MailboxServerPermitKeepAliveTest {
   @Test
   public void testPermitKeepAliveDefaultsMatchNettyDefaults() {
     GrpcMailboxServer server = newServer(new PinotConfiguration(Map.of()));
-    assertEquals(server.getPermitKeepAliveTimeMs(),
-        MultiStageQueryRunner.DEFAULT_OF_MAILBOX_SERVER_PERMIT_KEEP_ALIVE_TIME_MS);
-    assertFalse(server.isPermitKeepAliveWithoutCalls());
+    assertThat(server.getPermitKeepAliveTimeMs())
+        .isEqualTo(MultiStageQueryRunner.DEFAULT_OF_MAILBOX_SERVER_PERMIT_KEEP_ALIVE_TIME_MS);
+    assertThat(server.isPermitKeepAliveWithoutCalls()).isFalse();
   }
 
   /// Values an operator would use to tune detection of a silent peer down from minutes to seconds. Both the client
@@ -54,8 +52,8 @@ public class MailboxServerPermitKeepAliveTest {
     GrpcMailboxServer server = newServer(new PinotConfiguration(Map.of(
         MultiStageQueryRunner.KEY_OF_MAILBOX_SERVER_PERMIT_KEEP_ALIVE_TIME_MS, 30_000,
         MultiStageQueryRunner.KEY_OF_MAILBOX_SERVER_PERMIT_KEEP_ALIVE_WITHOUT_CALLS, true)));
-    assertEquals(server.getPermitKeepAliveTimeMs(), 30_000);
-    assertTrue(server.isPermitKeepAliveWithoutCalls());
+    assertThat(server.getPermitKeepAliveTimeMs()).isEqualTo(30_000);
+    assertThat(server.isPermitKeepAliveWithoutCalls()).isTrue();
   }
 
   /// A non-positive permit must leave Netty's own default in place rather than being passed to gRPC, which rejects
@@ -64,7 +62,7 @@ public class MailboxServerPermitKeepAliveTest {
   public void testNonPositivePermitLeavesNettyDefault() {
     GrpcMailboxServer server = newServer(new PinotConfiguration(Map.of(
         MultiStageQueryRunner.KEY_OF_MAILBOX_SERVER_PERMIT_KEEP_ALIVE_TIME_MS, -1)));
-    assertEquals(server.getPermitKeepAliveTimeMs(), -1);
+    assertThat(server.getPermitKeepAliveTimeMs()).isEqualTo(-1);
   }
 
   /// Builds the server without starting it: nothing binds a port until `start()`, and the values under test are all

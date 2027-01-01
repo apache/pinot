@@ -26,9 +26,7 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Pins the hop from configuration to transport: the policy [MailboxService] resolves must be the one
@@ -48,21 +46,22 @@ public class MailboxServiceKeepAliveWiringTest {
         MultiStageQueryRunner.KEY_OF_CHANNEL_KEEP_ALIVE_WITHOUT_CALLS, true));
     MailboxService mailboxService = newMailboxService(config);
     GrpcKeepAliveConfig applied = mailboxService.getChannelManager().getKeepAliveConfig();
-    assertEquals(applied, GrpcKeepAliveConfig.forMailboxChannels(config),
-        "the channel manager must get exactly the policy resolved from config");
-    assertEquals(applied.timeMs(), 45_000);
-    assertEquals(applied.timeoutMs(), 7_000);
-    assertTrue(applied.withoutCalls());
+    assertThat(applied)
+        .as("the channel manager must get exactly the policy resolved from config")
+        .isEqualTo(GrpcKeepAliveConfig.forMailboxChannels(config));
+    assertThat(applied.timeMs()).isEqualTo(45_000);
+    assertThat(applied.timeoutMs()).isEqualTo(7_000);
+    assertThat(applied.withoutCalls()).isTrue();
   }
 
   @Test
   public void testDefaultPolicyReachesTheChannelManager() {
     MailboxService mailboxService = newMailboxService(new PinotConfiguration(Map.of()));
     GrpcKeepAliveConfig applied = mailboxService.getChannelManager().getKeepAliveConfig();
-    assertTrue(applied.isEnabled(), "mailbox channels must ping by default");
-    assertEquals(applied.timeMs(), MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIME_MS);
-    assertEquals(applied.timeoutMs(), MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIMEOUT_MS);
-    assertFalse(applied.withoutCalls());
+    assertThat(applied.isEnabled()).as("mailbox channels must ping by default").isTrue();
+    assertThat(applied.timeMs()).isEqualTo(MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIME_MS);
+    assertThat(applied.timeoutMs()).isEqualTo(MultiStageQueryRunner.DEFAULT_CHANNEL_KEEP_ALIVE_TIMEOUT_MS);
+    assertThat(applied.withoutCalls()).isFalse();
   }
 
   /// Disabling must reach the transport too, so an operator turning keep-alive off gets channels
@@ -71,7 +70,7 @@ public class MailboxServiceKeepAliveWiringTest {
   public void testDisabledPolicyReachesTheChannelManager() {
     MailboxService mailboxService = newMailboxService(new PinotConfiguration(Map.of(
         MultiStageQueryRunner.KEY_OF_CHANNEL_KEEP_ALIVE_TIME_MS, -1)));
-    assertFalse(mailboxService.getChannelManager().getKeepAliveConfig().isEnabled());
+    assertThat(mailboxService.getChannelManager().getKeepAliveConfig().isEnabled()).isFalse();
   }
 
   /// Constructed but never started: the channel manager and its policy are resolved in the

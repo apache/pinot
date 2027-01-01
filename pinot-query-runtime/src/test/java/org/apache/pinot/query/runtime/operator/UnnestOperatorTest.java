@@ -30,9 +30,10 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
 
 
 public class UnnestOperatorTest {
@@ -73,16 +74,12 @@ public class UnnestOperatorTest {
     UnnestOperator operator = new UnnestOperator(OperatorTestUtil.getTracingContext(), _input, inputSchema, node);
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 3); // [1,10], [1,20], [4,30]
-    assertEquals(rows.get(0)[0], 1);
-    assertEquals(rows.get(0)[1], new int[]{10, 20});
-    assertEquals(rows.get(0)[2], 10);
-    assertEquals(rows.get(1)[0], 1);
-    assertEquals(rows.get(1)[1], new int[]{10, 20});
-    assertEquals(rows.get(1)[2], 20);
-    assertEquals(rows.get(2)[0], 4);
-    assertEquals(rows.get(2)[1], new int[]{30});
-    assertEquals(rows.get(2)[2], 30);
+    assertThat(rows)
+        .extracting(row -> row[0], row -> row[1], row -> row[2])
+        .containsExactly(
+            tuple(1, new int[]{10, 20}, 10),
+            tuple(1, new int[]{10, 20}, 20),
+            tuple(4, new int[]{30}, 30));
   }
 
   @Test
@@ -105,11 +102,9 @@ public class UnnestOperatorTest {
     UnnestOperator operator = new UnnestOperator(OperatorTestUtil.getTracingContext(), _input, inputSchema, node);
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 2);
-    assertEquals(rows.get(0)[0], 10);
-    assertEquals(rows.get(0)[2], "a");
-    assertEquals(rows.get(1)[0], 10);
-    assertEquals(rows.get(1)[2], "b");
+    assertThat(rows)
+        .extracting(row -> row[0], row -> row[2])
+        .containsExactly(tuple(10, "a"), tuple(10, "b"));
   }
 
   @Test
@@ -130,13 +125,9 @@ public class UnnestOperatorTest {
     UnnestOperator operator = new UnnestOperator(OperatorTestUtil.getTracingContext(), _input, inputSchema, node);
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 2);
-    assertEquals(rows.get(0)[0], 1);
-    assertEquals(rows.get(0)[2], 5);
-    assertEquals(rows.get(0)[3], 1);
-    assertEquals(rows.get(1)[0], 1);
-    assertEquals(rows.get(1)[2], 6);
-    assertEquals(rows.get(1)[3], 2);
+    assertThat(rows)
+        .extracting(row -> row[0], row -> row[2], row -> row[3])
+        .containsExactly(tuple(1, 5, 1), tuple(1, 6, 2));
   }
 
   @Test
@@ -158,11 +149,9 @@ public class UnnestOperatorTest {
     UnnestOperator operator = new UnnestOperator(OperatorTestUtil.getTracingContext(), _input, inputSchema, node);
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 2);
-    assertEquals(rows.get(0)[2], 1);
-    assertEquals(rows.get(0)[3], "x");
-    assertEquals(rows.get(1)[2], 2);
-    assertEquals(rows.get(1)[3], "y");
+    assertThat(rows)
+        .extracting(row -> row[2], row -> row[3])
+        .containsExactly(tuple(1, "x"), tuple(2, "y"));
   }
 
   @Test
@@ -187,16 +176,8 @@ public class UnnestOperatorTest {
     UnnestOperator operator = new UnnestOperator(OperatorTestUtil.getTracingContext(), _input, inputSchema, node);
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 3);
-    for (Object[] row : rows) {
-      assertEquals(row.length, 2); // source array is not carried
-    }
-    assertEquals(rows.get(0)[0], 1);
-    assertEquals(rows.get(0)[1], 10);
-    assertEquals(rows.get(1)[0], 1);
-    assertEquals(rows.get(1)[1], 20);
-    assertEquals(rows.get(2)[0], 2);
-    assertEquals(rows.get(2)[1], 30);
+    // source array is not carried
+    assertThat(rows).containsExactly(new Object[]{1, 10}, new Object[]{1, 20}, new Object[]{2, 30});
   }
 
   @Test
@@ -216,10 +197,9 @@ public class UnnestOperatorTest {
     UnnestOperator operator = new UnnestOperator(OperatorTestUtil.getTracingContext(), _input, inputSchema, node);
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 2);
-    assertEquals(rows.get(0).length, 1);
-    assertEquals(rows.get(0)[0], 10);
-    assertEquals(rows.get(1)[0], 20);
+    assertThat(rows).hasSize(2);
+    assertThat(rows.get(0)).containsExactly(10);
+    assertThat(rows.get(1)).startsWith(20);
   }
 
   @Test
@@ -241,13 +221,10 @@ public class UnnestOperatorTest {
     UnnestOperator operator = new UnnestOperator(OperatorTestUtil.getTracingContext(), _input, inputSchema, node);
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 2);
-    assertEquals(rows.get(0).length, 3);
-    assertEquals(rows.get(0)[0], 1);
-    assertEquals(rows.get(0)[1], 5);
-    assertEquals(rows.get(0)[2], 1);
-    assertEquals(rows.get(1)[1], 6);
-    assertEquals(rows.get(1)[2], 2);
+    assertThat(rows).hasSize(2);
+    assertThat(rows.get(0)).containsExactly(1, 5, 1);
+    assertThat(rows.get(1)[1]).isEqualTo(6);
+    assertThat(rows.get(1)[2]).isEqualTo(2);
   }
 
   @Test
@@ -269,13 +246,10 @@ public class UnnestOperatorTest {
     UnnestOperator operator = new UnnestOperator(OperatorTestUtil.getTracingContext(), _input, inputSchema, node);
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 2);
-    assertEquals(rows.get(0).length, 3);
-    assertEquals(rows.get(0)[0], 10);
-    assertEquals(rows.get(0)[1], 1);
-    assertEquals(rows.get(0)[2], "x");
-    assertEquals(rows.get(1)[1], 2);
-    assertEquals(rows.get(1)[2], "y");
+    assertThat(rows).hasSize(2);
+    assertThat(rows.get(0)).containsExactly(10, 1, "x");
+    assertThat(rows.get(1)[1]).isEqualTo(2);
+    assertThat(rows.get(1)[2]).isEqualTo("y");
   }
 
   @Test
@@ -300,15 +274,8 @@ public class UnnestOperatorTest {
     UnnestOperator operator = new UnnestOperator(OperatorTestUtil.getTracingContext(), _input, inputSchema, node);
 
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 3);
-    assertEquals(rows.get(0)[0], 10);
-    assertEquals(rows.get(0)[3], 1);
-    assertEquals(rows.get(0)[4], "x");
-    assertEquals(rows.get(1)[0], 10);
-    assertEquals(rows.get(1)[3], 2);
-    assertEquals(rows.get(1)[4], "y");
-    assertEquals(rows.get(2)[0], 11);
-    assertEquals(rows.get(2)[3], 3);
-    assertEquals(rows.get(2)[4], "z");
+    assertThat(rows)
+        .extracting(row -> row[0], row -> row[3], row -> row[4])
+        .containsExactly(tuple(10, 1, "x"), tuple(10, 2, "y"), tuple(11, 3, "z"));
   }
 }

@@ -59,18 +59,18 @@ import org.apache.pinot.spi.exception.TerminationException;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
-import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
+
 
 
 public class GrpcSendingMailboxTest {
@@ -94,7 +94,7 @@ public class GrpcSendingMailboxTest {
     verify(observer).onNext(content.capture());
     verify(observer).onCompleted();
     DataBlock errorBlock = DataBlockUtils.deserialize(List.of(content.getValue().getPayload().asReadOnlyByteBuffer()));
-    assertEquals(errorBlock.getExceptions(), Map.of(expectedCode.getId(), expectedMessage));
+    assertThat(errorBlock.getExceptions()).isEqualTo(Map.of(expectedCode.getId(), expectedMessage));
   }
 
   @DataProvider(name = "cancellationErrors")
@@ -152,7 +152,8 @@ public class GrpcSendingMailboxTest {
       ctx.getExecutionContext().terminate(QueryErrorCode.SERVER_RESOURCE_LIMIT_EXCEEDED, "test");
 
       // Termination check at the top of send(MseBlock.Data) fires before the gRPC channel is touched.
-      Assert.assertThrows(TerminationException.class, () -> mailbox.send(block));
+      assertThatThrownBy(() -> mailbox.send(block))
+          .isInstanceOf(TerminationException.class);
       Mockito.verifyNoInteractions(channelManager);
     }
   }
@@ -165,8 +166,8 @@ public class GrpcSendingMailboxTest {
 
     // Blocks are serialized within send(MseBlock.Data), so senders that share one block between mailboxes do not
     // need to give this one a copy. See BroadcastExchange.
-    Assert.assertFalse(mailbox.deliversByReference());
-    Assert.assertFalse(mailbox.isLocal());
+    assertThat(mailbox.deliversByReference()).isFalse();
+    assertThat(mailbox.isLocal()).isFalse();
   }
 
   /// Regression test for the lazy-initialization data race on `_contentObserver`. Before the fix, both `sendInternal`
@@ -221,14 +222,15 @@ public class GrpcSendingMailboxTest {
         senderFuture.get(10, TimeUnit.SECONDS);
         cancelFuture.get(10, TimeUnit.SECONDS);
 
-        assertEquals(mailbox.getContentObserverCalls(), 1,
-            "Iteration " + i + ": expected exactly one content observer to be opened, but got "
+        assertThat(mailbox.getContentObserverCalls())
+            .as("Iteration " + i + ": expected exactly one content observer to be opened, but got "
                 + mailbox.getContentObserverCalls()
-                + ". Two streams indicates a lazy-init race between send() and cancel().");
+                + ". Two streams indicates a lazy-init race between send() and cancel().")
+            .isEqualTo(1);
       }
     } finally {
       executor.shutdownNow();
-      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS), "Executor did not terminate in time");
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).as("Executor did not terminate in time").isTrue();
     }
   }
 
@@ -255,9 +257,10 @@ public class GrpcSendingMailboxTest {
 
     mailbox.close();
 
-    assertEquals(mailbox.getContentObserverCalls(), 0,
-        "close() on a never-sent mailbox must be a silent no-op — opening a gRPC stream just to half-close it "
-            + "wastes round-trips and introduces a new exception surface at shutdown.");
+    assertThat(mailbox.getContentObserverCalls())
+        .as("close() on a never-sent mailbox must be a silent no-op — opening a gRPC stream just to half-close it "
+            + "wastes round-trips and introduces a new exception surface at shutdown.")
+        .isEqualTo(0);
     Mockito.verifyNoInteractions(channelManager);
   }
 
@@ -339,17 +342,21 @@ public class GrpcSendingMailboxTest {
         Throwable senderError = senderFuture.get(10, TimeUnit.SECONDS);
         Throwable cancelError = cancelFuture.get(10, TimeUnit.SECONDS);
 
-        Assert.assertNull(senderError, "Iteration " + i + ": send(Eos) threw "
-            + (senderError != null ? senderError.toString() : "null")
-            + ". The EOS path must swallow IllegalStateException from a racing cancel.");
-        Assert.assertNull(cancelError, "Iteration " + i + ": cancel() threw "
-            + (cancelError != null ? cancelError.toString() : "null"));
-        assertTrue(mailbox.isTerminated(),
-            "Iteration " + i + ": mailbox should be terminated after send(Eos) + cancel");
+        assertThat(senderError)
+            .as("Iteration " + i + ": send(Eos) threw "
+                + (senderError != null ? senderError.toString() : "null")
+                + ". The EOS path must swallow IllegalStateException from a racing cancel.")
+            .isNull();
+        assertThat(cancelError)
+            .as("Iteration " + i + ": cancel() threw " + (cancelError != null ? cancelError.toString() : "null"))
+            .isNull();
+        assertThat(mailbox.isTerminated())
+            .as("Iteration " + i + ": mailbox should be terminated after send(Eos) + cancel")
+            .isTrue();
       }
     } finally {
       executor.shutdownNow();
-      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS), "Executor did not terminate in time");
+      assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).as("Executor did not terminate in time").isTrue();
     }
   }
 
@@ -395,13 +402,13 @@ public class GrpcSendingMailboxTest {
 
     List<ByteString> output = GrpcSendingMailbox.toByteStrings(input, maxByteStringSize);
     for (ByteString chunk : output.subList(0, output.size() - 1)) {
-      assertEquals(chunk.size(), maxByteStringSize);
+      assertThat(chunk).hasSize(maxByteStringSize);
     }
-    assertTrue(output.get(output.size() - 1).size() <= maxByteStringSize);
+    assertThat(output.get(output.size() - 1).size()).isLessThanOrEqualTo(maxByteStringSize);
     ByteBuffer actual =
         concatenateBuffers(output.stream().map(ByteString::asReadOnlyByteBuffer).collect(Collectors.toList()));
 
-    assertEquals(actual, expected);
+    assertThat(actual).isEqualTo(expected);
   }
 
   @Test(dataProvider = "testDataBlockToByteStringsProvider")
@@ -410,7 +417,7 @@ public class GrpcSendingMailboxTest {
     DataBlock dataBlock = buildTestDataBlock();
     List<ByteString> output = GrpcSendingMailbox.toByteStrings(dataBlock, maxByteStringSize);
     for (ByteString chunk : output) {
-      assertTrue(chunk.size() <= maxByteStringSize);
+      assertThat(chunk.size()).isLessThanOrEqualTo(maxByteStringSize);
     }
 
     DataBlock deserialized = DataBlockUtils.deserialize(
@@ -425,7 +432,7 @@ public class GrpcSendingMailboxTest {
     DataBlock dataBlock = buildTestDataBlock();
     List<ByteString> output = GrpcSendingMailbox.toByteStrings(dataBlock, maxByteStringSize);
     for (ByteString chunk : output) {
-      assertTrue(chunk.size() <= maxByteStringSize);
+      assertThat(chunk.size()).isLessThanOrEqualTo(maxByteStringSize);
     }
 
     List<DataBuffer> asGrpc =
@@ -436,7 +443,7 @@ public class GrpcSendingMailboxTest {
 
     try (CompoundDataBuffer grpc = new CompoundDataBuffer(asGrpc, ByteOrder.BIG_ENDIAN, false);
         CompoundDataBuffer direct = new CompoundDataBuffer(directSerialize, ByteOrder.BIG_ENDIAN, false)) {
-      assertEquals(grpc, direct);
+      assertThat(grpc).isEqualTo(direct);
     }
   }
 
@@ -446,7 +453,7 @@ public class GrpcSendingMailboxTest {
     List<ByteString> split1 = GrpcSendingMailbox.toByteStrings(dataBlock, maxByteStringSize);
     List<ByteString> split2 = GrpcSendingMailbox.toByteStrings(dataBlock, maxByteStringSize);
 
-    assertEquals(split1, split2);
+    assertThat(split1).isEqualTo(split2);
   }
 
   @DataProvider(name = "byteBuffersDataProvider")

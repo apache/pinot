@@ -18,18 +18,17 @@
  */
 package org.apache.pinot.query.runtime;
 
-import java.util.List;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// The segment lists a time-series server reads from the dispatch metadata.
 public class QueryRunnerSegmentListTest {
   @Test
   public void testDecodeSegmentList() {
-    assertEquals(QueryRunner.decodeSegmentList("seg1, seg2"), List.of("seg1", "seg2"));
+    assertThat(QueryRunner.decodeSegmentList("seg1, seg2")).containsExactly("seg1", "seg2");
     // An empty list must not become one segment named "", which the server would report as missing.
-    assertEquals(QueryRunner.decodeSegmentList(""), List.of());
+    assertThat(QueryRunner.decodeSegmentList("")).isEmpty();
   }
 }

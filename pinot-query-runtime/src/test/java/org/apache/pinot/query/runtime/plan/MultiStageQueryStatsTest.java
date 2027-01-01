@@ -34,9 +34,11 @@ import org.apache.pinot.query.runtime.operator.OperatorTypeDescriptor;
 import org.apache.pinot.query.runtime.operator.SortOperator;
 import org.apache.pinot.query.runtime.operator.WindowAggregateOperator;
 import org.apache.pinot.segment.spi.memory.DataBuffer;
-import org.testng.Assert;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class MultiStageQueryStatsTest {
@@ -56,7 +58,7 @@ public class MultiStageQueryStatsTest {
     MultiStageQueryStats rootStats = MultiStageQueryStats.emptyStats(0);
     rootStats.mergeUpstream(buffers);
 
-    Assert.assertEquals(mergingHeap, rootStats, "Merging objects should be equal to merging serialized buffers");
+    assertThat(mergingHeap).as("Merging objects should be equal to merging serialized buffers").isEqualTo(rootStats);
   }
 
   /// The legacy binary stat format encodes the operator type id as a single unsigned byte, so serializing a
@@ -88,8 +90,8 @@ public class MultiStageQueryStatsTest {
     };
     MultiStageQueryStats.StageStats.Closed closed = new MultiStageQueryStats.StageStats.Closed(
         List.of(pluginType), List.of(new StatMap<>(AggregateOperator.StatKey.class)));
-    Assert.assertThrows(IllegalStateException.class,
-        () -> closed.serialize(new DataOutputStream(new ByteArrayOutputStream())));
+    assertThatThrownBy(() -> closed.serialize(new DataOutputStream(new ByteArrayOutputStream())))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   @DataProvider(name = "stats")

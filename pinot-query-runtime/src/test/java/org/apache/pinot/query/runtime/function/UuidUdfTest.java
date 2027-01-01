@@ -22,9 +22,7 @@ import java.util.List;
 import org.apache.pinot.core.udf.Udf;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Tests the UUID UDF metadata and deterministic example coverage.
@@ -42,11 +40,11 @@ public class UuidUdfTest {
         new UuidVersionUdf());
 
     for (Udf udf : udfs) {
-      assertFalse(udf.getMainName().isEmpty());
-      assertFalse(udf.getAllNames().isEmpty());
-      assertFalse(udf.getDescription().isEmpty());
-      assertFalse(udf.getExamples().isEmpty(), udf.getMainName() + " must provide deterministic examples");
-      assertNotNull(udf.getScalarFunction());
+      assertThat(udf.getMainName()).isNotEmpty();
+      assertThat(udf.getAllNames()).isNotEmpty();
+      assertThat(udf.getDescription()).isNotEmpty();
+      assertThat(udf.getExamples()).as(udf.getMainName() + " must provide deterministic examples").isNotEmpty();
+      assertThat(udf.getScalarFunction()).isNotNull();
     }
   }
 
@@ -56,10 +54,10 @@ public class UuidUdfTest {
     List<Udf> generators = List.of(new UuidV4Udf(), new UuidV7Udf());
 
     for (Udf generator : generators) {
-      assertFalse(generator.getMainName().isEmpty());
-      assertFalse(generator.getDescription().isEmpty());
-      assertTrue(generator.getExamples().isEmpty());
-      assertNotNull(generator.getScalarFunction());
+      assertThat(generator.getMainName()).isNotEmpty();
+      assertThat(generator.getDescription()).isNotEmpty();
+      assertThat(generator.getExamples()).isEmpty();
+      assertThat(generator.getScalarFunction()).isNotNull();
     }
   }
 }

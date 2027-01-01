@@ -28,11 +28,9 @@ import org.apache.pinot.query.runtime.operator.MultiStageOperator;
 import org.apache.pinot.query.runtime.operator.OperatorTestUtil;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
 
 
 /// The set-operator half of the release invariant asserted by
@@ -59,12 +57,12 @@ public class SetOperatorBufferReleaseTest {
       BinarySetOperator operator = factory.create(mixedLeftOperator(), right);
       String name = operator.getClass().getSimpleName();
 
-      assertTrue(operator.nextBlock().isData(), name + " should emit a data block");
-      assertTrue(operator.hasBufferedState(), name + " should still hold the right row set mid-flight");
+      assertThat(operator.nextBlock().isData()).as(name + " should emit a data block").isTrue();
+      assertThat(operator.hasBufferedState()).as(name + " should still hold the right row set mid-flight").isTrue();
 
       operator.cancel(ERROR);
 
-      assertFalse(operator.hasBufferedState(), name + " should release the right row set on cancel");
+      assertThat(operator.hasBufferedState()).as(name + " should release the right row set on cancel").isFalse();
     }
   }
 
@@ -75,15 +73,15 @@ public class SetOperatorBufferReleaseTest {
       BinarySetOperator operator = factory.create(mixedLeftOperator(), right);
       String name = operator.getClass().getSimpleName();
 
-      assertTrue(operator.nextBlock().isData());
-      assertTrue(operator.hasBufferedState());
+      assertThat(operator.nextBlock().isData()).isTrue();
+      assertThat(operator.hasBufferedState()).isTrue();
 
       operator.close();
 
-      assertFalse(operator.hasBufferedState(), name + " should release the right row set on close");
+      assertThat(operator.hasBufferedState()).as(name + " should release the right row set on close").isFalse();
       // Terminating twice, by the other path, must be safe.
       operator.cancel(ERROR);
-      assertFalse(operator.hasBufferedState(), name + " should stay released after a second termination");
+      assertThat(operator.hasBufferedState()).as(name + " should stay released after a second termination").isFalse();
     }
   }
 
@@ -98,11 +96,13 @@ public class SetOperatorBufferReleaseTest {
       BinarySetOperator operator = factory.create(left, right);
       String name = operator.getClass().getSimpleName();
 
-      assertTrue(operator.nextBlock().isError(), name + " should propagate the error");
+      assertThat(operator.nextBlock().isError()).as(name + " should propagate the error").isTrue();
 
-      assertFalse(operator.hasBufferedState(), name + " should release the right row set on the error path");
+      assertThat(operator.hasBufferedState())
+          .as(name + " should release the right row set on the error path")
+          .isFalse();
       operator.close();
-      assertFalse(operator.hasBufferedState());
+      assertThat(operator.hasBufferedState()).isFalse();
     }
   }
 
@@ -116,9 +116,9 @@ public class SetOperatorBufferReleaseTest {
       BinarySetOperator operator = factory.create(mixedLeftOperator(), right);
       String name = operator.getClass().getSimpleName();
 
-      assertTrue(operator.nextBlock().isError(), name + " should propagate the error");
+      assertThat(operator.nextBlock().isError()).as(name + " should propagate the error").isTrue();
 
-      assertFalse(operator.hasBufferedState(), name + " should release the partial right row set");
+      assertThat(operator.hasBufferedState()).as(name + " should release the partial right row set").isFalse();
     }
   }
 
@@ -131,12 +131,13 @@ public class SetOperatorBufferReleaseTest {
     IntersectOperator operator =
         new IntersectOperator(OperatorTestUtil.getTracingContext(), List.of(left, right), SCHEMA);
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
+    assertThat(rows).hasSize(1);
 
     operator.close();
 
-    assertEquals(rows.size(), 1, "the emitted block must survive the operator being closed");
-    assertEquals(rows.get(0), new Object[]{1, "AA"});
+    assertThat(rows)
+        .as("the emitted block must survive the operator being closed")
+        .containsExactly(new Object[]{1, "AA"});
   }
 
   @Test
@@ -146,12 +147,12 @@ public class SetOperatorBufferReleaseTest {
     MultiStageOperator second = mock(MultiStageOperator.class);
     UnionOperator operator = new UnionOperator(OperatorTestUtil.getTracingContext(), List.of(first, second), SCHEMA);
 
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.hasBufferedState(), "the seen records should be tracked before termination");
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.hasBufferedState()).as("the seen records should be tracked before termination").isTrue();
 
     operator.cancel(ERROR);
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   @Test
@@ -162,13 +163,13 @@ public class SetOperatorBufferReleaseTest {
     MultiStageOperator second = mock(MultiStageOperator.class);
     UnionOperator operator = new UnionOperator(OperatorTestUtil.getTracingContext(), List.of(first, second), SCHEMA);
 
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.hasBufferedState());
-    assertTrue(operator.nextBlock().isError());
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.hasBufferedState()).isTrue();
+    assertThat(operator.nextBlock().isError()).isTrue();
 
-    assertFalse(operator.hasBufferedState(), "the seen records should be released on the error path");
+    assertThat(operator.hasBufferedState()).as("the seen records should be released on the error path").isFalse();
     operator.close();
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   /// Draining every input successfully must release too — the success path is the common one.
@@ -183,8 +184,10 @@ public class SetOperatorBufferReleaseTest {
       block = operator.nextBlock();
     }
 
-    assertTrue(block.isSuccess());
-    assertFalse(operator.hasBufferedState(), "the seen records should be released once every input is drained");
+    assertThat(block.isSuccess()).isTrue();
+    assertThat(operator.hasBufferedState())
+        .as("the seen records should be released once every input is drained")
+        .isFalse();
   }
 
   /// The emitted blocks reference the left rows directly, so releasing must not touch them.
@@ -194,12 +197,13 @@ public class SetOperatorBufferReleaseTest {
     MultiStageOperator second = new BlockListMultiStageOperator.Builder(SCHEMA).addRow(2, "BB").buildWithEos();
     UnionOperator operator = new UnionOperator(OperatorTestUtil.getTracingContext(), List.of(first, second), SCHEMA);
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
+    assertThat(rows).hasSize(1);
 
     operator.close();
 
-    assertEquals(rows.size(), 1, "the emitted block must survive the operator being closed");
-    assertEquals(rows.get(0), new Object[]{1, "AA"});
+    assertThat(rows)
+        .as("the emitted block must survive the operator being closed")
+        .containsExactly(new Object[]{1, "AA"});
   }
 
   private static MultiStageOperator twoRowOperator() {

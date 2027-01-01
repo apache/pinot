@@ -49,6 +49,7 @@ import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.BOOLEAN;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.INT;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.LONG;
 import static org.apache.pinot.common.utils.DataSchema.ColumnDataType.STRING;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.reset;
@@ -56,9 +57,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
 
 
 /// Asserts the invariant that a [MultiStageOperator] releases the row and hash state it is holding on *every*
@@ -111,11 +109,11 @@ public class OperatorBufferReleaseTest {
   public void shouldReleaseFromBothCloseAndCancel() {
     RecordingOperator closed = new RecordingOperator();
     closed.close();
-    assertEquals(closed._releaseCount, 1, "close() must release");
+    assertThat(closed._releaseCount).as("close() must release").isEqualTo(1);
 
     RecordingOperator cancelled = new RecordingOperator();
     cancelled.cancel(ERROR);
-    assertEquals(cancelled._releaseCount, 1, "cancel() must release");
+    assertThat(cancelled._releaseCount).as("cancel() must release").isEqualTo(1);
   }
 
   /// close() may run more than once, and it runs after cancel() on the error path, so releasing has to be idempotent.
@@ -125,7 +123,7 @@ public class OperatorBufferReleaseTest {
     operator.cancel(ERROR);
     operator.close();
     operator.close();
-    assertEquals(operator._releaseCount, 3);
+    assertThat(operator._releaseCount).isEqualTo(3);
   }
 
   /// Children are torn down first, so an operator may still reach into its inputs while releasing.
@@ -134,7 +132,7 @@ public class OperatorBufferReleaseTest {
     RecordingOperator operator = new RecordingOperator(_input);
     operator.close();
     verify(_input, times(1)).close();
-    assertTrue(operator._childrenWereClosedFirst);
+    assertThat(operator._childrenWereClosedFirst).isTrue();
   }
 
   /// Releasing is best-effort cleanup: a throwing implementation must not abort the rest of the teardown. An
@@ -174,12 +172,12 @@ public class OperatorBufferReleaseTest {
     givenInputProducesThenFails();
     SortOperator operator = sortOperator(_input);
 
-    assertTrue(operator.nextBlock().isError());
-    assertTrue(operator.hasBufferedState(), "the sort is still holding its heap when the error propagates");
+    assertThat(operator.nextBlock().isError()).isTrue();
+    assertThat(operator.hasBufferedState()).as("the sort is still holding its heap when the error propagates").isTrue();
 
     operator.cancel(ERROR);
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   @Test
@@ -189,12 +187,12 @@ public class OperatorBufferReleaseTest {
     SortOperator operator =
         sortOperator(_input, List.of(new RelFieldCollation(0, Direction.ASCENDING, NullDirection.LAST)), -1);
 
-    assertTrue(operator.nextBlock().isError());
-    assertTrue(operator.hasBufferedState(), "the sort is still holding its rows when the error propagates");
+    assertThat(operator.nextBlock().isError()).isTrue();
+    assertThat(operator.hasBufferedState()).as("the sort is still holding its rows when the error propagates").isTrue();
 
     operator.close();
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   /// [SortOperator] used to override `cancel()` with an empty body, so a cancel never reached the operators feeding
@@ -219,12 +217,12 @@ public class OperatorBufferReleaseTest {
     SortOperator operator =
         sortOperator(_input, List.of(new RelFieldCollation(0, Direction.ASCENDING, NullDirection.LAST)), -1);
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 2);
+    assertThat(rows).hasSize(2);
 
     operator.close();
 
-    assertEquals(rows.size(), 2, "the emitted block must survive the operator being closed");
-    assertEquals(rows.get(0), new Object[]{1, "a"});
+    assertThat(rows).as("the emitted block must survive the operator being closed").hasSize(2);
+    assertThat(rows.get(0)).containsExactly(1, "a");
   }
 
   /// The streaming implementation, chosen when there is no collation, forwards input blocks as they arrive and keeps
@@ -235,9 +233,9 @@ public class OperatorBufferReleaseTest {
         .thenReturn(SuccessMseBlock.INSTANCE);
     SortOperator operator = sortOperator(_input, List.of());
 
-    assertTrue(operator.nextBlock().isData());
+    assertThat(operator.nextBlock().isData()).isTrue();
 
-    assertFalse(operator.hasBufferedState(), "a streaming limit buffers nothing to release");
+    assertThat(operator.hasBufferedState()).as("a streaming limit buffers nothing to release").isFalse();
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -251,12 +249,12 @@ public class OperatorBufferReleaseTest {
     givenRightBuiltThenLeftKeepsFlowing();
     HashJoinOperator operator = hashJoinOperator();
 
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.hasBufferedState(), "the right table is still held mid-join");
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.hasBufferedState()).as("the right table is still held mid-join").isTrue();
 
     operator.cancel(ERROR);
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   /// When the right side itself fails, the partially built right table never reaches the success path.
@@ -265,12 +263,14 @@ public class OperatorBufferReleaseTest {
     givenRightSideFails();
     HashJoinOperator operator = hashJoinOperator();
 
-    assertTrue(operator.nextBlock().isError());
-    assertTrue(operator.hasBufferedState(), "the partial right table is still held when the error propagates");
+    assertThat(operator.nextBlock().isError()).isTrue();
+    assertThat(operator.hasBufferedState())
+        .as("the partial right table is still held when the error propagates")
+        .isTrue();
 
     operator.close();
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   @Test
@@ -278,12 +278,12 @@ public class OperatorBufferReleaseTest {
     givenRightBuiltThenLeftKeepsFlowing();
     NonEquiJoinOperator operator = nonEquiJoinOperator();
 
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.hasBufferedState(), "the right table is still held mid-join");
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.hasBufferedState()).as("the right table is still held mid-join").isTrue();
 
     operator.cancel(ERROR);
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   @Test
@@ -291,12 +291,14 @@ public class OperatorBufferReleaseTest {
     givenRightSideFails();
     NonEquiJoinOperator operator = nonEquiJoinOperator();
 
-    assertTrue(operator.nextBlock().isError());
-    assertTrue(operator.hasBufferedState(), "the partial right table is still held when the error propagates");
+    assertThat(operator.nextBlock().isError()).isTrue();
+    assertThat(operator.hasBufferedState())
+        .as("the partial right table is still held when the error propagates")
+        .isTrue();
 
     operator.close();
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   /// The emitted rows are copies, so releasing the right table must not disturb a block already sent downstream.
@@ -308,12 +310,13 @@ public class OperatorBufferReleaseTest {
         .thenReturn(SuccessMseBlock.INSTANCE);
     NonEquiJoinOperator operator = nonEquiJoinOperator();
     List<Object[]> rows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
-    assertEquals(rows.size(), 1);
+    assertThat(rows).hasSize(1);
 
     operator.close();
 
-    assertEquals(rows.size(), 1, "the emitted block must survive the operator being closed");
-    assertEquals(rows.get(0), new Object[]{1, "l", 5, "r"});
+    assertThat(rows)
+        .as("the emitted block must survive the operator being closed")
+        .containsExactly(new Object[]{1, "l", 5, "r"});
   }
 
   @Test
@@ -321,12 +324,12 @@ public class OperatorBufferReleaseTest {
     givenRightBuiltThenLeftKeepsFlowing();
     AsofJoinOperator operator = asofJoinOperator();
 
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.hasBufferedState(), "the right table is still held mid-join");
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.hasBufferedState()).as("the right table is still held mid-join").isTrue();
 
     operator.cancel(ERROR);
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   @Test
@@ -334,12 +337,14 @@ public class OperatorBufferReleaseTest {
     givenRightSideFails();
     AsofJoinOperator operator = asofJoinOperator();
 
-    assertTrue(operator.nextBlock().isError());
-    assertTrue(operator.hasBufferedState(), "the partial right table is still held when the error propagates");
+    assertThat(operator.nextBlock().isError()).isTrue();
+    assertThat(operator.hasBufferedState())
+        .as("the partial right table is still held when the error propagates")
+        .isTrue();
 
     operator.close();
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -350,27 +355,29 @@ public class OperatorBufferReleaseTest {
   public void shouldReleaseGroupByExecutorOnError() {
     givenInputProducesThenFails();
     AggregateOperator operator = aggregateOperator(List.of(0));
-    assertTrue(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isTrue();
 
-    assertTrue(operator.nextBlock().isError());
+    assertThat(operator.nextBlock().isError()).isTrue();
 
     // The upstream failed, so the group-by hash maps are dead weight from the moment the error block is produced.
-    assertFalse(operator.hasBufferedState(), "the group-by executor should be released on the error path");
+    assertThat(operator.hasBufferedState()).as("the group-by executor should be released on the error path").isFalse();
     operator.close();
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   @Test
   public void shouldReleaseAggregationExecutorOnError() {
     givenInputProducesThenFails();
     AggregateOperator operator = aggregateOperator(List.of());
-    assertTrue(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isTrue();
 
-    assertTrue(operator.nextBlock().isError());
+    assertThat(operator.nextBlock().isError()).isTrue();
 
-    assertFalse(operator.hasBufferedState(), "the aggregation executor should be released on the error path");
+    assertThat(operator.hasBufferedState())
+        .as("the aggregation executor should be released on the error path")
+        .isFalse();
     operator.cancel(ERROR);
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   /// Releasing the executors must not change which of the two the operator thinks it is: a group-by that has been
@@ -380,12 +387,14 @@ public class OperatorBufferReleaseTest {
     givenInputProducesThenFails();
     AggregateOperator groupBy = aggregateOperator(List.of(0));
     groupBy.close();
-    assertTrue(groupBy.nextBlock().isEos(), "a released group-by must not be re-dispatched as an aggregation");
+    assertThat(groupBy.nextBlock().isEos())
+        .as("a released group-by must not be re-dispatched as an aggregation")
+        .isTrue();
 
     givenInputProducesThenFails();
     AggregateOperator aggregation = aggregateOperator(List.of());
     aggregation.close();
-    assertTrue(aggregation.nextBlock().isEos());
+    assertThat(aggregation.nextBlock().isEos()).isTrue();
   }
 
   @Test
@@ -393,12 +402,12 @@ public class OperatorBufferReleaseTest {
     when(_input.nextBlock()).thenReturn(OperatorTestUtil.block(SCHEMA, new Object[]{1, "a"}, new Object[]{2, "b"}));
     RepeatOperator operator = repeatOperator();
 
-    assertTrue(operator.nextBlock().isData());
-    assertTrue(operator.hasBufferedState(), "the input block is still held between grouping sets");
+    assertThat(operator.nextBlock().isData()).isTrue();
+    assertThat(operator.hasBufferedState()).as("the input block is still held between grouping sets").isTrue();
 
     operator.cancel(ERROR);
 
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   /// `_currentRows == null` means "pull the next input block", so releasing it must also mark the operator finished —
@@ -407,14 +416,14 @@ public class OperatorBufferReleaseTest {
   public void shouldNotPullFromTheInputAfterRepeatIsReleased() {
     when(_input.nextBlock()).thenReturn(OperatorTestUtil.block(SCHEMA, new Object[]{1, "a"}));
     RepeatOperator operator = repeatOperator();
-    assertTrue(operator.nextBlock().isData());
+    assertThat(operator.nextBlock().isData()).isTrue();
     reset(_input);
 
     operator.close();
 
-    assertTrue(operator.nextBlock().isEos(), "a released operator must report end of stream");
+    assertThat(operator.nextBlock().isEos()).as("a released operator must report end of stream").isTrue();
     verify(_input, times(0)).nextBlock();
-    assertFalse(operator.hasBufferedState());
+    assertThat(operator.hasBufferedState()).isFalse();
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -440,15 +449,16 @@ public class OperatorBufferReleaseTest {
   private void assertReleasedByEitherPath(boolean cancelFirst, Supplier<MultiStageOperator> factory) {
     MultiStageOperator operator = factory.get();
     String name = operator.getClass().getSimpleName();
-    assertTrue(operator.hasBufferedState(), name + " should be holding state before termination");
+    assertThat(operator.hasBufferedState()).as(name + " should be holding state before termination").isTrue();
 
     terminate(operator, cancelFirst);
-    assertFalse(operator.hasBufferedState(),
-        name + " should have released after " + (cancelFirst ? "cancel" : "close"));
+    assertThat(operator.hasBufferedState())
+        .as(name + " should have released after " + (cancelFirst ? "cancel" : "close"))
+        .isFalse();
 
     // Terminating again, by the other path, must be safe and must leave it released.
     terminate(operator, !cancelFirst);
-    assertFalse(operator.hasBufferedState(), name + " should stay released after a second termination");
+    assertThat(operator.hasBufferedState()).as(name + " should stay released after a second termination").isFalse();
   }
 
   private static void terminate(MultiStageOperator operator, boolean cancel) {

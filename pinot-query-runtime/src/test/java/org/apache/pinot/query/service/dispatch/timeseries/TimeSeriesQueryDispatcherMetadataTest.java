@@ -27,9 +27,9 @@ import org.apache.pinot.tsdb.planner.physical.TimeSeriesDispatchablePlan;
 import org.apache.pinot.tsdb.spi.TimeBuckets;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
 
 
 /// The segment lists a server receives with a time-series query.
@@ -48,7 +48,8 @@ public class TimeSeriesQueryDispatcherMetadataTest {
     Map<String, String> metadata =
         TimeSeriesQueryDispatcher.initializeTimeSeriesMetadataMap(plan, 1000L, requestContext, "Server_1");
 
-    assertEquals(metadata.get(MetadataKeys.TimeSeries.encodeSegmentListKey("leafA")), "seg1,seg2");
-    assertEquals(metadata.get(MetadataKeys.TimeSeries.encodeOptionalSegmentListKey("leafA")), "seg3");
+    assertThat(metadata)
+        .containsEntry(MetadataKeys.TimeSeries.encodeSegmentListKey("leafA"), "seg1,seg2")
+        .containsEntry(MetadataKeys.TimeSeries.encodeOptionalSegmentListKey("leafA"), "seg3");
   }
 }

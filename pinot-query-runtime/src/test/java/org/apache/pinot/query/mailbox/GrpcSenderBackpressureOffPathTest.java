@@ -41,7 +41,7 @@ import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 /// Pins the off-path through `awaitReady`, which is also the production default for
@@ -170,11 +170,12 @@ public class GrpcSenderBackpressureOffPathTest {
     // of thousands of sends. A 10x ratio is an extremely conservative floor —
     // if the gate were accidentally left active, sendCount would track polledCount
     // closely (ratio ~1–3x) and this assertion would fail.
-    assertTrue(sendCount > polledCount * 10,
-        "Expected the kill-switch to let the sender massively outrpace the receiver, but "
+    assertThat((long) sendCount)
+        .as("Expected the kill-switch to let the sender massively outrpace the receiver, but "
             + "sendCount=" + sendCount + " polledCount=" + polledCount
             + " ratio=" + (polledCount == 0 ? "∞" : sendCount / polledCount)
-            + ". This may indicate the backpressure gate is still active despite the flag being false.");
+            + ". This may indicate the backpressure gate is still active despite the flag being false.")
+        .isGreaterThan(polledCount * 10);
   }
 
   private static void sleepQuiet(long ms) {

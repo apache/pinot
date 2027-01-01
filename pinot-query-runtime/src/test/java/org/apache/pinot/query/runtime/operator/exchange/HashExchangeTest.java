@@ -35,10 +35,12 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
-import org.testng.Assert;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 
 public class HashExchangeTest {
@@ -84,8 +86,9 @@ public class HashExchangeTest {
 
       // When: route is invoked while termination is already set.
       // Then: a TerminationException is thrown and no rows are routed to any mailbox.
-      Assert.assertThrows(TerminationException.class,
-          () -> new HashExchange(destinations, selector, BlockSplitter.DEFAULT).route(destinations, largeBlock));
+      assertThatThrownBy(
+          () -> new HashExchange(destinations, selector, BlockSplitter.DEFAULT).route(destinations, largeBlock))
+          .isInstanceOf(TerminationException.class);
       Mockito.verify(_mailbox1, Mockito.never()).send(Mockito.any(MseBlock.Data.class));
       Mockito.verify(_mailbox2, Mockito.never()).send(Mockito.any(MseBlock.Data.class));
     }
@@ -105,15 +108,14 @@ public class HashExchangeTest {
     ArgumentCaptor<MseBlock.Data> captor = ArgumentCaptor.forClass(MseBlock.Data.class);
 
     Mockito.verify(_mailbox1, Mockito.times(1)).send(captor.capture());
-    Assert.assertTrue(captor.getValue().isData(), "Expected data block");
+    assertThat(captor.getValue().isData()).as("Expected data block").isTrue();
     MseBlock.Data mailbox1DataBlock = captor.getValue();
-    Assert.assertEquals(mailbox1DataBlock.asRowHeap().getRows().get(0), new Object[]{0});
-    Assert.assertEquals(mailbox1DataBlock.asRowHeap().getRows().get(1), new Object[]{1});
+    assertThat(mailbox1DataBlock.asRowHeap().getRows()).startsWith(new Object[]{0}, new Object[]{1});
 
     Mockito.verify(_mailbox2, Mockito.times(1)).send(captor.capture());
-    Assert.assertTrue(captor.getValue().isData(), "Expected data block");
+    assertThat(captor.getValue().isData()).as("Expected data block").isTrue();
     MseBlock.Data mailbox2DataBlock = captor.getValue();
-    Assert.assertEquals(mailbox2DataBlock.asRowHeap().getRows().get(0), new Object[]{2});
+    assertThat(mailbox2DataBlock.asRowHeap().getRows()).startsWith(new Object[]{2});
   }
 
   private static class TestSelector implements KeySelector<Object> {

@@ -24,8 +24,7 @@ import org.apache.pinot.spi.exception.QueryErrorCode;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
 
 
 public class ErrorMseBlockTest {
@@ -38,12 +37,12 @@ public class ErrorMseBlockTest {
 
     JsonNode json = JsonUtils.stringToJsonNode(block.toString());
 
-    assertEquals(json.get("type").asText(), "error");
+    assertThat(json.get("type").asText()).isEqualTo("error");
     // stage/worker/server are surfaced so downstream logs can locate where the failure originated.
-    assertEquals(json.get("stageId").asInt(), 3);
-    assertEquals(json.get("workerId").asInt(), 7);
-    assertEquals(json.get("serverId").asText(), "Server_localhost_8000");
-    assertTrue(json.get("errorMessages").toString().contains("boom"));
+    assertThat(json.get("stageId").asInt()).isEqualTo(3);
+    assertThat(json.get("workerId").asInt()).isEqualTo(7);
+    assertThat(json.get("serverId").asText()).isEqualTo("Server_localhost_8000");
+    assertThat(json.get("errorMessages").toString()).contains("boom");
   }
 
   @Test
@@ -55,8 +54,10 @@ public class ErrorMseBlockTest {
 
     JsonNode json = JsonUtils.stringToJsonNode(block.toString());
 
-    assertEquals(json.get("stageId").asInt(), -1);
-    assertEquals(json.get("workerId").asInt(), -1);
-    assertTrue(json.get("serverId").isNull(), "serverId should serialize as null when the origin is unknown");
+    assertThat(json.get("stageId").asInt()).isEqualTo(-1);
+    assertThat(json.get("workerId").asInt()).isEqualTo(-1);
+    assertThat(json.get("serverId").isNull())
+        .as("serverId should serialize as null when the origin is unknown")
+        .isTrue();
   }
 }

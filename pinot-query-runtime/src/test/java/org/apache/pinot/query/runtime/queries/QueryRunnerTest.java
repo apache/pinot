@@ -52,18 +52,15 @@ import org.apache.pinot.spi.utils.CommonConstants.MultiStageQueryRunner;
 import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.apache.pinot.sql.parsers.rewriter.RlsUtils;
-import org.assertj.core.api.Assertions;
 import org.intellij.lang.annotations.Language;
-import org.testng.Assert;
 import org.testng.SkipException;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.fail;
 
 
 /// all special tests that doesn't fit into [org.apache.pinot.query.runtime.queries.ResourceBasedQueriesTest]
@@ -196,10 +193,10 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
         + "b.col3, c.col3, COUNT(*), SUM(a.col3) FROM a JOIN b ON a.col2=b.col2 JOIN c ON a.col3=c.col3 "
         + "GROUP BY b.col3, c.col3";
     String fused = "SET fuseBroadcastJoins=true; " + sql;
-    assertEquals(planQuery(fused).getQueryPlan().getQueryStages().size(),
-        planQuery(sql).getQueryPlan().getQueryStages().size() - 1);
+    assertThat(planQuery(fused).getQueryPlan().getQueryStages())
+        .hasSize(planQuery(sql).getQueryPlan().getQueryStages().size() - 1);
     QueryDispatcher.QueryResult result = queryRunner(fused, false);
-    assertNull(result.getProcessingException());
+    assertThat(result.getProcessingException()).isNull();
     compareRowEquals(result.getResultTable(), queryH2(sql));
   }
 
@@ -210,13 +207,13 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
         + "f.col1, COUNT(*), SUM(f.col3) FROM fact f JOIN b ON f.col2=b.col2 JOIN c ON f.col3=c.col3 "
         + "GROUP BY f.col1";
     List<Object[]> expected = queryH2(sql);
-    assertEquals(expected.size(), 7);
+    assertThat(expected).hasSize(7);
     for (int requestedWorkers : List.of(1, 4, 16)) {
       for (boolean fusion : List.of(false, true)) {
         String query = "SET leafStageWorkersPerServer=" + requestedWorkers + "; SET fuseBroadcastJoins=" + fusion
             + "; " + sql;
         QueryDispatcher.QueryResult result = queryRunner(query, true);
-        assertNull(result.getProcessingException());
+        assertThat(result.getProcessingException()).isNull();
         compareRowEquals(result.getResultTable(), expected);
 
         // The send's parallelism is the sum reported by the workers that actually ran this leaf stage.
@@ -226,7 +223,7 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
             .filter(stage -> "fact".equals(
                 TableNameBuilder.extractRawTableName(stage.getOperatorStats(0).asJson().path("table").asText())))
             .findFirst().orElseThrow().getLastOperatorStats().asJson();
-        assertEquals(sendStats.path("parallelism").asInt(), Math.min(requestedWorkers, 7), query);
+        assertThat(sendStats.path("parallelism").asInt()).as(query).isEqualTo(Math.min(requestedWorkers, 7));
       }
     }
   }
@@ -255,7 +252,7 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
         new MultiStageStatsTreeBuilder(planNodes, queryResult.getQueryStats()).jsonStatsByStage(1);
 
     int checked = assertSelfStatsAreNotNegative(statsTree);
-    Assert.assertTrue(checked > 0, "expected some self stats to check, got: " + statsTree);
+    assertThat(checked).as("expected some self stats to check, got: " + statsTree).isPositive();
   }
 
   /// Asserts that no self stat in the tree is negative, and returns how many were checked.
@@ -264,9 +261,10 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
     for (String statName : List.of("selfExecutionTimeMs", "selfClockTimeMs", "selfAllocatedMB", "selfGcTimeMs")) {
       JsonNode stat = node.get(statName);
       if (stat != null) {
-        Assert.assertTrue(stat.asLong() >= 0,
-            statName + " is " + stat.asLong() + ", which means this node reported less than its children, for node "
-                + node);
+        assertThat(stat.asLong())
+            .as(statName + " is " + stat.asLong() + ", which means this node reported less than its children, for node "
+                + node)
+            .isNotNegative();
         checked++;
       }
     }
@@ -285,15 +283,17 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
 
     // Idle workers are reported rather than active ones, so a query where every worker did something must not
     // report any: their absence is the healthy signal.
-    Assert.assertNull(findFieldOwner(statsTree, "nonActiveWorkers"),
-        "expected no idle worker in a query where every worker contributes, got: " + statsTree);
+    assertThat(findFieldOwner(statsTree, "nonActiveWorkers"))
+        .as("expected no idle worker in a query where every worker contributes, got: " + statsTree)
+        .isNull();
 
     // Assertions comparing a single worker's stats against the stage totals collapse to identities on a
     // single-worker stage, so require a stage that actually ran on several workers, otherwise this test would keep
     // passing if the cross-worker merge broke.
     int multiWorkerSends = assertSendStats(statsTree);
-    Assert.assertTrue(multiWorkerSends > 0,
-        "expected a multi-worker send reporting maxEmittedRows and maxClockTimeMs, got: " + statsTree);
+    assertThat(multiWorkerSends)
+        .as("expected a multi-worker send reporting maxEmittedRows and maxClockTimeMs, got: " + statsTree)
+        .isPositive();
   }
 
   /// Each operator decides for itself which workers it was idle on, so a query whose filter matches nothing
@@ -305,21 +305,23 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
 
     // StatMap drops zero-valued keys, so an absent field means zero throughout.
     ObjectNode leaf = findNodeOfType(statsTree, "LEAF");
-    Assert.assertNotNull(leaf, "expected a LEAF node in " + statsTree);
-    Assert.assertNull(leaf.get("nonActiveWorkers"),
-        "expected workers with segments assigned not to be idle even though they emitted nothing: " + leaf);
+    assertThat(leaf).as("expected a LEAF node in " + statsTree).isNotNull();
+    assertThat(leaf.get("nonActiveWorkers"))
+        .as("expected workers with segments assigned not to be idle even though they emitted nothing: " + leaf)
+        .isNull();
 
     ObjectNode leafStageSend = findSendAboveLeaf(statsTree);
-    Assert.assertNotNull(leafStageSend, "expected a leaf stage in " + statsTree);
-    Assert.assertEquals(leafStageSend.path("emittedRows").asLong(0), 0L, "expected the leaf stage to send nothing");
-    Assert.assertEquals(leafStageSend.path("nonActiveWorkers").asLong(0),
-        leafStageSend.path("parallelism").asLong(0),
-        "expected every worker of a send that sent nothing to be idle: " + leafStageSend);
+    assertThat(leafStageSend).as("expected a leaf stage in " + statsTree).isNotNull();
+    assertThat(leafStageSend.path("emittedRows").asLong(0)).as("expected the leaf stage to send nothing").isEqualTo(0L);
+    assertThat(leafStageSend.path("nonActiveWorkers").asLong(0))
+        .as("expected every worker of a send that sent nothing to be idle: " + leafStageSend)
+        .isEqualTo(leafStageSend.path("parallelism").asLong(0));
 
     ObjectNode receive = findNodeOfType(statsTree, "MAILBOX_RECEIVE");
-    Assert.assertNotNull(receive, "expected a MAILBOX_RECEIVE node in " + statsTree);
-    Assert.assertEquals(receive.path("nonActiveWorkers").asLong(0), receive.path("parallelism").asLong(0),
-        "expected every worker of a receive that got no row to be idle: " + receive);
+    assertThat(receive).as("expected a MAILBOX_RECEIVE node in " + statsTree).isNotNull();
+    assertThat(receive.path("nonActiveWorkers").asLong(0))
+        .as("expected every worker of a receive that got no row to be idle: " + receive)
+        .isEqualTo(receive.path("parallelism").asLong(0));
   }
 
   private ObjectNode statsTreeOf(@Language("sql") String sql) {
@@ -385,14 +387,17 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
 
       // Both are counts over one worker while emittedRows is the sum over all of them, so neither can exceed it.
       // This is what catches a merge function summing where it should take an extremum.
-      Assert.assertTrue(max <= emitted, "maxEmittedRows " + max + " exceeds emittedRows " + emitted + ctx);
+      assertThat(max)
+          .as("maxEmittedRows " + max + " exceeds emittedRows " + emitted + ctx)
+          .isLessThanOrEqualTo(emitted);
 
       long maxClockTimeMs = node.path("maxClockTimeMs").asLong(0);
       long executionTimeMs = node.path("executionTimeMs").asLong(0);
-      Assert.assertTrue(maxClockTimeMs <= executionTimeMs,
-          "maxClockTimeMs " + maxClockTimeMs + " exceeds the summed executionTimeMs " + executionTimeMs + ctx);
-      Assert.assertTrue(maxClockTimeMs >= node.path("clockTimeMs").asLong(0),
-          "maxClockTimeMs " + maxClockTimeMs + " is below the average clockTimeMs" + ctx);
+      assertThat(maxClockTimeMs)
+          .as("maxClockTimeMs " + maxClockTimeMs + " exceeds the summed executionTimeMs " + executionTimeMs + ctx)
+          .isLessThanOrEqualTo(executionTimeMs)
+          .as("maxClockTimeMs " + maxClockTimeMs + " is below the average clockTimeMs" + ctx)
+          .isGreaterThanOrEqualTo(node.path("clockTimeMs").asLong(0));
 
       if (parallelism > 1) {
         multiWorker++;
@@ -408,7 +413,7 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
   @Test(dataProvider = "testDataWithSqlToFinalRowCount")
   public void testSqlWithFinalRowCountChecker(String sql, int expectedRows) {
     ResultTable resultTable = queryRunner(sql, false).getResultTable();
-    Assert.assertEquals(resultTable.getRows().size(), expectedRows);
+    assertThat(resultTable.getRows()).hasSize(expectedRows);
   }
 
   @Test
@@ -595,16 +600,15 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
     }
     for (String sql : sqls) {
       QueryDispatcher.QueryResult queryResult = queryRunner(sql, false);
-      assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
+      assertThat(queryResult.getProcessingException()).as("Query failed").isNull();
       ResultTable resultTable = queryResult.getResultTable();
-      assertNotNull(resultTable, "Query returned no result table: " + sql);
-      assertEquals(resultTable.getRows().size(), 9, sql);
+      assertThat(resultTable).as("Query returned no result table: " + sql).isNotNull();
+      assertThat(resultTable.getRows()).as(sql).hasSize(9);
       if (expectedType != null) {
-        assertEquals(resultTable.getDataSchema().getColumnDataType(0), expectedType, sql);
+        assertThat(resultTable.getDataSchema().getColumnDataType(0)).as(sql).isEqualTo(expectedType);
       }
       for (Object[] row : resultTable.getRows()) {
-        assertEquals(new BigDecimal(row[0].toString()).compareTo(new BigDecimal(expectedValue)), 0,
-            sql + " returned " + row[0]);
+        assertThat(new BigDecimal(row[0].toString())).as(sql).isEqualByComparingTo(expectedValue);
       }
     }
   }
@@ -619,12 +623,12 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
         "SELECT CAST(greatest(CAST(SUM(col3) AS DOUBLE), 1.0) AS DOUBLE) FROM a"
     }) {
       QueryDispatcher.QueryResult queryResult = queryRunner(sql, false);
-      assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
+      assertThat(queryResult.getProcessingException()).as("Query failed").isNull();
       ResultTable resultTable = queryResult.getResultTable();
-      assertNotNull(resultTable, "Query returned no result table: " + sql);
-      assertEquals(resultTable.getDataSchema().getColumnDataType(0), ColumnDataType.DOUBLE, sql);
-      assertEquals(resultTable.getRows().size(), 1, sql);
-      assertEquals(resultTable.getRows().get(0)[0], 261D, sql);
+      assertThat(resultTable).as("Query returned no result table: " + sql).isNotNull();
+      assertThat(resultTable.getDataSchema().getColumnDataType(0)).as(sql).isEqualTo(ColumnDataType.DOUBLE);
+      assertThat(resultTable.getRows()).as(sql).hasSize(1);
+      assertThat(resultTable.getRows().get(0)[0]).as(sql).isEqualTo(261D);
     }
   }
 
@@ -652,13 +656,12 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
 
   private void assertSingleColumnValue(String sql, Object expectedValue, int expectedRows) {
     QueryDispatcher.QueryResult queryResult = queryRunner(sql, false);
-    assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
+    assertThat(queryResult.getProcessingException()).as("Query failed").isNull();
     ResultTable resultTable = queryResult.getResultTable();
-    assertNotNull(resultTable, "Query returned no result table: " + sql);
-    assertEquals(resultTable.getRows().size(), expectedRows);
+    assertThat(resultTable).as("Query returned no result table: " + sql).isNotNull();
+    assertThat(resultTable.getRows()).hasSize(expectedRows);
     for (Object[] row : resultTable.getRows()) {
-      assertEquals(row.length, 1);
-      assertEquals(row[0], expectedValue, sql);
+      assertThat(row).as(sql).containsExactly(expectedValue);
     }
   }
 
@@ -689,11 +692,11 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
         throw new RuntimeException(queryResult.getProcessingException().getMessage());
       }
       ResultTable resultTable = queryResult.getResultTable();
-      Assert.fail("Expected error with message '" + expectedError + "'. But instead rows were returned: "
+      fail("Expected error with message '" + expectedError + "'. But instead rows were returned: "
           + JsonUtils.objectToPrettyString(resultTable));
     } catch (Exception e) {
       String exceptionMessage = e.getMessage();
-      Assertions.assertThat(exceptionMessage)
+      assertThat(exceptionMessage)
           .withFailMessage("Exception should contain: " + expectedError + ", but found: " + exceptionMessage)
           .contains(expectedError);
     }
@@ -709,7 +712,7 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
         + "GROUP BY col1 ORDER BY col1";
     Map<String, String> rlsFilters = Map.of(RlsUtils.buildRlsFilterKey("b"), "col3 > 1");
     QueryDispatcher.QueryResult queryResult = queryRunner(sql, false, rlsFilters);
-    Assert.assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
+    assertThat(queryResult.getProcessingException()).as("Query failed").isNull();
     // The RLS filter keeps only the two rows with col3 = 42.
     compareRowEquals(queryResult.getResultTable(), List.of(new Object[]{"bar", 1}, new Object[]{"bob", 1}), true);
   }
@@ -723,7 +726,7 @@ public class QueryRunnerTest extends QueryRunnerTestBase {
         + "ORDER BY col1";
     Map<String, String> rlsFilters = Map.of(RlsUtils.buildRlsFilterKey("b"), "col3 > 1");
     QueryDispatcher.QueryResult queryResult = queryRunner(sql, false, rlsFilters);
-    Assert.assertNull(queryResult.getProcessingException(), "Query failed: " + queryResult.getProcessingException());
+    assertThat(queryResult.getProcessingException()).as("Query failed").isNull();
     compareRowEquals(queryResult.getResultTable(), List.of(new Object[]{"bar"}, new Object[]{"bob"}), true);
   }
 

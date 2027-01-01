@@ -72,14 +72,12 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.*;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
-import static org.testng.Assert.expectThrows;
+
 
 
 public class QueryServerTest extends QueryTestSet {
@@ -133,9 +131,9 @@ public class QueryServerTest extends QueryTestSet {
     // Defaults must match Netty's gRPC server defaults so that operators not configuring keep-alive on the broker
     // dispatch side keep observing the same behavior as before this configurability was added.
     QueryServer server = new QueryServer(QueryTestUtils.getAvailablePort(), mock(QueryRunner.class));
-    assertEquals(server.getPermitKeepAliveTimeMs(),
-        CommonConstants.MultiStageQueryRunner.DEFAULT_OF_QUERY_SERVER_PERMIT_KEEP_ALIVE_TIME_MS);
-    assertFalse(server.isPermitKeepAliveWithoutCalls());
+    assertThat(server.getPermitKeepAliveTimeMs())
+        .isEqualTo(CommonConstants.MultiStageQueryRunner.DEFAULT_OF_QUERY_SERVER_PERMIT_KEEP_ALIVE_TIME_MS);
+    assertThat(server.isPermitKeepAliveWithoutCalls()).isFalse();
   }
 
   @Test
@@ -147,14 +145,14 @@ public class QueryServerTest extends QueryTestSet {
     overrides.put(CommonConstants.MultiStageQueryRunner.KEY_OF_QUERY_SERVER_PERMIT_KEEP_ALIVE_WITHOUT_CALLS, true);
     QueryServer server = new QueryServer(new PinotConfiguration(overrides), "serverId",
         QueryTestUtils.getAvailablePort(), mock(QueryRunner.class), null, ThreadAccountantUtils.getNoOpAccountant());
-    assertEquals(server.getPermitKeepAliveTimeMs(), 30_000);
-    assertTrue(server.isPermitKeepAliveWithoutCalls());
+    assertThat(server.getPermitKeepAliveTimeMs()).isEqualTo(30_000);
+    assertThat(server.isPermitKeepAliveWithoutCalls()).isTrue();
   }
 
   @Test
   public void testMaxInboundMessageSizeDefault() {
     QueryServer server = new QueryServer(QueryTestUtils.getAvailablePort(), mock(QueryRunner.class));
-    assertEquals(server.getMaxInboundMessageSizeBytes(), 64 * 1024 * 1024);
+    assertThat(server.getMaxInboundMessageSizeBytes()).isEqualTo(64 * 1024 * 1024);
   }
 
   @Test
@@ -163,11 +161,11 @@ public class QueryServerTest extends QueryTestSet {
       PinotConfiguration config = new PinotConfiguration(
           Map.of(CommonConstants.MultiStageQueryRunner.KEY_OF_QUERY_SERVER_MAX_INBOUND_MESSAGE_SIZE_BYTES,
               maxInboundMessageSizeBytes));
-      IllegalArgumentException exception = expectThrows(IllegalArgumentException.class,
-          () -> new QueryServer(config, "serverId", QueryTestUtils.getAvailablePort(), mock(QueryRunner.class), null,
-              ThreadAccountantUtils.getNoOpAccountant()));
-      assertTrue(exception.getMessage()
-          .contains(CommonConstants.MultiStageQueryRunner.KEY_OF_QUERY_SERVER_MAX_INBOUND_MESSAGE_SIZE_BYTES));
+      assertThatThrownBy(() -> new QueryServer(config, "serverId", QueryTestUtils.getAvailablePort(),
+          mock(QueryRunner.class), null, ThreadAccountantUtils.getNoOpAccountant()))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining(
+              CommonConstants.MultiStageQueryRunner.KEY_OF_QUERY_SERVER_MAX_INBOUND_MESSAGE_SIZE_BYTES);
     }
   }
 
@@ -185,18 +183,19 @@ public class QueryServerTest extends QueryTestSet {
         Map.of(CommonConstants.MultiStageQueryRunner.KEY_OF_QUERY_SERVER_MAX_INBOUND_MESSAGE_SIZE_BYTES,
             maxInboundMessageSizeBytes)), "serverId", port, mock(QueryRunner.class), null,
         ThreadAccountantUtils.getNoOpAccountant());
-    assertEquals(server.getMaxInboundMessageSizeBytes(), maxInboundMessageSizeBytes);
+    assertThat(server.getMaxInboundMessageSizeBytes()).isEqualTo(maxInboundMessageSizeBytes);
     server.start();
     ManagedChannel channel = ManagedChannelBuilder.forAddress("localhost", port).usePlaintext().build();
     try {
       PinotQueryWorkerGrpc.PinotQueryWorkerBlockingStub stub =
           PinotQueryWorkerGrpc.newBlockingStub(channel).withDeadline(Deadline.after(10, TimeUnit.SECONDS));
-      StatusRuntimeException exception = expectThrows(StatusRuntimeException.class, () -> stub.submit(queryRequest));
-      assertEquals(exception.getStatus().getCode(), Status.Code.RESOURCE_EXHAUSTED);
+      assertThatThrownBy(() -> stub.submit(queryRequest))
+          .isInstanceOfSatisfying(StatusRuntimeException.class,
+              e -> assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.RESOURCE_EXHAUSTED));
       // A smaller request reaches the server
       Worker.QueryResponse response =
           stub.submit(Worker.QueryRequest.newBuilder().setMetadata(queryRequest.getMetadata()).build());
-      assertTrue(response.getMetadataMap().containsKey(CommonConstants.Query.Response.ServerResponseStatus.STATUS_OK));
+      assertThat(response.getMetadataMap()).containsKey(CommonConstants.Query.Response.ServerResponseStatus.STATUS_OK);
     } finally {
       channel.shutdownNow();
       server.shutdown();
@@ -218,7 +217,7 @@ public class QueryServerTest extends QueryTestSet {
     reset(mockRunner);
     // should contain error message pattern
     String errorMessage = resp.getMetadataMap().get(CommonConstants.Query.Response.ServerResponseStatus.STATUS_ERROR);
-    assertTrue(errorMessage.contains("foo"), "Error message should contain 'foo' but it is: " + errorMessage);
+    assertThat(errorMessage).contains("foo");
   }
 
   @Test
@@ -230,12 +229,13 @@ public class QueryServerTest extends QueryTestSet {
     Worker.QueryRequest queryRequest = getQueryRequest(queryPlan, 1);
     Map<String, String> requestMetadata = QueryPlanSerDeUtils.fromProtoProperties(queryRequest.getMetadata());
     Worker.QueryResponse resp = submitRequest(queryRequest, requestMetadata);
-    assertTrue(resp.getMetadataMap().containsKey(CommonConstants.Query.Response.ServerResponseStatus.STATUS_OK));
+    assertThat(resp.getMetadataMap()).containsKey(CommonConstants.Query.Response.ServerResponseStatus.STATUS_OK);
     TestUtils.waitForCondition(
         aVoid -> ServerMetrics.get().getMeteredValue(ServerMeter.MSE_QUERIES).count() == mseBefore + 1,
         5000L, "MSE_QUERIES was not incremented");
-    assertEquals(ServerMetrics.get().getMeteredValue(ServerMeter.GRPC_QUERIES).count(), grpcBefore,
-        "GRPC_QUERIES should NOT be incremented by the MSE path");
+    assertThat(ServerMetrics.get().getMeteredValue(ServerMeter.GRPC_QUERIES).count())
+        .as("GRPC_QUERIES should NOT be incremented by the MSE path")
+        .isEqualTo(grpcBefore);
   }
 
   @Test
@@ -252,7 +252,7 @@ public class QueryServerTest extends QueryTestSet {
     reset(mockRunner);
 
     String errorMessage = resp.getMetadataMap().get(CommonConstants.Query.Response.ServerResponseStatus.STATUS_ERROR);
-    assertTrue(errorMessage.contains("foo"), "Error message should contain 'foo' but it is: " + errorMessage);
+    assertThat(errorMessage).contains("foo");
     TestUtils.waitForCondition(
         aVoid -> ServerMetrics.get().getMeteredValue(ServerMeter.MSE_QUERIES).count() == mseBefore + 1,
         5000L, "MSE_QUERIES was not incremented");
@@ -280,11 +280,12 @@ public class QueryServerTest extends QueryTestSet {
           }
         });
 
-    assertEquals(ServerMetrics.get().getMeteredValue(ServerMeter.MSE_QUERIES).count(), mseBefore + 1,
-        "MSE_QUERIES should be incremented before metadata deserialization");
-    assertTrue(responseHolder[0].getMetadataMap()
-            .containsKey(CommonConstants.Query.Response.ServerResponseStatus.STATUS_ERROR),
-        "Malformed metadata should still return an error response");
+    assertThat(ServerMetrics.get().getMeteredValue(ServerMeter.MSE_QUERIES).count())
+        .as("MSE_QUERIES should be incremented before metadata deserialization")
+        .isEqualTo(mseBefore + 1);
+    assertThat(responseHolder[0].getMetadataMap())
+        .as("Malformed metadata should still return an error response")
+        .containsKey(CommonConstants.Query.Response.ServerResponseStatus.STATUS_ERROR);
   }
 
   @Test(dataProvider = "testSql")
@@ -314,7 +315,7 @@ public class QueryServerTest extends QueryTestSet {
 
       // submit the request for testing.
       Worker.QueryResponse resp = submitRequest(queryRequest, requestMetadata);
-      assertTrue(resp.getMetadataMap().containsKey(CommonConstants.Query.Response.ServerResponseStatus.STATUS_OK));
+      assertThat(resp.getMetadataMap()).containsKey(CommonConstants.Query.Response.ServerResponseStatus.STATUS_OK);
 
       List<WorkerMetadata> workerMetadataList = stagePlan.getWorkerMetadataList();
       StageMetadata stageMetadata = new StageMetadata(stageId, workerMetadataList, stagePlan.getCustomProperties());
@@ -430,16 +431,16 @@ public class QueryServerTest extends QueryTestSet {
 
     try (QueryThreadContext ignored = QueryThreadContext.open(executionContext, workerInfo,
         ThreadAccountantUtils.getNoOpAccountant())) {
-      assertEquals(MDC.get(LoggerConstants.UPSTREAM_STAGE_IDS_KEY.getKey()), "2,3");
-      assertEquals(MDC.get(LoggerConstants.DOWNSTREAM_STAGE_IDS_KEY.getKey()), "0");
-      assertEquals(MDC.get(LoggerConstants.STAGE_ID_KEY.getKey()), "1");
-      assertEquals(MDC.get(LoggerConstants.WORKER_ID_KEY.getKey()), "0");
+      assertThat(MDC.get(LoggerConstants.UPSTREAM_STAGE_IDS_KEY.getKey())).isEqualTo("2,3");
+      assertThat(MDC.get(LoggerConstants.DOWNSTREAM_STAGE_IDS_KEY.getKey())).isEqualTo("0");
+      assertThat(MDC.get(LoggerConstants.STAGE_ID_KEY.getKey())).isEqualTo("1");
+      assertThat(MDC.get(LoggerConstants.WORKER_ID_KEY.getKey())).isEqualTo("0");
     }
 
-    assertNull(MDC.get(LoggerConstants.UPSTREAM_STAGE_IDS_KEY.getKey()));
-    assertNull(MDC.get(LoggerConstants.DOWNSTREAM_STAGE_IDS_KEY.getKey()));
-    assertNull(MDC.get(LoggerConstants.STAGE_ID_KEY.getKey()));
-    assertNull(MDC.get(LoggerConstants.WORKER_ID_KEY.getKey()));
+    assertThat(MDC.get(LoggerConstants.UPSTREAM_STAGE_IDS_KEY.getKey())).isNull();
+    assertThat(MDC.get(LoggerConstants.DOWNSTREAM_STAGE_IDS_KEY.getKey())).isNull();
+    assertThat(MDC.get(LoggerConstants.STAGE_ID_KEY.getKey())).isNull();
+    assertThat(MDC.get(LoggerConstants.WORKER_ID_KEY.getKey())).isNull();
   }
 
   @Test
@@ -450,8 +451,8 @@ public class QueryServerTest extends QueryTestSet {
 
     try (QueryThreadContext ignored = QueryThreadContext.open(executionContext, workerInfo,
         ThreadAccountantUtils.getNoOpAccountant())) {
-      assertNull(MDC.get(LoggerConstants.UPSTREAM_STAGE_IDS_KEY.getKey()));
-      assertNull(MDC.get(LoggerConstants.DOWNSTREAM_STAGE_IDS_KEY.getKey()));
+      assertThat(MDC.get(LoggerConstants.UPSTREAM_STAGE_IDS_KEY.getKey())).isNull();
+      assertThat(MDC.get(LoggerConstants.DOWNSTREAM_STAGE_IDS_KEY.getKey())).isNull();
     }
   }
 
@@ -481,7 +482,7 @@ public class QueryServerTest extends QueryTestSet {
     // SendNode(stage=1) → ReceiveNode(sender=2)
     MailboxReceiveNode receive = receiveNode(1, 2);
     MailboxSendNode root = sendNode(1, List.of(receive), 0);
-    assertEquals(QueryServer.collectUpstreamStageIds(root), Set.of(2));
+    assertThat(QueryServer.collectUpstreamStageIds(root)).containsExactly(2);
   }
 
   @Test
@@ -490,7 +491,7 @@ public class QueryServerTest extends QueryTestSet {
     MailboxReceiveNode receive1 = receiveNode(1, 2);
     MailboxReceiveNode receive2 = receiveNode(1, 3);
     MailboxSendNode root = sendNode(1, List.of(receive1, receive2), 0);
-    assertEquals(QueryServer.collectUpstreamStageIds(root), Set.of(2, 3));
+    assertThat(QueryServer.collectUpstreamStageIds(root)).containsExactlyInAnyOrder(2, 3);
   }
 
   @Test
@@ -499,36 +500,36 @@ public class QueryServerTest extends QueryTestSet {
     MailboxReceiveNode receive = receiveNode(1, 3);
     MailboxSendNode inner = sendNode(1, List.of(receive), 0);
     MailboxSendNode root = sendNode(1, List.of(inner), 0);
-    assertEquals(QueryServer.collectUpstreamStageIds(root), Set.of(3));
+    assertThat(QueryServer.collectUpstreamStageIds(root)).containsExactly(3);
   }
 
   @Test
   public void testCollectUpstreamStageIdsNoReceives() {
     MailboxSendNode root = sendNode(1, List.of(), 0);
-    assertEquals(QueryServer.collectUpstreamStageIds(root), Set.of());
+    assertThat(QueryServer.collectUpstreamStageIds(root)).isEmpty();
   }
 
   @Test
   public void testCollectUpstreamStageIdsReceiveAtRoot() {
     MailboxReceiveNode root = receiveNode(1, 5);
-    assertEquals(QueryServer.collectUpstreamStageIds(root), Set.of(5));
+    assertThat(QueryServer.collectUpstreamStageIds(root)).containsExactly(5);
   }
 
   @Test
   public void testCollectDownstreamStageIdsSingleReceiver() {
     MailboxSendNode root = sendNode(1, List.of(), 0);
-    assertEquals(QueryServer.collectDownstreamStageIds(root), Set.of(0));
+    assertThat(QueryServer.collectDownstreamStageIds(root)).containsExactly(0);
   }
 
   @Test
   public void testCollectDownstreamStageIdsMultipleReceivers() {
     MailboxSendNode root = sendNode(1, List.of(), List.of(0, 4));
-    assertEquals(QueryServer.collectDownstreamStageIds(root), Set.of(0, 4));
+    assertThat(QueryServer.collectDownstreamStageIds(root)).containsExactlyInAnyOrder(0, 4);
   }
 
   @Test
   public void testCollectDownstreamStageIdsNonSendNode() {
     MailboxReceiveNode root = receiveNode(1, 2);
-    assertEquals(QueryServer.collectDownstreamStageIds(root), Set.of());
+    assertThat(QueryServer.collectDownstreamStageIds(root)).isEmpty();
   }
 }

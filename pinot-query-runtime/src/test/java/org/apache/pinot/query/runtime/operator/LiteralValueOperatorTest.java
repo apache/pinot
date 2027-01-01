@@ -31,10 +31,9 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
 
 
 public class LiteralValueOperatorTest {
@@ -70,10 +69,8 @@ public class LiteralValueOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 2);
-    assertEquals(resultRows.get(0), new Object[]{"foo", 1});
-    assertEquals(resultRows.get(1), new Object[]{"", 2});
-    assertTrue(operator.nextBlock().isSuccess(), "Expected EOS after reading two rows");
+    assertThat(resultRows).containsExactly(new Object[]{"foo", 1}, new Object[]{"", 2});
+    assertThat(operator.nextBlock().isSuccess()).as("Expected EOS after reading two rows").isTrue();
   }
 
   @Test
@@ -86,9 +83,8 @@ public class LiteralValueOperatorTest {
     List<Object[]> resultRows = ((MseBlock.Data) operator.nextBlock()).asRowHeap().getRows();
 
     // Then:
-    assertEquals(resultRows.size(), 1);
-    assertEquals(resultRows.get(0), new Object[]{});
-    assertTrue(operator.nextBlock().isSuccess());
+    assertThat(resultRows).containsExactly(new Object[]{});
+    assertThat(operator.nextBlock().isSuccess()).isTrue();
   }
 
   private static LiteralValueOperator getOperator(DataSchema schema, List<List<RexExpression.Literal>> literalRows) {

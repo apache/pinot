@@ -18,7 +18,6 @@
  */
 package org.apache.pinot.query.runtime.operator;
 
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
@@ -54,6 +53,7 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -62,10 +62,6 @@ import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.MockitoAnnotations.openMocks;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertSame;
-import static org.testng.Assert.assertTrue;
 
 
 /// A spool whose receiver stages read the same block in different ways, as their [ReceiverSpec]s say.
@@ -116,13 +112,13 @@ public class MailboxSendOperatorReceiverSpecTest {
 
     ArgumentCaptor<MseBlock.Data> stage2 = ArgumentCaptor.forClass(MseBlock.Data.class);
     verify(_mailboxOfStage2).send(stage2.capture());
-    assertEquals(stage2.getValue().getDataSchema(), SCHEMA);
+    assertThat(stage2.getValue().getDataSchema()).isEqualTo(SCHEMA);
     assertRows(stage2.getValue().asRowHeap().getRows(), List.of(new Object[]{1, "a"}, new Object[]{2, "b"}));
 
     ArgumentCaptor<MseBlock.Data> stage3 = ArgumentCaptor.forClass(MseBlock.Data.class);
     verify(_mailboxOfStage3).send(stage3.capture());
-    assertEquals(stage3.getValue().getDataSchema(),
-        new DataSchema(new String[]{"v"}, new ColumnDataType[]{ColumnDataType.STRING}));
+    assertThat(stage3.getValue().getDataSchema())
+        .isEqualTo(new DataSchema(new String[]{"v"}, new ColumnDataType[]{ColumnDataType.STRING}));
     assertRows(stage3.getValue().asRowHeap().getRows(), List.of(new Object[]{"a"}, new Object[]{"b"}));
   }
 
@@ -156,17 +152,18 @@ public class MailboxSendOperatorReceiverSpecTest {
     InOrder inOrder = inOrder(_mailboxOfStage3, _mailboxOfStage2);
     inOrder.verify(_mailboxOfStage3).send(stage3.capture());
     inOrder.verify(_mailboxOfStage2).send(stage2.capture());
-    assertEquals(stage2.getValue().getDataSchema(), schema);
+    assertThat(stage2.getValue().getDataSchema()).isEqualTo(schema);
     RowHeapDataBlock remote = stage3.getValue().asRowHeap();
-    assertEquals(remote.getDataSchema(), new DataSchema(new String[]{"funnel", "key"},
-        new ColumnDataType[]{ColumnDataType.OBJECT, ColumnDataType.STRING}));
-    assertSame(remote.getAggFunctions()[0], aggFunction);
-    assertNull(remote.getAggFunctions()[1]);
+    assertThat(remote.getDataSchema())
+        .isEqualTo(new DataSchema(new String[]{"funnel", "key"},
+            new ColumnDataType[]{ColumnDataType.OBJECT, ColumnDataType.STRING}));
+    assertThat(remote.getAggFunctions()[0]).isSameAs(aggFunction);
+    assertThat(remote.getAggFunctions()[1]).isNull();
     // The remote mailbox serializes the masked block with the function of its OBJECT column.
     DataBlock serialized = remote.asSerialized().getDataBlock();
-    assertEquals(serialized.getNumberOfRows(), 1);
-    assertEquals(serialized.getNumberOfColumns(), 2);
-    assertEquals(serialized.getString(0, 1), "user0");
+    assertThat(serialized.getNumberOfRows()).isEqualTo(1);
+    assertThat(serialized.getNumberOfColumns()).isEqualTo(2);
+    assertThat(serialized.getString(0, 1)).isEqualTo("user0");
   }
 
   private OpChainExecutionContext context() {
@@ -180,7 +177,6 @@ public class MailboxSendOperatorReceiverSpecTest {
   }
 
   private static void assertRows(List<Object[]> actual, List<Object[]> expected) {
-    assertTrue(Arrays.deepEquals(actual.toArray(), expected.toArray()),
-        Arrays.deepToString(actual.toArray()) + " != " + Arrays.deepToString(expected.toArray()));
+    assertThat(actual).containsExactlyElementsOf(expected);
   }
 }
