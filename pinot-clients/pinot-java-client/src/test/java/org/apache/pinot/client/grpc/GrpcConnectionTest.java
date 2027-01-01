@@ -73,6 +73,24 @@ public class GrpcConnectionTest {
     }
   }
 
+  @Test
+  public void testPreparedStatementFillsParametersContainingQuestionMarkAndDollarSign() {
+    RecordingBrokerStreamingQueryClient grpcQueryClient = new RecordingBrokerStreamingQueryClient();
+    try (GrpcConnection connection =
+        new GrpcConnection(new Properties(), new FixedBrokerSelector("localhost:8099"), grpcQueryClient)) {
+      GrpcPreparedStatement preparedStatement =
+          connection.prepareStatement("SELECT * FROM testTable WHERE team IN (?, ?) AND price = ?");
+      preparedStatement.setString(0, "pqr with (?)");
+      preparedStatement.setString(1, "xyz");
+      preparedStatement.setString(2, "$8.00");
+      preparedStatement.executeWithIterator();
+
+      List<Broker.BrokerRequest> requests = grpcQueryClient.getSubmittedRequests();
+      Assert.assertEquals(requests.get(requests.size() - 1).getSql(),
+          "SELECT * FROM testTable WHERE team IN ('pqr with (?)', 'xyz') AND price = '$8.00'");
+    }
+  }
+
   private static final class FixedBrokerSelector implements BrokerSelector {
     private final String _broker;
 
