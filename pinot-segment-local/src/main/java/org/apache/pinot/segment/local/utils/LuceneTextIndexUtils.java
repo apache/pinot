@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.index.LeafReaderContext;
@@ -51,6 +52,7 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.WildcardQuery;
 import org.apache.pinot.segment.local.segment.store.TextIndexUtils;
+import org.apache.pinot.segment.spi.index.reader.TextMatchClause;
 import org.apache.pinot.spi.query.QueryThreadContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -379,6 +381,52 @@ public class LuceneTextIndexUtils {
   /// @return The LuceneTextIndexOptions wrapper
   public static LuceneTextIndexOptions createOptions(String optionsString) {
     return new LuceneTextIndexOptions(optionsString);
+  }
+
+  /// Parses the search query of one clause of a conjunction, see [#createConjunctionQuery].
+  @FunctionalInterface
+  public interface ClauseParser<E extends Exception> {
+    Query parse(TextMatchClause clause)
+        throws E;
+  }
+
+  /// Returns the query that evaluates a conjunction of `TEXT_MATCH` predicates in a single search: a document matches
+  /// it when it matches the query of every clause that is not negated and the query of no negated clause.
+  ///
+  /// `parser` parses the search query of each clause on its own, so a search query means in the conjunction what it
+  /// means as the query of a search of its own. In particular, a search query that analyzes to no term parses to a
+  /// query without clauses, which matches no document, and so does the conjunction it is a clause of, unless the
+  /// clause is negated. The same string as a part of one longer search string is dropped by the parser instead.
+  ///
+  /// The clauses that are not negated are filters, since a conjunction selects documents and is never scored.
+  ///
+  /// Lucene counts the clauses of the whole query against its clause limit, so a search of the returned query can
+  /// exceed the limit when the query of each clause meets it, see [#exceedsClauseLimit].
+  public static <E extends Exception> Query createConjunctionQuery(List<TextMatchClause> clauses,
+      ClauseParser<E> parser)
+      throws E {
+    BooleanQuery.Builder builder = new BooleanQuery.Builder();
+    for (TextMatchClause clause : clauses) {
+      builder.add(parser.parse(clause), clause.negated() ? BooleanClause.Occur.MUST_NOT : BooleanClause.Occur.FILTER);
+    }
+    return builder.build();
+  }
+
+  /// Returns whether `t` reports, itself or through one of its causes, that a query exceeds the clause limit of
+  /// Lucene, see [IndexSearcher#getMaxClauseCount]. The report can arrive wrapped: a parser turns it into a parse
+  /// failure, and a search that runs on another thread into the failure of its task.
+  ///
+  /// Lucene checks the limit on the rewritten query as a whole when a search starts, before the search collects any
+  /// document. A search of a query of [#createConjunctionQuery] can therefore exceed the limit when each clause meets
+  /// it as a search of its own. Evaluating the clauses one by one after such a failure makes the conjunction fail on
+  /// the limit only when one of its clauses does, and then with the failure of that clause.
+  public static boolean exceedsClauseLimit(Throwable t) {
+    for (Throwable cause = t; cause != null; cause = cause.getCause()) {
+      if (cause instanceof IndexSearcher.TooManyClauses) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Counts the documents matching `query` without materializing their ids.

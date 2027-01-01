@@ -50,6 +50,7 @@ import org.apache.pinot.segment.spi.index.TextIndexConfig;
 import org.apache.pinot.segment.spi.index.TextIndexConfig.DocIdTranslatorMode;
 import org.apache.pinot.segment.spi.index.reader.QueryScopedCache;
 import org.apache.pinot.segment.spi.index.reader.TextIndexReader;
+import org.apache.pinot.segment.spi.index.reader.TextMatchClause;
 import org.apache.pinot.segment.spi.index.reader.TextScoreStats;
 import org.apache.pinot.segment.spi.memory.PinotDataBuffer;
 import org.apache.pinot.segment.spi.store.SegmentDirectoryPaths;
@@ -302,6 +303,29 @@ public class LuceneTextIndexReader implements TextIndexReader {
     }
   }
 
+  /// Evaluates the conjunction in a single search, see [#buildConjunctionQuery], and clause by clause instead when
+  /// that search exceeds the clause limit of Lucene, see [LuceneTextIndexUtils#exceedsClauseLimit].
+  @Override
+  public MutableRoaringBitmap getDocIds(List<TextMatchClause> clauses, @Nullable QueryScopedCache queryScopedCache,
+      int numDocs) {
+    requirePerRowIndex();
+    MutableRoaringBitmap docIds = new MutableRoaringBitmap();
+    try {
+      validateDocCount();
+      _indexSearcher.search(buildConjunctionQuery(clauses, queryScopedCache),
+          new LuceneDocIdCollector(docIds, _docIdTranslator));
+      return docIds;
+    } catch (QueryException e) {
+      throw e;
+    } catch (Exception e) {
+      if (LuceneTextIndexUtils.exceedsClauseLimit(e)) {
+        return TextIndexReader.super.getDocIds(clauses, queryScopedCache, numDocs);
+      }
+      throw new RuntimeException(
+          "Failed while searching the text index for column " + _column + " with search queries: " + clauses, e);
+    }
+  }
+
   private void validateDocCount() {
     int maxDoc = _indexReader.maxDoc();
     // Collectors address maxDoc() space, including deleted documents. Skip mode has no mapping-buffer bounds check.
@@ -433,6 +457,29 @@ public class LuceneTextIndexReader implements TextIndexReader {
     }
   }
 
+  /// Counts the documents of the conjunction in a single search, without materializing their ids. When that search
+  /// exceeds the clause limit of Lucene, see [LuceneTextIndexUtils#exceedsClauseLimit], the count is that of the
+  /// documents the clauses select one by one.
+  @Override
+  public int getNumMatchingDocs(List<TextMatchClause> clauses, @Nullable QueryScopedCache queryScopedCache,
+      int numDocs) {
+    requirePerRowIndex();
+    try {
+      validateDocCount();
+      return LuceneTextIndexUtils.countWithoutMaterializing(_indexSearcher,
+          buildConjunctionQuery(clauses, queryScopedCache));
+    } catch (QueryException e) {
+      throw e;
+    } catch (Exception e) {
+      if (LuceneTextIndexUtils.exceedsClauseLimit(e)) {
+        return TextIndexReader.super.getDocIds(clauses, queryScopedCache, numDocs).getCardinality();
+      }
+      throw new RuntimeException(
+          "Caught exception while counting matches in the text index for column:" + _column + " search queries:"
+              + clauses, e);
+    }
+  }
+
   private void requirePerRowIndex() {
     if (_buildOnDictionary) {
       throw new UnsupportedOperationException(
@@ -474,6 +521,15 @@ public class LuceneTextIndexReader implements TextIndexReader {
     } catch (ParseFailure e) {
       throw (Exception) e.getCause();
     }
+  }
+
+  /// Returns the query that evaluates the conjunction of the given clauses in a single search, see
+  /// [LuceneTextIndexUtils#createConjunctionQuery]. Each search query goes through [#buildQuery], so it is parsed as
+  /// the query of a predicate of its own, and it shares the entry of that predicate in the query-scoped cache.
+  private Query buildConjunctionQuery(List<TextMatchClause> clauses, @Nullable QueryScopedCache queryScopedCache)
+      throws Exception {
+    return LuceneTextIndexUtils.createConjunctionQuery(clauses,
+        clause -> buildQuery(clause.searchQuery(), clause.optionsString(), queryScopedCache));
   }
 
   /// Parses unconditionally, bypassing any cache.

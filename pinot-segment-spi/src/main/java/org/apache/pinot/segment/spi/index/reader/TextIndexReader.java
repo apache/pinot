@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.spi.index.reader;
 
 import it.unimi.dsi.fastutil.ints.Int2FloatMap;
+import java.util.List;
 import javax.annotation.Nullable;
 import org.apache.pinot.segment.spi.index.IndexReader;
 import org.roaringbitmap.buffer.ImmutableRoaringBitmap;
@@ -101,6 +102,34 @@ public interface TextIndexReader extends IndexReader {
   default int getNumMatchingDocs(String searchQuery, @Nullable String optionsString,
       @Nullable QueryScopedCache queryScopedCache, int numDocs) {
     return getNumMatchingDocs(searchQuery, optionsString, numDocs);
+  }
+
+  /// Returns the ids of the documents, among the first `numDocs` documents, that the conjunction of the given clauses
+  /// selects: the documents that match the search query of every clause that is not negated and the search query of
+  /// no negated clause. At least one clause must not be negated.
+  ///
+  /// The result is exactly what [#getDocIds(String, String, QueryScopedCache, int)] gives for the clauses one by one:
+  /// the intersection of the documents of the clauses that are not negated, minus the documents of the negated ones.
+  /// The default implementation computes it that way. An implementation that runs a single search instead has to
+  /// interpret each search query on its own, with its own options, as that method does, and combine the interpreted
+  /// queries. Joining the search strings into one does not qualify, because a query language can read a string
+  /// differently as a part of a longer one: Lucene drops a part that analyzes to no term, which matches no document
+  /// as a query of its own.
+  ///
+  /// Such an implementation also has to return that result whenever every clause can be searched on its own. A single
+  /// search can exceed a limit of the index that each clause meets, like the clause limit of Lucene, and the
+  /// implementation then has to evaluate the clauses one by one as well. The conjunction fails on such a limit only
+  /// when one of its clauses does.
+  default MutableRoaringBitmap getDocIds(List<TextMatchClause> clauses, @Nullable QueryScopedCache queryScopedCache,
+      int numDocs) {
+    return TextMatchClause.evaluateSeparately(clauses,
+        clause -> getDocIds(clause.searchQuery(), clause.optionsString(), queryScopedCache, numDocs));
+  }
+
+  /// Counting counterpart of [#getDocIds(List, QueryScopedCache, int)].
+  default int getNumMatchingDocs(List<TextMatchClause> clauses, @Nullable QueryScopedCache queryScopedCache,
+      int numDocs) {
+    return getDocIds(clauses, queryScopedCache, numDocs).getCardinality();
   }
 
   /// Returns a relevance score for every document matching the given search query among the first `numDocs`

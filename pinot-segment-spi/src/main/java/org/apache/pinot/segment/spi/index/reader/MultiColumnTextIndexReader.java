@@ -19,6 +19,7 @@
 package org.apache.pinot.segment.spi.index.reader;
 
 import it.unimi.dsi.fastutil.ints.Int2FloatMap;
+import java.util.List;
 import javax.annotation.Nullable;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
 
@@ -62,6 +63,21 @@ public interface MultiColumnTextIndexReader extends TextIndexReader {
   @Override
   default int getNumMatchingDocs(String searchQuery, @Nullable String optionsString, int numDocs) {
     throw new UnsupportedOperationException("Multi-column text index requires column name to count!");
+  }
+
+  /// Column-aware counterpart of [TextIndexReader#getDocIds(List, QueryScopedCache, int)]: returns the ids of the
+  /// documents, among the first `numDocs` documents, that the conjunction of the given clauses on `column` selects.
+  /// The result is exactly what [#getDocIds(String, String, String, int)] gives for the clauses one by one, which is
+  /// how the default implementation computes it. An implementation that runs a single search instead is bound by the
+  /// rules [TextIndexReader#getDocIds(List, QueryScopedCache, int)] sets for one.
+  default MutableRoaringBitmap getDocIds(String column, List<TextMatchClause> clauses, int numDocs) {
+    return TextMatchClause.evaluateSeparately(clauses,
+        clause -> getDocIds(column, clause.searchQuery(), clause.optionsString(), numDocs));
+  }
+
+  /// Counting counterpart of [#getDocIds(String, List, int)].
+  default int getNumMatchingDocs(String column, List<TextMatchClause> clauses, int numDocs) {
+    return getDocIds(column, clauses, numDocs).getCardinality();
   }
 
   /// Column-aware counterpart of [TextIndexReader#getDocScores]: returns the relevance score of every document

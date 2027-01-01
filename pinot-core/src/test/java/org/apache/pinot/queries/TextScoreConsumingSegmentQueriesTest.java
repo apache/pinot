@@ -24,9 +24,11 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 import java.util.UUID;
 import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.request.context.ExpressionContext;
@@ -50,6 +52,7 @@ import org.apache.pinot.segment.local.realtime.impl.invertedindex.RealtimeLucene
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.local.utils.LuceneTextIndexUtils;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentContext;
@@ -73,10 +76,7 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotEquals;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.*;
 
 
 /// `TEXT_SCORE` and `TEXT_SCORE_STATS` on a consuming (mutable) segment, for a column with its own realtime text
@@ -242,6 +242,106 @@ public class TextScoreConsumingSegmentQueriesTest extends BaseQueriesTest {
         }
       }
       assertEquals(ids, List.of(2, 0, 3, 1), column);
+    }
+  }
+
+  /// The `TEXT_MATCH` predicates on one column within an AND select the rows that match every predicate that is not
+  /// negated and no negated one.
+  @Test
+  public void testTextMatchConjunction() {
+    for (String column : TEXT_COLUMNS) {
+      String usb = "TEXT_MATCH(" + column + ", 'usb')";
+      String hub = "TEXT_MATCH(" + column + ", 'hub')";
+      String power = "TEXT_MATCH(" + column + ", 'power')";
+      // Only stop words, so it matches no row
+      String stopWords = "TEXT_MATCH(" + column + ", 'the')";
+      assertEquals(getMatchingIds(usb + " AND " + hub), List.of(2, 3), column);
+      assertEquals(getMatchingIds(usb + " AND NOT " + hub), List.of(0, 1), column);
+      assertEquals(getMatchingIds(usb + " AND " + hub + " AND NOT " + power), List.of(2), column);
+      assertEquals(getMatchingIds(usb + " AND " + stopWords), List.of(), column);
+      assertEquals(getMatchingIds(usb + " AND NOT " + stopWords), List.of(0, 1, 2, 3), column);
+      // Each search query keeps the options of its predicate
+      assertEquals(getMatchingIds("TEXT_MATCH(" + column + ", 'usb charger', 'parser=CLASSIC,defaultOperator=AND') AND "
+          + "TEXT_MATCH(" + column + ", 'cable hub')"), List.of(1), column);
+    }
+  }
+
+  /// Returns the ids of the rows the given filter selects, in ascending order.
+  private List<Integer> getMatchingIds(String filter) {
+    BrokerResponseNative response = getBrokerResponse("SELECT id FROM products WHERE " + filter + " LIMIT 100");
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    // Both instances return every match
+    TreeSet<Integer> ids = new TreeSet<>();
+    for (Object[] row : response.getResultTable().getRows()) {
+      ids.add((Integer) row[0]);
+    }
+    return List.copyOf(ids);
+  }
+
+  /// Search queries that each meet the clause limit of Lucene, and that exceed it as one search, select as the
+  /// predicates of an AND the rows their predicates select.
+  @Test
+  public void testTextMatchConjunctionOverClauseLimit() {
+    // More than half of the limit, so that two search queries exceed it together
+    int numTerms = IndexSearcher.getMaxClauseCount() * 3 / 5;
+    String usbQuery = getQueryOfTerms("usb", numTerms);
+    String hubQuery = getQueryOfTerms("hub", numTerms);
+    for (String column : TEXT_COLUMNS) {
+      String usbAndHub = "TEXT_MATCH(" + column + ", '(" + usbQuery + ") AND (" + hubQuery + ")')";
+      RuntimeException e = expectThrows(RuntimeException.class,
+          () -> getOperator("SELECT id FROM products WHERE " + usbAndHub + " LIMIT 100").nextBlock());
+      assertTrue(LuceneTextIndexUtils.exceedsClauseLimit(e), column);
+
+      String usb = "TEXT_MATCH(" + column + ", '" + usbQuery + "')";
+      String hub = "TEXT_MATCH(" + column + ", '" + hubQuery + "')";
+      assertEquals(getMatchingIds(usb), List.of(0, 1, 2, 3), column);
+      assertEquals(getMatchingIds(hub), List.of(2, 3), column);
+      assertEquals(getMatchingIds(usb + " AND " + hub), List.of(2, 3), column);
+      assertEquals(getMatchingIds(usb + " AND NOT " + hub), List.of(0, 1), column);
+    }
+  }
+
+  /// Returns a search query of the given number of terms that matches the rows `term` matches: its other terms are in
+  /// no row.
+  private static String getQueryOfTerms(String term, int numTerms) {
+    StringBuilder searchQuery = new StringBuilder(term);
+    for (int i = 1; i < numTerms; i++) {
+      searchQuery.append(" OR no").append(term).append(i);
+    }
+    return searchQuery.toString();
+  }
+
+  /// The rows a realtime text index has not searched yet are UNKNOWN to a conjunction of `TEXT_MATCH` predicates on
+  /// its column as well: neither the conjunction nor its negation matches them.
+  @Test
+  public void testRowsNotSearchedYetAreUnknownToConjunction() {
+    // The query counts two rows the indexes have not searched yet
+    int numDocs = TITLES.length + 2;
+    for (String column : TEXT_COLUMNS) {
+      ExpressionContext lhs = ExpressionContext.forIdentifier(column);
+      List<TextMatchPredicate> predicates = List.of(new TextMatchPredicate(lhs, "usb"));
+      List<TextMatchPredicate> negatedPredicates = List.of(new TextMatchPredicate(lhs, "hub"));
+      TextIndexReader textIndex = _mutableSegment.getDataSource(column, SCHEMA).getTextIndex();
+      boolean multiColumn = textIndex == null;
+      if (multiColumn) {
+        textIndex = _mutableSegment.getMultiColumnTextIndex();
+      }
+      TextMatchFilterOperator conjunction =
+          new TextMatchFilterOperator(multiColumn ? column : null, textIndex, predicates, negatedPredicates, numDocs,
+              TextMatchFilterOperator.getNumSearchableDocs(textIndex, numDocs), null);
+      assertEquals(conjunction.getBitmaps().reduce().toArray(), new int[]{0, 1}, column);
+      assertEquals(conjunction.getNumMatchingDocs(), 2, column);
+      NotFilterOperator notConjunction = new NotFilterOperator(conjunction, numDocs, false);
+      assertEquals(notConjunction.getBitmaps().reduce().toArray(), new int[]{2, 3, 4, 5}, column);
+      assertEquals(notConjunction.getNumMatchingDocs(), 4, column);
+
+      // The same holds when the predicates are planned from a filter, a boolean test standing for its predicate
+      String usb = "TEXT_MATCH(" + column + ", 'usb')";
+      String hub = "TEXT_MATCH(" + column + ", 'hub')";
+      assertEquals(getDocIds(usb + " AND NOT " + hub, numDocs), List.of(0, 1), column);
+      assertEquals(getDocIds(usb + " AND " + hub + " = FALSE", numDocs), List.of(0, 1), column);
+      assertEquals(getDocIds("NOT (" + usb + " AND NOT " + hub + ")", numDocs), List.of(2, 3, 4, 5), column);
+      assertEquals(getDocIds(usb + " AND " + hub + " NOT IN (TRUE, FALSE)", numDocs), List.of(), column);
     }
   }
 

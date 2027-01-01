@@ -257,6 +257,10 @@ public class DictionaryBasedTextIndexQueriesTest extends BaseQueriesTest {
         "SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SV_COL + ", 'apple')",
         "SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SV_COL + ", 'cherry')",
         "SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SV_COL + ", 'missing')",
+        "SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SV_COL + ", 'apple banana') AND TEXT_MATCH("
+            + SV_COL + ", 'banana cherry')",
+        "SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + SV_COL + ", 'apple banana') AND NOT TEXT_MATCH("
+            + SV_COL + ", 'banana')",
         "SELECT SUM(TEXT_MATCH(" + SV_COL + ", 'apple')) FROM " + TABLE_NAME,
         "SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + MV_COL + ", 'fruit')",
         "SELECT COUNT(*) FROM " + TABLE_NAME + " WHERE TEXT_MATCH(" + MV_COL + ", 'green')",
@@ -267,6 +271,8 @@ public class DictionaryBasedTextIndexQueriesTest extends BaseQueriesTest {
         NUM_ROWS / SV_TOKENS.length,          // 'apple' -> i % 5 == 0
         NUM_ROWS / SV_TOKENS.length,          // 'cherry' -> i % 5 == 2
         0,                                    // not present
+        NUM_ROWS / SV_TOKENS.length,          // ('apple' OR 'banana') AND ('banana' OR 'cherry') -> 'banana'
+        NUM_ROWS / SV_TOKENS.length,          // ('apple' OR 'banana') AND NOT 'banana' -> 'apple'
         NUM_ROWS / SV_TOKENS.length,          // transform path also resolves dictIds to the matching rows
         NUM_ROWS,                             // 'fruit' present in every MV row
         countMv(1),                           // 'green' -> i % 3 == 1

@@ -26,10 +26,12 @@ import java.io.InputStreamReader;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -58,14 +60,22 @@ import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.core.operator.BaseOperator;
 import org.apache.pinot.core.operator.blocks.results.AggregationResultsBlock;
+import org.apache.pinot.core.operator.filter.AndFilterOperator;
+import org.apache.pinot.core.operator.filter.BaseFilterOperator;
+import org.apache.pinot.core.operator.filter.TextMatchFilterOperator;
 import org.apache.pinot.core.operator.query.SelectionOnlyOperator;
+import org.apache.pinot.core.plan.FilterPlanNode;
+import org.apache.pinot.core.query.request.context.QueryContext;
+import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
 import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoader;
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriver;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.text.CaseAwareStandardAnalyzer;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.local.utils.LuceneTextIndexUtils;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
+import org.apache.pinot.segment.spi.SegmentContext;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.spi.config.table.FieldConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
@@ -77,6 +87,7 @@ import org.apache.pinot.spi.data.readers.RecordReader;
 import org.apache.pinot.spi.utils.builder.TableConfigBuilder;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.*;
@@ -2307,6 +2318,133 @@ public class TextSearchQueriesTest extends BaseQueriesTest {
             + ", 'C++', 'parser=COMPLEX') LIMIT 50000";
     testTextSearchSelectQueryHelper(queryDifferentParsers, expectedDifferentColumnsAnd.size(), false,
         expectedDifferentColumnsAnd);
+  }
+
+  /// Returns filters that are an AND of several `TEXT_MATCH` predicates on one column, some of them negated, as the
+  /// conjuncts of the AND, and the number of documents of a segment each filter selects.
+  ///
+  /// The first 28 of the 24150 documents of a segment, `INT_COL` 1000 to 1027, hold the skills: `Java` matches 12 of
+  /// them, `Python` 6 and both of them 2. A search query of only stop words matches no document.
+  @DataProvider
+  public static Object[][] textMatchConjunctions() {
+    String java = "TEXT_MATCH(SKILLS_TEXT_COL_DICT, 'Java')";
+    String python = "TEXT_MATCH(SKILLS_TEXT_COL_DICT, 'Python')";
+    String javaOrPython = "TEXT_MATCH(SKILLS_TEXT_COL_DICT, 'Java Python')";
+    String stopWords = "TEXT_MATCH(SKILLS_TEXT_COL_DICT, 'the')";
+    // A search query on SKILLS_TEXT_COL_1 requires all of its terms
+    String python1 = "TEXT_MATCH(SKILLS_TEXT_COL_1, 'Python')";
+    String javaAndPython1 = "TEXT_MATCH(SKILLS_TEXT_COL_1, 'Java Python')";
+    String stopWords1 = "TEXT_MATCH(SKILLS_TEXT_COL_1, 'the')";
+    return new Object[][]{
+        {List.of(java, python), 2},
+        {List.of(java, stopWords), 0},
+        {List.of(stopWords, java), 0},
+        {List.of(java, python, stopWords), 0},
+        {List.of(java, "NOT " + python), 10},
+        {List.of("NOT " + python, java), 10},
+        {List.of(java, "NOT " + stopWords), 12},
+        {List.of(java, python, "NOT " + stopWords), 2},
+        {List.of(java, stopWords, "NOT " + python), 0},
+        {List.of(java, "NOT " + python, "NOT " + stopWords), 10},
+        {List.of("NOT " + java, "NOT " + python), 24134},
+        {List.of(javaOrPython, python), 6},
+        // Each search query keeps the options of its predicate
+        {List.of("TEXT_MATCH(SKILLS_TEXT_COL_DICT, 'Java Python', 'parser=CLASSIC,defaultOperator=AND')", python), 2},
+        {List.of(javaAndPython1, python1), 2},
+        {List.of(python1, "NOT " + javaAndPython1), 4},
+        {List.of(python1, stopWords1), 0},
+        // Among other filters and the predicates on another column
+        {List.of(java, "INT_COL >= 1010", "NOT " + python), 5},
+        {List.of(java, python1, "NOT " + stopWords, javaAndPython1), 2},
+        // A boolean test stands for its predicate, for the negation of it, or for both
+        {List.of(java, python + " = FALSE"), 10},
+        {List.of(java, python + " IS NOT FALSE", stopWords + " IS NOT TRUE"), 2},
+        {List.of(java, python + " NOT IN (TRUE, FALSE)"), 0},
+        // Within a NOT and within an OR
+        {List.of("INT_COL < 1028", "NOT (" + java + " AND " + python + ")"), 26},
+        {List.of("INT_COL < 1028", "(" + java + " AND " + stopWords + ") OR " + python), 6}
+    };
+  }
+
+  /// An AND selects the documents that each of its conjuncts selects as the filter of a query of its own.
+  @Test(dataProvider = "textMatchConjunctions")
+  public void testTextMatchConjunction(List<String> conjuncts, int expectedNumDocs) {
+    Set<Integer> expectedIntColValues = null;
+    for (String conjunct : conjuncts) {
+      Set<Integer> intColValues = getIntColValues(conjunct);
+      if (expectedIntColValues == null) {
+        expectedIntColValues = intColValues;
+      } else {
+        expectedIntColValues.retainAll(intColValues);
+      }
+    }
+    assertEquals(expectedIntColValues.size(), expectedNumDocs);
+    String filter = "(" + String.join(") AND (", conjuncts) + ")";
+    assertEquals(getIntColValues(filter), expectedIntColValues);
+    testTextSearchAggregationQueryHelper("SELECT COUNT(*) FROM MyTable WHERE " + filter, expectedNumDocs);
+  }
+
+  /// Returns the `INT_COL` values of the documents of a segment that the given filter selects.
+  private Set<Integer> getIntColValues(String filter) {
+    SelectionOnlyOperator operator = getOperator("SELECT INT_COL FROM MyTable WHERE " + filter + " LIMIT 50000");
+    Set<Integer> intColValues = new HashSet<>();
+    for (Object[] row : operator.nextBlock().getRows()) {
+      intColValues.add((Integer) row[0]);
+    }
+    return intColValues;
+  }
+
+  /// Search queries that each meet the clause limit of Lucene, and that exceed it as one search, select as the
+  /// predicates of an AND the documents their predicates select as the filters of queries of their own.
+  @Test
+  public void testTextMatchConjunctionOverClauseLimit() {
+    // More than half of the limit, so that two search queries exceed it together
+    int numTerms = IndexSearcher.getMaxClauseCount() * 3 / 5;
+    String javaQuery = getQueryOfTerms("Java", numTerms);
+    String pythonQuery = getQueryOfTerms("Python", numTerms);
+    RuntimeException e = expectThrows(RuntimeException.class, () -> getIntColValues(
+        "TEXT_MATCH(SKILLS_TEXT_COL_DICT, '(" + javaQuery + ") AND (" + pythonQuery + ")')"));
+    assertTrue(LuceneTextIndexUtils.exceedsClauseLimit(e), e.toString());
+
+    String java = "TEXT_MATCH(SKILLS_TEXT_COL_DICT, '" + javaQuery + "')";
+    String python = "TEXT_MATCH(SKILLS_TEXT_COL_DICT, '" + pythonQuery + "', 'parser=CLASSIC')";
+    testTextMatchConjunction(List.of(java, python), 2);
+    testTextMatchConjunction(List.of(java, "NOT " + python), 10);
+  }
+
+  /// Returns a search query of the given number of terms that matches the documents `term` matches: its other terms
+  /// are in no document.
+  private static String getQueryOfTerms(String term, int numTerms) {
+    StringBuilder searchQuery = new StringBuilder(term);
+    for (int i = 1; i < numTerms; i++) {
+      searchQuery.append(" OR no").append(term).append(i);
+    }
+    return searchQuery.toString();
+  }
+
+  /// The `TEXT_MATCH` predicates on one column within an AND are planned as a single filter on the text index.
+  @Test
+  public void testTextMatchConjunctionPlan() {
+    String java = "TEXT_MATCH(SKILLS_TEXT_COL_DICT, 'Java')";
+    String python = "TEXT_MATCH(SKILLS_TEXT_COL_DICT, 'Python')";
+    String stopWords = "TEXT_MATCH(SKILLS_TEXT_COL_DICT, 'the')";
+    BaseFilterOperator filterOperator = getFilterOperator(java + " AND NOT " + stopWords + " AND " + python);
+    assertTrue(filterOperator instanceof TextMatchFilterOperator);
+    String explainString = filterOperator.toExplainString();
+    assertTrue(explainString.endsWith(",predicate:text_match(SKILLS_TEXT_COL_DICT,'Java') AND "
+        + "text_match(SKILLS_TEXT_COL_DICT,'Python') AND NOT text_match(SKILLS_TEXT_COL_DICT,'the'))"), explainString);
+
+    // The filter stands for its predicates among the other children of the AND
+    filterOperator = getFilterOperator(
+        java + " AND INT_COL >= 1010 AND NOT " + python + " AND TEXT_MATCH(SKILLS_TEXT_COL_1, 'Python')");
+    assertTrue(filterOperator instanceof AndFilterOperator);
+    assertEquals(filterOperator.getChildOperators().size(), 3);
+  }
+
+  private BaseFilterOperator getFilterOperator(String filter) {
+    QueryContext queryContext =
+        QueryContextConverterUtils.getQueryContext("SELECT COUNT(*) FROM MyTable WHERE " + filter);
+    return new FilterPlanNode(new SegmentContext(getIndexSegment()), queryContext).run();
   }
 
   @Test
