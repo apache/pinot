@@ -60,6 +60,11 @@ public class LiteralContext {
   private volatile String _stringValue;
   private volatile byte[] _bytesValue;
 
+  /// Lazily computed [#toString()], cached like the values above. Each per-segment operator names its result columns
+  /// with the expression string, so without the cache an array literal (e.g. a 768-dim query vector) is formatted
+  /// once per segment per query.
+  private volatile String _toString;
+
   public LiteralContext(Literal literal) {
     switch (literal.getSetField()) {
       case NULL_VALUE:
@@ -323,6 +328,15 @@ public class LiteralContext {
 
   @Override
   public String toString() {
+    String toString = _toString;
+    if (toString == null) {
+      toString = computeToString();
+      _toString = toString;
+    }
+    return toString;
+  }
+
+  private String computeToString() {
     // TODO: Remove single quotes except for string and bytes after broker reducer supports expression format change.
     //       https://github.com/apache/pinot/pull/11762)
     if (isNull()) {
