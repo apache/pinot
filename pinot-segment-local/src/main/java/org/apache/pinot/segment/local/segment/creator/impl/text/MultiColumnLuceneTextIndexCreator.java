@@ -68,9 +68,10 @@ import org.slf4j.LoggerFactory;
 /// Each document takes the next doc id. A document Lucene rejects, for a term longer than it allows or because the
 /// analyzer fails on one of its values, is replaced by a document that holds only its doc id and no text, so it still
 /// has one live Lucene document and the documents after it keep their doc ids. A consuming index (`commit` false) then
-/// rethrows the failure for the segment to record. An immutable index logs it and builds on, as the segment keeps the
-/// row, unless the failure is transient, such as an I/O failure in the analyzer: another build can then index the text.
-/// Any other failure to add a document is rethrown.
+/// throws a [RejectedTextDocumentException] when the failure comes from the value, or a plain [RuntimeException] when
+/// the failure is transient. An immutable index logs a non-transient rejection and builds on, as the segment keeps the
+/// row, and rethrows a transient failure, such as an I/O failure in the analyzer: another build can then index the
+/// text. Any other failure to add a document is rethrown.
 public class MultiColumnLuceneTextIndexCreator implements Closeable {
   private static final Logger LOGGER = LoggerFactory.getLogger(MultiColumnLuceneTextIndexCreator.class);
   public static final String LUCENE_INDEX_DOC_ID_COLUMN_NAME = "DocID";
@@ -401,8 +402,11 @@ public class MultiColumnLuceneTextIndexCreator implements Closeable {
       failure.addSuppressed(e);
       throw new RuntimeException(errorMessage, failure);
     }
-    if (!_commitOnClose || LuceneIndexingAnalyzer.isTransientFailure(failure)) {
+    if (LuceneIndexingAnalyzer.isTransientFailure(failure)) {
       throw new RuntimeException(errorMessage, failure);
+    }
+    if (!_commitOnClose) {
+      throw new RejectedTextDocumentException(errorMessage, failure);
     }
     LOGGER.warn("{}, added a document without text in its place", errorMessage, failure);
   }

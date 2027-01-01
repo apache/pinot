@@ -38,6 +38,7 @@ import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl.IndexingOutcome;
 import org.apache.pinot.segment.local.io.writer.impl.MmapMemoryManager;
 import org.apache.pinot.segment.local.realtime.DecodeRetryTracker;
 import org.apache.pinot.segment.local.realtime.converter.RealtimeSegmentConverter;
@@ -210,7 +211,8 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
         .setConsumerDir(_resourceDataDir.getAbsolutePath())
         .setDropRecordOnPartitionMismatch(ingestionConfig != null
             && ingestionConfig.getStreamIngestionConfig() != null
-            && ingestionConfig.getStreamIngestionConfig().isDropRecordOnPartitionMismatch());
+            && ingestionConfig.getStreamIngestionConfig().isDropRecordOnPartitionMismatch())
+        .setContinueOnError(ingestionConfig != null && ingestionConfig.isContinueOnError());
 
     setPartitionParameters(realtimeSegmentConfigBuilder, _tableConfig.getIndexingConfig().getSegmentPartitionConfig());
 
@@ -343,7 +345,7 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
               assert row != null;
               TransformPipeline.Result result = _transformPipeline.processRow(row);
               for (GenericRow transformedRow : result.getTransformedRows()) {
-                _realtimeSegment.index(transformedRow, metadata);
+                indexTransformedRow(_realtimeSegment, transformedRow, metadata);
               }
             } else {
               _logger.warn("Failed to decode message at offset {}: {}", _currentOffset, decodedResult.getException());
@@ -539,6 +541,23 @@ public class StatelessRealtimeSegmentWriter implements Closeable {
       } catch (Exception e) {
         _logger.warn("Could not close stream metadata provider", e);
       }
+    }
+  }
+
+  /// Continues after a published repair; rethrows unpublished or terminal failures. Same contract as
+  /// [org.apache.pinot.core.data.manager.realtime.RealtimeSegmentDataManager]'s per-row catch. A row rejected without
+  /// an exception (a metric rollup rolled back with `continueOnError=true`) is skipped; this writer keeps no
+  /// consumed-row counters.
+  static void indexTransformedRow(MutableSegmentImpl segment, GenericRow row,
+      @Nullable StreamMessageMetadata metadata)
+      throws Exception {
+    try {
+      segment.index(row, metadata);
+    } catch (Exception e) {
+      if (segment.getLastIndexingOutcome() == IndexingOutcome.PUBLISHED && !segment.hasUnrecoverableIndexingFailure()) {
+        return;
+      }
+      throw e;
     }
   }
 
