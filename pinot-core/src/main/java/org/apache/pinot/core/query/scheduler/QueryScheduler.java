@@ -27,7 +27,9 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.LongAccumulator;
 import javax.annotation.Nullable;
+import org.apache.pinot.common.datatable.DataTable;
 import org.apache.pinot.common.datatable.DataTable.MetadataKey;
+import org.apache.pinot.common.datatable.DataTableSizeLimitException;
 import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.metrics.ServerQueryPhase;
@@ -55,6 +57,9 @@ import org.slf4j.LoggerFactory;
 /// including query runner and query worker pool
 public abstract class QueryScheduler {
   private static final Logger LOGGER = LoggerFactory.getLogger(QueryScheduler.class);
+
+  // Do not echo arbitrarily large request-provided metadata in a size-limit error.
+  private static final long MAX_SIZE_ERROR_BYTES = 1024;
 
   protected final PinotConfiguration _config;
   protected final String _instanceId;
@@ -197,36 +202,46 @@ public abstract class QueryScheduler {
       responseMetadata.put(MetadataKey.REQUEST_ID.getName(), Long.toString(requestId));
       responseMetadata.put(MetadataKey.QUERY_ID.getName(), queryId);
       responseMetadata.put(MetadataKey.WORKLOAD_NAME.getName(), workloadName);
-      DataBuffer response = serializeResponse(queryRequest, instanceResponse);
-
-      // Log the statistics
-      if (_queryLogger != null) {
-        _queryLogger.logQuery(queryRequest, instanceResponse, name());
-      }
-
-      // TODO: Perform this check sooner during the serialization of DataTable.
-      Map<String, String> queryOptions = queryRequest.getQueryContext().getQueryOptions();
-      if (response != null) {
-        long responseSizeBytes = response.size();
-        String tableNameWithType = queryRequest.getTableNameWithType();
-        _serverMetrics.addMeteredTableValue(tableNameWithType, ServerMeter.QUERY_RESPONSE_SIZE, responseSizeBytes);
-        Long maxResponseSizeBytes = QueryOptionsUtils.getMaxServerResponseSizeBytes(queryOptions);
-        if (maxResponseSizeBytes != null && responseSizeBytes > maxResponseSizeBytes) {
-          String errMsg =
-              "Serialized query response size " + responseSizeBytes + " exceeds threshold " + maxResponseSizeBytes
-                  + " for requestId " + requestId + " from broker " + queryRequest.getBrokerId();
-          LOGGER.error(errMsg);
-          _serverMetrics.addMeteredTableValue(tableNameWithType, ServerMeter.LARGE_QUERY_RESPONSE_SIZE_EXCEPTIONS, 1);
-
-          instanceResponse = new InstanceResponseBlock();
-          instanceResponse.addException(QueryErrorCode.QUERY_CANCELLATION, errMsg);
-          instanceResponse.addMetadata(MetadataKey.REQUEST_ID.getName(), Long.toString(requestId));
-          instanceResponse.addMetadata(MetadataKey.QUERY_ID.getName(), queryId);
-          instanceResponse.addMetadata(MetadataKey.WORKLOAD_NAME.getName(), workloadName);
-          response = serializeResponse(queryRequest, instanceResponse);
+      Long maxBytes = QueryOptionsUtils.getMaxServerResponseSizeBytes(queryRequest.getQueryContext().getQueryOptions());
+      String tableName = queryRequest.getTableNameWithType();
+      DataBuffer response;
+      try {
+        try {
+          response = serializeResponse(queryRequest, instanceResponse, maxBytes);
+        } finally {
+          // Log the original serialization time before an error response can reset its timer.
+          if (_queryLogger != null) {
+            _queryLogger.logQuery(queryRequest, instanceResponse, name());
+          }
+        }
+        if (response != null) {
+          // Retain the final check for other serializers and responses built after a serialization failure.
+          if (maxBytes != null && response.size() > maxBytes) {
+            throw new DataTableSizeLimitException("response", response.size(), maxBytes);
+          }
+          _serverMetrics.addMeteredTableValue(tableName, ServerMeter.QUERY_RESPONSE_SIZE, response.size());
+        }
+      } catch (DataTableSizeLimitException e) {
+        _serverMetrics.addMeteredTableValue(tableName, ServerMeter.QUERY_RESPONSE_SIZE, e.getSizeBytes());
+        _serverMetrics.addMeteredTableValue(tableName, ServerMeter.LARGE_QUERY_RESPONSE_SIZE_EXCEPTIONS, 1);
+        String message = e.getMessage() + ", requestId=" + requestId;
+        LOGGER.error("{} from broker {}", message, queryRequest.getBrokerId());
+        InstanceResponseBlock error = new InstanceResponseBlock();
+        error.addException(QueryErrorCode.QUERY_CANCELLATION, message);
+        error.addMetadata(MetadataKey.REQUEST_ID.getName(), Long.toString(requestId));
+        error.addMetadata(MetadataKey.QUERY_ID.getName(), queryId);
+        error.addMetadata(MetadataKey.WORKLOAD_NAME.getName(), workloadName);
+        try {
+          long errorBudget = maxBytes != null ? Math.min(maxBytes, MAX_SIZE_ERROR_BYTES) : MAX_SIZE_ERROR_BYTES;
+          response = serializeResponse(queryRequest, error, errorBudget);
+        } catch (DataTableSizeLimitException tooLarge) {
+          // Only the numeric request ID and the fixed-format diagnostic are mandatory. As before, even if the
+          // configured limit is smaller than the error itself, return the error rather than retrying recursively.
+          error.getResponseMetadata().remove(MetadataKey.QUERY_ID.getName());
+          error.getResponseMetadata().remove(MetadataKey.WORKLOAD_NAME.getName());
+          response = serializeResponse(queryRequest, error, null);
         }
       }
-
       return response;
     }
   }
@@ -234,9 +249,11 @@ public abstract class QueryScheduler {
   /// Serialize the instance response for query request
   /// @param queryRequest Server query request for which response is serialized
   /// @param instanceResponse instance response to serialize
+  /// @param maxBytes per-server limit on result bytes, absent for uncapped queries and error envelopes
   /// @return serialized response
   @Nullable
-  private DataBuffer serializeResponse(ServerQueryRequest queryRequest, InstanceResponseBlock instanceResponse) {
+  private DataBuffer serializeResponse(ServerQueryRequest queryRequest, InstanceResponseBlock instanceResponse,
+      @Nullable Long maxBytes) {
     TimerContext timerContext = queryRequest.getTimerContext();
     TimerContext.Timer responseSerializationTimer =
         timerContext.startNewPhaseTimer(ServerQueryPhase.RESPONSE_SERIALIZATION);
@@ -245,13 +262,17 @@ public abstract class QueryScheduler {
 
     DataBuffer response = null;
     try {
-      response = instanceResponse.toDataTable().toDataBuffer();
+      DataTable table = instanceResponse.toDataTable();
+      response = maxBytes != null ? table.toDataBuffer(maxBytes) : table.toDataBuffer();
     } catch (Exception e) {
       // First check terminate exception and use it as the response if exists. We want to return the termination reason
       // when query is explicitly terminated.
       QueryException queryException = QueryThreadContext.getTerminateException();
       // Do not log exception when query is explicitly terminated
       if (queryException == null) {
+        if (e instanceof DataTableSizeLimitException sizeException) {
+          throw sizeException;
+        }
         if (e instanceof QueryException) {
           queryException = (QueryException) e;
           // TODO: Revisit if we should log exception here
@@ -276,11 +297,11 @@ public abstract class QueryScheduler {
         LOGGER.error("Caught exception while constructing error response for requestId: {}, brokerId: {}",
             requestId, brokerId, e1);
       }
+    } finally {
+      responseSerializationTimer.stopAndRecord();
+      timerContext.startNewPhaseTimer(ServerQueryPhase.TOTAL_QUERY_TIME, timerContext.getQueryArrivalTimeMs())
+          .stopAndRecord();
     }
-
-    responseSerializationTimer.stopAndRecord();
-    timerContext.startNewPhaseTimer(ServerQueryPhase.TOTAL_QUERY_TIME, timerContext.getQueryArrivalTimeMs())
-        .stopAndRecord();
 
     return response;
   }
@@ -295,7 +316,7 @@ public abstract class QueryScheduler {
     instanceResponse.addMetadata(MetadataKey.QUERY_ID.getName(), queryRequest.getCid());
     instanceResponse.addMetadata(MetadataKey.WORKLOAD_NAME.getName(), workloadName);
     instanceResponse.addException(errorCode, errorCode.getDefaultMessage());
-    return Futures.immediateFuture(serializeResponse(queryRequest, instanceResponse));
+    return Futures.immediateFuture(serializeResponse(queryRequest, instanceResponse, null));
   }
 
   protected ListenableFuture<DataBuffer> shuttingDownResponse(ServerQueryRequest queryRequest) {

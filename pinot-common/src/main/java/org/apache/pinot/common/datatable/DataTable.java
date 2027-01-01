@@ -58,6 +58,17 @@ public interface DataTable {
     return PinotByteBuffer.wrap(toBytes());
   }
 
+  /// Serializes the complete response or fails if its wire size exceeds the per-server budget. Implementations
+  /// which can determine the size before allocating response buffers should override this method.
+  default DataBuffer toDataBuffer(long maxBytes)
+      throws IOException {
+    DataBuffer response = toDataBuffer();
+    if (response.size() > maxBytes) {
+      throw new DataTableSizeLimitException("response", response.size(), maxBytes);
+    }
+    return response;
+  }
+
   Map<String, String> getMetadata();
 
   DataSchema getDataSchema();

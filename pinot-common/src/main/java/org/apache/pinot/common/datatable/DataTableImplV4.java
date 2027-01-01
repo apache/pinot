@@ -19,14 +19,13 @@
 
 package org.apache.pinot.common.datatable;
 
-import com.google.common.primitives.Ints;
-import com.google.common.primitives.Longs;
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.CharBuffer;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.CodingErrorAction;
 import java.util.HashMap;
 import java.util.Map;
 import javax.annotation.Nullable;
@@ -44,6 +43,7 @@ import org.apache.pinot.spi.query.QueryThreadContext;
 import org.apache.pinot.spi.utils.BigDecimalUtils;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.MapUtils;
+import org.apache.pinot.spi.utils.Utf8Utils;
 import org.roaringbitmap.RoaringBitmap;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -400,23 +400,50 @@ public class DataTableImplV4 implements DataTable {
   // Ser/De and exception handling
   // --------------------------------------------------------------------------
 
-  /// Helper method to serialize dictionary map.
+  /// Count the dictionary before allocating any encoded entries or output buffers. The count, entry lengths
+  /// and all section offsets on the wire are ints, but the sum may exceed 2 GB.
+  private long stringDictionarySize() {
+    if (_stringDictionary == null) {
+      return 0;
+    }
+    long size = Integer.BYTES;
+    for (int i = 0; i < _stringDictionary.length; i++) {
+      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, "DataTableImplV4#serializeStringDictionary");
+      size += stringSize(_stringDictionary[i]);
+    }
+    return size;
+  }
+
+  private static long stringSize(String value) {
+    return Integer.BYTES + Integer.toUnsignedLong(Utf8Utils.encodedLength(value));
+  }
+
+  /// Write directly into the final buffer. Backfill the length to avoid a temporary array even for a single
+  /// large entry. Match String.getBytes(UTF_8) for unpaired surrogates.
+  private void writeStringDictionary(ByteBuffer buffer) {
+    buffer.putInt(_stringDictionary.length);
+    if (_stringDictionary.length == 0) {
+      return;
+    }
+    CharsetEncoder encoder = UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPLACE);
+    for (int i = 0; i < _stringDictionary.length; i++) {
+      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(i, "DataTableImplV4#serializeStringDictionary");
+      int start = buffer.position();
+      buffer.putInt(0);
+      if (!encoder.reset().encode(CharBuffer.wrap(_stringDictionary[i]), buffer, true).isUnderflow()) {
+        throw new IllegalStateException("Unexpected UTF-8 dictionary size");
+      }
+      buffer.putInt(start, buffer.position() - start - Integer.BYTES);
+    }
+  }
+
+  /// Retained for subclasses that need the standalone V4 dictionary. The table serializer writes it in place.
+  @Deprecated
   protected byte[] serializeStringDictionary()
       throws IOException {
-    ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
-    DataOutputStream dataOutputStream = new DataOutputStream(byteArrayOutputStream);
-
-    dataOutputStream.writeInt(_stringDictionary.length);
-    int numEntriesAdded = 0;
-    for (String entry : _stringDictionary) {
-      QueryThreadContext.checkTerminationAndSampleUsagePeriodically(numEntriesAdded++,
-          "DataTableImplV4#serializeStringDictionary");
-      byte[] valueBytes = entry.getBytes(UTF_8);
-      dataOutputStream.writeInt(valueBytes.length);
-      dataOutputStream.write(valueBytes);
-    }
-
-    return byteArrayOutputStream.toByteArray();
+    ByteBuffer buffer = ByteBuffer.allocate(Math.toIntExact(stringDictionarySize()));
+    writeStringDictionary(buffer);
+    return buffer.array();
   }
 
   /// Helper method to deserialize dictionary map.
@@ -446,49 +473,53 @@ public class DataTableImplV4 implements DataTable {
     return bytes;
   }
 
-  /// Serializes the table without copying the fixed and variable size sections. The header, the small sections and
-  /// the metadata are new arrays, and the two data sections are the buffers of this table. On a table built in this
-  /// process, they are the builder's pages, so no buffer is larger than one page plus these small arrays.
   @Override
   public DataBuffer toDataBuffer()
       throws IOException {
+    return toDataBuffer(Integer.MAX_VALUE);
+  }
+
+  /// Preflight the full V4 wire layout. The reader addresses the whole table with int offsets. Count even the
+  /// optional fixed-width measurements before allocating, then sample their values after writing the dictionary.
+  /// The fixed and variable data remain views of the builder's pages.
+  @Override
+  public DataBuffer toDataBuffer(long maxBytes)
+      throws IOException {
     ThreadResourceSnapshot resourceSnapshot = new ThreadResourceSnapshot();
-
-    byte[] exceptionsBytes = serializeExceptions();
-    byte[] dictionaryBytes = _stringDictionary != null ? serializeStringDictionary() : null;
-    byte[] dataSchemaBytes = _dataSchema != null ? _dataSchema.toBytes() : null;
-    // The header stores every section offset as an int.
-    long sectionsLength = HEADER_SIZE + exceptionsBytes.length + lengthOf(dictionaryBytes) + lengthOf(dataSchemaBytes)
-        + sizeOf(_fixedSizeData) + sizeOf(_variableSizeData);
-    if (sectionsLength > Integer.MAX_VALUE) {
-      throw new IllegalStateException("Serialized data table size " + sectionsLength + " exceeds the 2 GB limit");
+    boolean measureCpu = ThreadResourceUsageProvider.isThreadCpuTimeMeasurementEnabled();
+    boolean measureMemory = ThreadResourceUsageProvider.isThreadMemoryMeasurementEnabled();
+    long exceptionsSize = Integer.BYTES;
+    for (String message : _errCodeToExceptionMap.values()) {
+      exceptionsSize += Integer.BYTES + stringSize(message);
     }
-    ByteBuffer leadingSections = ByteBuffer.allocate(
-        HEADER_SIZE + exceptionsBytes.length + lengthOf(dictionaryBytes) + lengthOf(dataSchemaBytes));
-    writeLeadingSections(leadingSections, exceptionsBytes, dictionaryBytes, dataSchemaBytes);
+    long schemaSize = _dataSchema != null ? _dataSchema.serializedSizeInBytes() : 0;
+    long dictionarySize = stringDictionarySize();
+    long leadingSize = HEADER_SIZE + exceptionsSize + dictionarySize + schemaSize;
+    long dataSize = sizeOf(_fixedSizeData) + sizeOf(_variableSizeData);
+    long metadataSize = metadataSize(measureCpu, measureMemory);
+    long totalSize = leadingSize + dataSize + Integer.BYTES + metadataSize;
+    long limit = Math.min(maxBytes, Integer.MAX_VALUE);
+    if (totalSize > limit) {
+      String stage = totalSize - dictionarySize <= limit ? "stringDictionary" : "dataTable";
+      throw new DataTableSizeLimitException(stage, totalSize, limit);
+    }
+    ByteBuffer leadingSections = ByteBuffer.allocate((int) leadingSize);
+    writeLeadingSections(leadingSections, (int) exceptionsSize, (int) dictionarySize, (int) schemaSize);
 
-    // Add table serialization time and memory metadata when the corresponding measurement is enabled.
-    // When CPU time/memory usage is not collectable, we omit these values from the metadata.
-    if (ThreadResourceUsageProvider.isThreadCpuTimeMeasurementEnabled()) {
+    if (measureCpu) {
       _metadata.put(MetadataKey.RESPONSE_SER_CPU_TIME_NS.getName(), String.valueOf(resourceSnapshot.getCpuTimeNs()));
     }
-    if (ThreadResourceUsageProvider.isThreadMemoryMeasurementEnabled()) {
+    if (measureMemory) {
       _metadata.put(MetadataKey.RESPONSE_SER_MEM_ALLOCATED_BYTES.getName(),
           String.valueOf(resourceSnapshot.getAllocatedBytes()));
     }
 
-    // Write metadata: length followed by actual metadata bytes.
-    // NOTE: We ignore metadata serialization time in "responseSerializationCpuTimeNs" as it's negligible while
-    // considering it will bring a lot code complexity.
-    byte[] metadataBytes = serializeMetadata();
-    // Readers parse the whole table as one buffer, so the total must fit in an int as well.
-    long totalLength = sectionsLength + Integer.BYTES + metadataBytes.length;
-    if (totalLength > Integer.MAX_VALUE) {
-      throw new IllegalStateException("Serialized data table size " + totalLength + " exceeds the 2 GB limit");
+    ByteBuffer metadata = ByteBuffer.allocate(Integer.BYTES + (int) metadataSize);
+    metadata.putInt((int) metadataSize);
+    writeMetadata(metadata);
+    if (leadingSections.hasRemaining() || metadata.hasRemaining()) {
+      throw new IllegalStateException("Serialized V4 sections did not match their precomputed sizes");
     }
-    ByteBuffer metadata = ByteBuffer.allocate(Integer.BYTES + metadataBytes.length);
-    metadata.putInt(metadataBytes.length);
-    metadata.put(metadataBytes);
 
     CompoundDataBuffer.Builder builder = new CompoundDataBuffer.Builder(ByteOrder.BIG_ENDIAN, false);
     builder.addBuffer(leadingSections.flip());
@@ -502,18 +533,14 @@ public class DataTableImplV4 implements DataTable {
     return builder.build();
   }
 
-  private static int lengthOf(@Nullable byte[] bytes) {
-    return bytes != null ? bytes.length : 0;
-  }
-
   private static long sizeOf(@Nullable DataBuffer dataBuffer) {
     return dataBuffer != null ? dataBuffer.size() : 0;
   }
 
   /// Writes the header and the exceptions, dictionary and data schema sections. The fixed and variable size sections
   /// follow them in the serialized table.
-  private void writeLeadingSections(ByteBuffer byteBuffer, byte[] exceptionsBytes, @Nullable byte[] dictionaryBytes,
-      @Nullable byte[] dataSchemaBytes) {
+  private void writeLeadingSections(ByteBuffer byteBuffer, int exceptionsSize, int dictionarySize, int schemaSize)
+      throws IOException {
     int fixedSizeDataLength = (int) sizeOf(_fixedSizeData);
     int variableSizeDataLength = (int) sizeOf(_variableSizeData);
 
@@ -524,18 +551,18 @@ public class DataTableImplV4 implements DataTable {
 
     // Write exceptions section offset(START|SIZE).
     byteBuffer.putInt(dataOffset);
-    byteBuffer.putInt(exceptionsBytes.length);
-    dataOffset += exceptionsBytes.length;
+    byteBuffer.putInt(exceptionsSize);
+    dataOffset += exceptionsSize;
 
     // Write dictionary map section offset(START|SIZE).
     byteBuffer.putInt(dataOffset);
-    byteBuffer.putInt(lengthOf(dictionaryBytes));
-    dataOffset += lengthOf(dictionaryBytes);
+    byteBuffer.putInt(dictionarySize);
+    dataOffset += dictionarySize;
 
     // Write data schema section offset(START|SIZE).
     byteBuffer.putInt(dataOffset);
-    byteBuffer.putInt(lengthOf(dataSchemaBytes));
-    dataOffset += lengthOf(dataSchemaBytes);
+    byteBuffer.putInt(schemaSize);
+    dataOffset += schemaSize;
 
     // Write fixed size data section offset(START|SIZE).
     byteBuffer.putInt(dataOffset);
@@ -547,54 +574,68 @@ public class DataTableImplV4 implements DataTable {
     byteBuffer.putInt(variableSizeDataLength);
 
     // Write actual data.
-    byteBuffer.put(exceptionsBytes);
-    if (dictionaryBytes != null) {
-      byteBuffer.put(dictionaryBytes);
+    byteBuffer.putInt(_errCodeToExceptionMap.size());
+    for (Map.Entry<Integer, String> entry : _errCodeToExceptionMap.entrySet()) {
+      byteBuffer.putInt(entry.getKey());
+      putString(byteBuffer, entry.getValue());
     }
-    if (dataSchemaBytes != null) {
-      byteBuffer.put(dataSchemaBytes);
+    if (_stringDictionary != null) {
+      writeStringDictionary(byteBuffer);
+    }
+    if (_dataSchema != null) {
+      byteBuffer.put(_dataSchema.toBytes());
     }
   }
 
-  /// Serialize metadata section to bytes.
-  /// Format of the bytes looks like:
-  /// \[numEntries, bytesOfKV2, bytesOfKV2, bytesOfKV3\]
-  /// For each KV pair:
-  /// - if the value type is String, encode it as: \[enumKeyOrdinal, valueLength, Utf8EncodedValue\].
-  /// - if the value type is int, encode it as: \[enumKeyOrdinal, bigEndianRepresentationOfIntValue\]
-  /// - if the value type is long, encode it as: \[enumKeyOrdinal, bigEndianRepresentationOfLongValue\]
-  ///
-  /// Unlike V2, where numeric metadata values (int and long) in V3 are encoded in UTF-8 in the wire format,
-  /// in V3 big endian representation is used.
-  private byte[] serializeMetadata()
-      throws IOException {
-    ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
-    DataOutputStream dataOutputStream = new DataOutputStream(byteArrayOutputStream);
+  private static void putString(ByteBuffer buffer, String value) {
+    byte[] bytes = value.getBytes(UTF_8);
+    buffer.putInt(bytes.length).put(bytes);
+  }
 
-    dataOutputStream.writeInt(_metadata.size());
-
+  private long metadataSize(boolean measureCpu, boolean measureMemory) {
+    long size = Integer.BYTES;
     for (Map.Entry<String, String> entry : _metadata.entrySet()) {
       MetadataKey key = MetadataKey.getByName(entry.getKey());
-      // Ignore unknown keys.
+      if (key != null) {
+        size += Integer.BYTES + switch (key.getValueType()) {
+          case INT -> Integer.BYTES;
+          case LONG -> Long.BYTES;
+          case BOOLEAN -> Byte.BYTES;
+          case STRING -> stringSize(entry.getValue());
+        };
+      }
+    }
+    if (measureCpu && !_metadata.containsKey(MetadataKey.RESPONSE_SER_CPU_TIME_NS.getName())) {
+      size += Integer.BYTES + Long.BYTES;
+    }
+    if (measureMemory && !_metadata.containsKey(MetadataKey.RESPONSE_SER_MEM_ALLOCATED_BYTES.getName())) {
+      size += Integer.BYTES + Long.BYTES;
+    }
+    return size;
+  }
+
+  /// The entry count must exclude unknown keys, just as the size calculation and the payload do.
+  private void writeMetadata(ByteBuffer buffer) {
+    int countOffset = buffer.position();
+    buffer.putInt(0);
+    int count = 0;
+    for (Map.Entry<String, String> entry : _metadata.entrySet()) {
+      MetadataKey key = MetadataKey.getByName(entry.getKey());
       if (key == null) {
         continue;
       }
       String value = entry.getValue();
-      dataOutputStream.writeInt(key.getId());
-      if (key.getValueType() == MetadataValueType.INT) {
-        dataOutputStream.write(Ints.toByteArray(Integer.parseInt(value)));
-      } else if (key.getValueType() == MetadataValueType.LONG) {
-        dataOutputStream.write(Longs.toByteArray(Long.parseLong(value)));
-      } else if (key.getValueType() == MetadataValueType.BOOLEAN) {
-        dataOutputStream.write(DataTableUtils.encodeBoolean(Boolean.parseBoolean(value)));
-      } else {
-        byte[] valueBytes = value.getBytes(UTF_8);
-        dataOutputStream.writeInt(valueBytes.length);
-        dataOutputStream.write(valueBytes);
+      buffer.putInt(key.getId());
+      switch (key.getValueType()) {
+        case INT -> buffer.putInt(Integer.parseInt(value));
+        case LONG -> buffer.putLong(Long.parseLong(value));
+        case BOOLEAN -> buffer.put(DataTableUtils.encodeBoolean(Boolean.parseBoolean(value)));
+        case STRING -> putString(buffer, value);
+        default -> throw new IllegalStateException("Unsupported metadata value type: " + key.getValueType());
       }
+      count++;
     }
-
-    return byteArrayOutputStream.toByteArray();
+    buffer.putInt(countOffset, count);
   }
 
   /// Even though the wire format of V3 uses UTF-8 for string/bytes and big-endian for numeric values,
@@ -631,25 +672,6 @@ public class DataTableImplV4 implements DataTable {
       }
     }
     return metadata;
-  }
-
-  private byte[] serializeExceptions()
-      throws IOException {
-    ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream();
-    DataOutputStream dataOutputStream = new DataOutputStream(byteArrayOutputStream);
-
-    dataOutputStream.writeInt(_errCodeToExceptionMap.size());
-
-    for (Map.Entry<Integer, String> entry : _errCodeToExceptionMap.entrySet()) {
-      int key = entry.getKey();
-      String value = entry.getValue();
-      byte[] valueBytes = value.getBytes(UTF_8);
-      dataOutputStream.writeInt(key);
-      dataOutputStream.writeInt(valueBytes.length);
-      dataOutputStream.write(valueBytes);
-    }
-
-    return byteArrayOutputStream.toByteArray();
   }
 
   private Map<Integer, String> deserializeExceptions(ByteBuffer buffer)

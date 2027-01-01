@@ -49,6 +49,7 @@ import org.apache.pinot.spi.utils.BytesUtils;
 import org.apache.pinot.spi.utils.CommonConstants.NullValuePlaceHolder;
 import org.apache.pinot.spi.utils.EqualityUtils;
 import org.apache.pinot.spi.utils.PinotDataType;
+import org.apache.pinot.spi.utils.Utf8Utils;
 import org.apache.pinot.spi.utils.UuidUtils;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -126,6 +127,18 @@ public class DataSchema {
       _storedColumnDataTypes = storedColumnDataTypes;
     }
     return storedColumnDataTypes;
+  }
+
+  /// Wire size of [#toBytes()] without allocating the serialized schema.
+  public long serializedSizeInBytes() {
+    long size = Integer.BYTES;
+    for (String name : _columnNames) {
+      size += Integer.BYTES + Integer.toUnsignedLong(Utf8Utils.encodedLength(name));
+    }
+    for (ColumnDataType type : _columnDataTypes) {
+      size += Integer.BYTES + type.name().length(); // ASCII enum names
+    }
+    return size;
   }
 
   public byte[] toBytes()

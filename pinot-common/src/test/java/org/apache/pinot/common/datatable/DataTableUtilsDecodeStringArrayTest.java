@@ -43,6 +43,16 @@ public class DataTableUtilsDecodeStringArrayTest {
     };
   }
 
+  @Test
+  @SuppressWarnings("deprecation") // Exercise the standalone dictionary writer retained for V4 subclasses.
+  public void testStandaloneV4Dictionary()
+      throws IOException {
+    DataTableImplV4 table = new DataTableImplV4(0, null, new String[]{"", "東京😀", "x\uD800"}, null, null);
+    ByteBuffer dictionary = ByteBuffer.wrap(table.serializeStringDictionary());
+    assertEquals(DataTableUtils.decodeStringArray(dictionary), new String[]{"", "東京😀", "x?"});
+    assertEquals(dictionary.remaining(), 0);
+  }
+
   @Test(dataProvider = "bufferKinds")
   public void testMixedStringsAndBufferPosition(boolean direct, boolean readOnly, boolean sliced)
       throws IOException {

@@ -583,7 +583,10 @@ public class DataTableSerDeTest {
     ThreadResourceUsageProvider.setThreadCpuTimeMeasurementEnabled(true);
     ThreadResourceUsageProvider.setThreadMemoryMeasurementEnabled(true);
     DataTable dataTable = dataTableBuilder.build();
-    DataTable newDataTable = DataTableFactory.getDataTable(dataTable.toBytes());
+    byte[] serialized = dataTable.toBytes();
+    DataTable newDataTable = DataTableFactory.getDataTable(serialized);
+    // Serializing again replaces both measurements. Their sizes must not be reserved a second time.
+    assertEquals(dataTable.toDataBuffer(serialized.length).size(), serialized.length);
     // When ThreadCpuTimeMeasurement is enabled, responseSerializationCpuTimeNs should be positive.
     assertNull(newDataTable.getMetadata().get(MetadataKey.THREAD_CPU_TIME_NS.getName()));
     assertNull(newDataTable.getMetadata().get(MetadataKey.SYSTEM_ACTIVITIES_CPU_TIME_NS.getName()));
