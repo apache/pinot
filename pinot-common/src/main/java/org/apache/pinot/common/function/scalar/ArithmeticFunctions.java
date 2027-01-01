@@ -313,6 +313,15 @@ public class ArithmeticFunctions {
     if (value >= hi) {
       return numBuckets + 1;
     }
-    return (int) ((value - lo) / (hi - lo) * numBuckets) + 1;
+    double width = hi - lo;
+    double fraction;
+    if (Double.isInfinite(width)) {
+      // Halve the operands before subtraction so both differences fit in a double.
+      fraction = (value * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5);
+    } else {
+      fraction = (value - lo) / width;
+    }
+    // A value just below hi can round to a fraction of 1. Clamp before adding the one-based offset.
+    return Math.min((int) (fraction * numBuckets), numBuckets - 1) + 1;
   }
 }
