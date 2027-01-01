@@ -22,6 +22,7 @@ import it.unimi.dsi.fastutil.ints.Int2FloatMap;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -168,6 +169,29 @@ public class TextScoreGlobalStatsQueriesTest extends BaseQueriesTest {
   }
 
   @Test
+  public void testTopScoreFilterAndCorpusStatistics() {
+    for (String term : List.of("usb", "(usb OR charger)", "\"usb charger\"", "usb*", "missing")) {
+      String stats = getStats(TITLE_COL, term, null);
+      String selection = "SELECT id, TEXT_SCORE(title, '" + term + "', '', '" + stats + "') AS s FROM products "
+          + "WHERE TEXT_MATCH(title, '(usb OR mouse)') ORDER BY s DESC";
+      // A secondary key forces an exhaustive reference. At equal score SQL permits either row, so compare
+      // the complete ordered score vector, and independently check each selected id against its source score.
+      Map<Integer, Double> allScores = scoresById(TITLE_COL, term, stats);
+      BrokerResponseNative reference = getBrokerResponse(selection + ", id LIMIT 2 OFFSET 1");
+      BrokerResponseNative actual = getBrokerResponse(selection + " LIMIT 2 OFFSET 1");
+      assertTrue(reference.getExceptions().isEmpty(), reference.getExceptions().toString());
+      assertTrue(actual.getExceptions().isEmpty(), actual.getExceptions().toString());
+      List<Object[]> expected = reference.getResultTable().getRows();
+      List<Object[]> rows = actual.getResultTable().getRows();
+      assertEquals(rows.size(), expected.size(), term);
+      for (int j = 0; j < rows.size(); j++) {
+        assertEquals(rows.get(j)[1], expected.get(j)[1], term);
+        assertEquals(rows.get(j)[1], allScores.get((Integer) rows.get(j)[0]), term);
+      }
+    }
+  }
+
+  @Test
   public void testPerSegmentScoresDifferForIdenticalDocuments() {
     for (String column : TEXT_COLUMNS) {
       for (String query : List.of("usb", "usb charger")) {
@@ -250,6 +274,79 @@ public class TextScoreGlobalStatsQueriesTest extends BaseQueriesTest {
         assertEquals(scores.get(0), scores.get(ID_OFFSET_B), column + " " + query);
       }
     }
+  }
+
+  @Test
+  public void testExactDistributedBoundaryAndTies()
+      throws Exception {
+    List<IndexSegment> segments = new ArrayList<>();
+    List<List<GenericRow>> partitions = List.of(new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
+        new ArrayList<>());
+    for (int i = 0; i < 800; i++) {
+      String title = terms("alpha", i, 50, 50) + terms("beta", i, 63, 60);
+      partitions.get(i % partitions.size()).add(rows(new String[]{title}, i).getFirst());
+    }
+    try {
+      for (int i = 0; i < partitions.size(); i++) {
+        segments.add(buildSegment("rankBoundary" + i, partitions.get(i)));
+      }
+      BaseQueriesTest query = new BaseQueriesTest() {
+        @Override
+        protected String getFilter() {
+          return "";
+        }
+
+        @Override
+        protected IndexSegment getIndexSegment() {
+          return segments.getFirst();
+        }
+
+        @Override
+        protected List<IndexSegment> getIndexSegments() {
+          return segments;
+        }
+
+        @Override
+        protected List<List<IndexSegment>> getDistinctInstances() {
+          return List.of(segments.subList(0, 2), segments.subList(2, 4));
+        }
+      };
+      for (String term : List.of("alpha", "beta")) {
+        BrokerResponseNative global = query.getBrokerResponse("SELECT TEXT_SCORE_STATS(title, '" + term
+            + "') FROM products");
+        assertTrue(global.getExceptions().isEmpty(), global.getExceptions().toString());
+        String stats = (String) global.getResultTable().getRows().getFirst()[0];
+        String selection = "SELECT id, title, TEXT_SCORE(title, '" + term + "', '', '" + stats
+            + "') AS s FROM products WHERE TEXT_MATCH(title, '" + term + "') ORDER BY s DESC";
+        BrokerResponseNative exhaustive = query.getBrokerResponse(selection + ", id LIMIT 800");
+        BrokerResponseNative bounded = query.getBrokerResponse(selection + " LIMIT 100");
+        assertTrue(exhaustive.getExceptions().isEmpty(), exhaustive.getExceptions().toString());
+        assertTrue(bounded.getExceptions().isEmpty(), bounded.getExceptions().toString());
+        List<Object[]> expected = exhaustive.getResultTable().getRows();
+        List<Object[]> actual = bounded.getResultTable().getRows();
+        assertEquals(expected.size(), 800);
+        assertEquals(actual.size(), 100);
+        double cutoff = (double) expected.get(99)[2];
+        assertEquals(expected.stream().filter(r -> (double) r[2] > cutoff).count(), term.equals("alpha") ? 50L : 63L);
+        assertEquals(expected.stream().filter(r -> (double) r[2] == cutoff).count(), term.equals("alpha") ? 50L : 60L);
+        Map<Object, Object[]> byId = new HashMap<>();
+        expected.forEach(row -> byId.put(row[0], row));
+        var ids = new HashSet<>();
+        for (int i = 0; i < actual.size(); i++) {
+          Object[] row = actual.get(i);
+          assertEquals(row[2], expected.get(i)[2]);
+          assertEquals(row, byId.get(row[0]));
+          assertTrue(ids.add(row[0]), "Duplicate physical row " + row[0]);
+        }
+      }
+    } finally {
+      segments.forEach(IndexSegment::destroy);
+    }
+  }
+
+  private static String terms(String token, int id, int above, int tied) {
+    int frequency = id < above ? 3 : id < above + tied ? 2 : 1;
+    return (token + " ").repeat(frequency) + "other ".repeat(3 - frequency);
   }
 
   @Test

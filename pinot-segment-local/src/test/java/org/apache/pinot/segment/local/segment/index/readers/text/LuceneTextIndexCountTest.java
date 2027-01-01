@@ -20,6 +20,7 @@ package org.apache.pinot.segment.local.segment.index.readers.text;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.commons.io.FileUtils;
@@ -32,12 +33,16 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.pinot.segment.local.segment.creator.impl.text.LuceneTextIndexCreator;
@@ -140,6 +145,97 @@ public class LuceneTextIndexCountTest {
         {"failed order connection", "parser=MATCH,minimumShouldMatch=2"},
         {"*tion", "allowLeadingWildcard=true"}
     };
+  }
+
+  @DataProvider
+  public Object[][] filteredDisjunctions() {
+    return new Object[][]{
+        {"failed OR place OR alice OR sentinelall", 0},
+        {"failed OR place^0.2 OR alice^2.2 OR sentinelall OR bob^2.4", 1}
+    };
+  }
+
+  @Test(dataProvider = "filteredDisjunctions")
+  public void testFilteredTopScoreMatchesStandaloneDisjunction(String scoring, int bestDoc)
+      throws IOException {
+    try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, INDEX_DIR, DOCS.length, Map.of())) {
+      // Regrouping a disjunction around a shared filter term can round distinct scores into a tie.
+      var exhaustive = reader.getDocScores(scoring, null);
+      assertTrue(exhaustive.get(bestDoc) > exhaustive.get(1 - bestDoc));
+      var top = reader.getTopDocScores(scoring, null, null, "sentinelall", null, 1, null, 0f);
+      assertEquals(top.size(), 1);
+      assertTrue(top.containsKey(bestDoc), top.toString());
+      assertEquals(top.get(bestDoc), exhaustive.get(bestDoc));
+    }
+  }
+
+  @Test
+  public void testSharedTermPreservesAllFilterMatches()
+      throws IOException {
+    try (LuceneTextIndexReader reader = new LuceneTextIndexReader(COLUMN, INDEX_DIR, DOCS.length, Map.of())) {
+      for (String filter : new String[]{"sentinelall", "failed"}) {
+        int[] matches = reader.getDocIds(filter, null).toArray();
+        for (String scoring : new String[]{"sentinelall OR failed", "failed OR order", "+failed sentinelall",
+            "sentinelall -order"}) {
+          var exhaustive = reader.getDocScores(scoring, null);
+          var top = reader.getTopDocScores(scoring, null, null, filter, null, DOCS.length, null, 0f);
+          assertEquals(top.size(), matches.length);
+          for (int id : matches) {
+            assertTrue(top.containsKey(id), scoring);
+            assertEquals(top.get(id), exhaustive.getOrDefault(id, 0f), scoring);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testCompetitiveScoreSurvivesTimeoutBatches()
+      throws IOException {
+    try (Directory directory = new ByteBuffersDirectory();
+        IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig(new StandardAnalyzer()))) {
+      // The first batch raises the collector's minimum above the server floor. A later batch has the best hit.
+      for (int i = 0; i < 512; i++) {
+        Document document = new Document();
+        document.add(new TextField(COLUMN, i == 500 ? "order order" : "order placed", Field.Store.NO));
+        writer.addDocument(document);
+      }
+      try (DirectoryReader index = DirectoryReader.open(writer)) {
+        IndexSearcher searcher = new IndexSearcher(index);
+        Query query = new TermQuery(new Term(COLUMN, "order"));
+        ScoreDoc expected = searcher.search(query, 1).scoreDocs[0];
+        assertEquals(expected.doc, 500);
+        searcher.setTimeout(() -> false);
+        ScoreDoc[] hits = LuceneTextIndexReader.searchTopDocs(searcher, query, 1, Float.MIN_VALUE);
+        assertEquals(hits.length, 1);
+        assertEquals(hits[0].doc, expected.doc);
+        assertEquals(hits[0].score, expected.score);
+      }
+    }
+  }
+
+  @Test
+  public void testMinCompetitiveScoreKeepsAllHigherScoresAcrossLeaves()
+      throws IOException {
+    try (Directory directory = FSDirectory.open(MULTI_LEAF_DIR.toPath());
+        DirectoryReader index = DirectoryReader.open(directory)) {
+      IndexSearcher searcher = new IndexSearcher(index);
+      Query query = new BooleanQuery.Builder()
+          .add(new TermQuery(new Term(COLUMN, "sentinelall")), BooleanClause.Occur.FILTER)
+          .add(new TermQuery(new Term(COLUMN, "order")), BooleanClause.Occur.SHOULD)
+          .add(new TermQuery(new Term(COLUMN, "failed")), BooleanClause.Occur.SHOULD).build();
+      ScoreDoc[] complete = LuceneTextIndexReader.searchTopDocs(searcher, query, DOCS.length, 0f);
+      assertEquals(complete.length, DOCS.length);
+      for (ScoreDoc boundary : complete) {
+        float floor = Math.nextUp(boundary.score);
+        ScoreDoc[] improved = LuceneTextIndexReader.searchTopDocs(searcher, query, DOCS.length, floor);
+        assertEquals(Arrays.stream(improved).filter(hit -> hit.score >= floor).map(hit -> hit.doc).toList(),
+            Arrays.stream(complete).filter(hit -> hit.score >= floor).map(hit -> hit.doc).toList());
+        for (ScoreDoc hit : improved) {
+          assertTrue(Arrays.stream(complete).anyMatch(orig -> orig.doc == hit.doc && orig.score == hit.score));
+        }
+      }
+    }
   }
 
   /// The count must equal what materializing the doc ids would produce, for every query shape -- both the

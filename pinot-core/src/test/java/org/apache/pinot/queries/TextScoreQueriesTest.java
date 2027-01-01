@@ -49,6 +49,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -183,6 +184,57 @@ public class TextScoreQueriesTest extends BaseQueriesTest {
     double expected = idf * 1 / (1 + k1 * (1 - b + b * 2 / avgdl));
     Map<Integer, Double> scores = scoresById(TITLE_COL, "usb");
     assertEquals(scores.get(0), expected, 1e-5);
+  }
+
+  @Test
+  public void testBoundedTextScoreReturnsExactSegmentWinners() {
+    String selection = "SELECT id, TEXT_SCORE(title, 'usb') AS s FROM products WHERE TEXT_MATCH(title, 'usb')";
+    BrokerResponseNative exhaustive = getBrokerResponse(selection + " ORDER BY s DESC, id LIMIT 4");
+    BrokerResponseNative top = getBrokerResponse(selection + " ORDER BY s DESC LIMIT 1");
+    assertTrue(top.getExceptions().isEmpty(), top.getExceptions().toString());
+    assertEquals(top.getResultTable().getRows().get(0), exhaustive.getResultTable().getRows().get(0));
+    assertEquals(top.getNumDocsScanned(), 2L, "One winner per simulated server should reach the selection operator");
+  }
+
+  @Test
+  public void testCrossSegmentTiesProjectOnlyEnoughOccurrences() {
+    String query = "SELECT id, TEXT_SCORE(title, 'hdmi') AS s FROM products WHERE TEXT_MATCH(title, 'hdmi') "
+        + "ORDER BY s DESC LIMIT 1";
+    BrokerResponseNative response = getBrokerResponse(query);
+    assertTrue(response.getExceptions().isEmpty(), response.getExceptions().toString());
+    assertEquals(response.getResultTable().getRows().getFirst()[0], 4);
+    assertEquals(response.getNumDocsScanned(), 2L, "One payload per simulated server");
+    BrokerResponseNative offset = getBrokerResponse(query.replace("LIMIT 1", "LIMIT 2 OFFSET 2"));
+    assertTrue(offset.getExceptions().isEmpty(), offset.getExceptions().toString());
+    assertEquals(offset.getResultTable().getRows().size(), 2);
+    for (Object[] row : offset.getResultTable().getRows()) {
+      assertEquals(row, response.getResultTable().getRows().getFirst(), "Repeated events are separate occurrences");
+    }
+    BrokerResponseNative withNulls = getBrokerResponse(query, Map.of("enableNullHandling", "true"));
+    assertTrue(withNulls.getExceptions().isEmpty(), withNulls.getExceptions().toString());
+    assertEquals(withNulls.getResultTable().getRows().getFirst(), response.getResultTable().getRows().getFirst());
+    assertEquals(withNulls.getNumDocsScanned(), 4L, "Null-aware ranking retains the regular path");
+  }
+
+  @Test
+  public void testBoundedTextScoreKeepsLazyScoringErrors() {
+    String sql = "SELECT id, TEXT_SCORE(title, '(') AS s FROM products WHERE TEXT_MATCH(title, '%s')"
+        + " ORDER BY s DESC LIMIT 1";
+    BrokerResponseNative noMatches = getBrokerResponse(sql.formatted("absentword"));
+    assertTrue(noMatches.getExceptions().isEmpty(), noMatches.getExceptions().toString());
+    assertTrue(noMatches.getResultTable().getRows().isEmpty());
+    BrokerResponseNative matches = getBrokerResponse(sql.formatted("usb"));
+    assertFalse(matches.getExceptions().isEmpty());
+  }
+
+  @Test
+  public void testBoundedTextScoreKeepsAdditionalTransformsOnTheRegularPath() {
+    String sql = "SELECT length(title), TEXT_SCORE(title, 'usb') AS s FROM products WHERE TEXT_MATCH(title, 'usb') "
+        + "ORDER BY s DESC LIMIT 1";
+    BrokerResponseNative result = getBrokerResponse(sql);
+    assertTrue(result.getExceptions().isEmpty(), result.getExceptions().toString());
+    assertEquals(result.getResultTable().getRows().get(0)[0], TITLES[2].length());
+    assertEquals(result.getNumDocsScanned(), 16L);
   }
 
   @Test
