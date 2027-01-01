@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.common.utils;
 
+import com.google.common.annotations.VisibleForTesting;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -25,6 +26,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.helix.HelixAdmin;
@@ -239,51 +242,101 @@ public class ServiceStatus {
   /// for different tables with different consumption rates, we can safely use the new status checker.
   /// (Another approach would be to define a new config and disable it by default. Since this feature is not urgent,
   /// we decided to not define yet another config and go with this two phase approach)
+  ///
+  /// The consuming segments counter can block on calls to the stream (e.g. fetching the latest offsets from an
+  /// unreachable Kafka broker), so it never runs on the thread that asks for the status. [#getServiceStatus()] starts
+  /// at most one check at a time on the check executor and returns the status known so far. Once the status is
+  /// GOOD it stays GOOD, and the counter is no longer invoked after the wait time is over.
+  ///
+  /// This class is thread-safe.
   public static class RealtimeConsumptionCatchupServiceStatusCallback implements ServiceStatusCallback {
 
     private final long _endWaitTime;
-    private final Status _serviceStatus = Status.STARTING;
     private final Supplier<Integer> _getNumConsumingSegmentsNotReachedTheirLatestOffset;
-    String _statusDescription = STATUS_DESCRIPTION_INIT;
+    private final Executor _checkExecutor;
+    private final AtomicBoolean _checkInProgress = new AtomicBoolean();
+    private Status _serviceStatus = Status.STARTING;
+    private int _numConsumingSegmentsNotCaughtUp = -1;
+    private String _statusDescription = STATUS_DESCRIPTION_INIT;
 
     /// Realtime consumption catchup service which adds a static wait time for consuming segments to catchup
     public RealtimeConsumptionCatchupServiceStatusCallback(HelixManager helixManager, String clusterName,
         String instanceName, long realtimeConsumptionCatchupWaitMs,
         Supplier<Integer> getNumConsumingSegmentsNotReachedTheirLatestOffset) {
+      this(helixManager, clusterName, instanceName, realtimeConsumptionCatchupWaitMs,
+          getNumConsumingSegmentsNotReachedTheirLatestOffset, check -> {
+            Thread thread = new Thread(check, "realtime-consumption-catchup-check");
+            thread.setDaemon(true);
+            thread.start();
+          });
+    }
+
+    /// Same as above, but runs the consuming segments counter on the given executor.
+    @VisibleForTesting
+    RealtimeConsumptionCatchupServiceStatusCallback(HelixManager helixManager, String clusterName,
+        String instanceName, long realtimeConsumptionCatchupWaitMs,
+        @Nullable Supplier<Integer> getNumConsumingSegmentsNotReachedTheirLatestOffset, Executor checkExecutor) {
 
       // A consuming segment will actually be ready to serve queries after (time of creation of partition consumer) +
       // (configured max time to catchup)
       // We are approximating it to (time of server startup) + (configured max time to catch up)
       _endWaitTime = System.currentTimeMillis() + realtimeConsumptionCatchupWaitMs;
       _getNumConsumingSegmentsNotReachedTheirLatestOffset = getNumConsumingSegmentsNotReachedTheirLatestOffset;
+      _checkExecutor = checkExecutor;
       LOGGER.info("Monitoring realtime consumption catchup. Will allow {} ms before marking status GOOD",
           realtimeConsumptionCatchupWaitMs);
     }
 
     @Override
-    public synchronized Status getServiceStatus() {
-      if (_serviceStatus.equals(Status.GOOD)) {
+    public Status getServiceStatus() {
+      Status serviceStatus = updateServiceStatus();
+      if (serviceStatus != Status.GOOD && _getNumConsumingSegmentsNotReachedTheirLatestOffset != null
+          && _checkInProgress.compareAndSet(false, true)) {
+        try {
+          _checkExecutor.execute(this::checkConsumingSegments);
+        } catch (RuntimeException e) {
+          _checkInProgress.set(false);
+          throw e;
+        }
+      }
+      return serviceStatus;
+    }
+
+    /// Runs on the check executor. The counter is invoked without holding any lock of this callback.
+    private void checkConsumingSegments() {
+      try {
+        int numConsumingSegmentsNotCaughtUp = _getNumConsumingSegmentsNotReachedTheirLatestOffset.get();
+        synchronized (this) {
+          _numConsumingSegmentsNotCaughtUp = numConsumingSegmentsNotCaughtUp;
+        }
+      } catch (RuntimeException e) {
+        LOGGER.warn("Caught exception while checking the consuming segments. Will check again later", e);
+      } finally {
+        _checkInProgress.set(false);
+      }
+    }
+
+    /// Updates the status from the wait time and the result of the last finished check.
+    private synchronized Status updateServiceStatus() {
+      if (_serviceStatus == Status.GOOD) {
         return _serviceStatus;
       }
       long now = System.currentTimeMillis();
-      boolean isConsumingSegmentsCounterProvided = _getNumConsumingSegmentsNotReachedTheirLatestOffset != null;
-      int numConsumingSegmentsNotCaughtUp =
-          isConsumingSegmentsCounterProvided ? _getNumConsumingSegmentsNotReachedTheirLatestOffset.get() : -1;
       if (now >= _endWaitTime) {
         _statusDescription = String.format("Consuming segments status GOOD since %dms "
-            + "(numConsumingSegmentsNotCaughtUp=%d)", _endWaitTime, numConsumingSegmentsNotCaughtUp);
-        return Status.GOOD;
-      }
-      if (isConsumingSegmentsCounterProvided && numConsumingSegmentsNotCaughtUp == 0) {
+            + "(numConsumingSegmentsNotCaughtUp=%d)", _endWaitTime, _numConsumingSegmentsNotCaughtUp);
+        _serviceStatus = Status.GOOD;
+      } else if (_numConsumingSegmentsNotCaughtUp == 0) {
         _statusDescription = String.format(
             "Consuming segments status GOOD as all consuming segments have reached the latest offset. "
                 + "Finished %d msec earlier than time threshold.", _endWaitTime - now);
-        return Status.GOOD;
+        _serviceStatus = Status.GOOD;
+      } else {
+        _statusDescription =
+            String.format("Waiting for consuming segments to catchup: numConsumingSegmentsNotCaughtUp=%d, "
+                + "timeRemaining=%dms", _numConsumingSegmentsNotCaughtUp, _endWaitTime - now);
       }
-      _statusDescription =
-          String.format("Waiting for consuming segments to catchup: numConsumingSegmentsNotCaughtUp=%d, "
-              + "timeRemaining=%dms", numConsumingSegmentsNotCaughtUp, _endWaitTime - now);
-      return Status.STARTING;
+      return _serviceStatus;
     }
 
     @Override
