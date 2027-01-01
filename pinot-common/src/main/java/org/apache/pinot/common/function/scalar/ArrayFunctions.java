@@ -118,11 +118,15 @@ public class ArrayFunctions {
     int j = 0;
     IntArrayList indices = new IntArrayList();
     while (i < values1.length && j < values2.length) {
-      if (values1[i] == values2[j]) {
+      if (values1[i] < values2[j]) {
+        i++;
+      } else if (values1[i] > values2[j]) {
+        j++;
+      } else {
         indices.add(values1[i]);
+        i++;
         j++;
       }
-      i++;
     }
     return indices.toIntArray();
   }

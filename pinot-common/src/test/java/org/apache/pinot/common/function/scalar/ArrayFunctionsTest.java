@@ -22,8 +22,20 @@ import org.testng.Assert;
 import org.testng.annotations.Test;
 
 
-/// Tests array construction behavior that depends on runtime Java element types.
+/// Tests for array scalar functions.
 public class ArrayFunctionsTest {
+
+  @Test
+  public void testIntersectIndices() {
+    int[] left = {1, 3, 4, 6};
+    int[] right = {0, 1, 2, 4, 6, 7};
+    int[] expected = {1, 4, 6};
+
+    Assert.assertEquals(ArrayFunctions.intersectIndices(left, right), expected);
+    Assert.assertEquals(ArrayFunctions.intersectIndices(right, left), expected);
+    Assert.assertEquals(ArrayFunctions.intersectIndices(left, new int[]{0, 2, 5}), new int[0]);
+    Assert.assertEquals(ArrayFunctions.intersectIndices(new int[0], right), new int[0]);
+  }
 
   @Test
   public void testBytesArrayValueConstructor() {
