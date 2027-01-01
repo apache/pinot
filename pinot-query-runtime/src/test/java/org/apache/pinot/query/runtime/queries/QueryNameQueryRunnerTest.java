@@ -572,23 +572,81 @@ public class QueryNameQueryRunnerTest extends QueryRunnerTestBase {
     assertTrue(e.getMessage().contains("ambiguous"), e.getMessage());
   }
 
-  /// `*` in a subquery or `WITH` item names its columns after their display names only, so a `SELECT` reading it with
-  /// another query name would fail, or read a column of an outer query with that name: the second query would compare
-  /// `col2` with the `col1` of the same row
-  @Test
-  public void testStarInDerivedTableRejectedWhenItDropsQueryNames() {
-    for (String sql : List.of("SELECT name FROM (SELECT * FROM renamed)",
-        "SELECT col2 FROM renamed r WHERE col2 IN (SELECT name FROM (SELECT * FROM renamed))",
-        "WITH t AS (SELECT * FROM renamed) SELECT col1 FROM t",
-        "SELECT r.col2 FROM renamed r JOIN (SELECT * FROM renamed) d ON r.name = d.col1",
-        "SELECT col1 FROM (SELECT d.* FROM renamed d)",
-        "SELECT col1 FROM (SELECT * FROM renamed UNION ALL SELECT * FROM renamed)",
-        "SELECT col1 FROM (SELECT col1 FROM (SELECT * FROM renamed))",
+  /// Queries reading the columns that `*`, `TABLE` or a set operation copies from a table resolving aliases, by their
+  /// query names. Calcite names the copied columns after their display names only, so without the query names the
+  /// copy carries, the second query would compare `col2` with the `col1` of the same row of the outer query.
+  @DataProvider
+  public static Object[][] queryNamesThroughStar() {
+    String namesOfCol1 = "SELECT col2 FROM renamed WHERE col2 IN (SELECT col1 FROM renamed)";
+    return new Object[][]{
+        {"SELECT name FROM (SELECT * FROM renamed)", "SELECT col1 FROM renamed", List.of("name")},
+        {"SELECT col2 FROM renamed r WHERE col2 IN (SELECT name FROM (SELECT * FROM renamed))", namesOfCol1,
+            List.of("col2")},
+        {"SELECT col2 FROM renamed WHERE col2 IN (SELECT name FROM (TABLE renamed))", namesOfCol1, List.of("col2")},
+        {"SELECT col2 FROM renamed WHERE col2 IN (SELECT name FROM (SELECT * FROM renamed) TABLESAMPLE BERNOULLI(100))",
+            namesOfCol1, List.of("col2")},
+        {"WITH t AS (SELECT * FROM renamed) SELECT name FROM t", "SELECT col1 FROM renamed", List.of("name")},
+        {"SELECT r.col2 FROM renamed r JOIN (SELECT * FROM renamed) d ON r.name = d.name",
+            "SELECT r.col2 FROM renamed r JOIN renamed d ON r.col1 = d.col1", List.of("col2")},
+        {"SELECT name FROM (SELECT d.* FROM renamed d)", "SELECT col1 FROM renamed", List.of("name")},
+        {"SELECT name FROM (SELECT * FROM (SELECT * FROM renamed))", "SELECT col1 FROM renamed", List.of("name")},
+        {"SELECT name FROM (SELECT * FROM renamed UNION ALL SELECT * FROM renamed)",
+            "SELECT col1 FROM renamed UNION ALL SELECT col1 FROM renamed", List.of("name")},
+        {"SELECT name FROM (SELECT * FROM renamed EXCEPT SELECT * FROM renamed WHERE col3 > 1)",
+            "SELECT col1 FROM (SELECT * FROM renamed EXCEPT SELECT * FROM renamed WHERE col3 > 1)", List.of("name")},
+        // Names ignore case on this cluster
+        {"SELECT NAME FROM (SELECT * FROM renamed)", "SELECT col1 FROM renamed", List.of("NAME")},
         // `m2` is a query name of the column displayed as `amount`
-        "SELECT amount FROM (SELECT * FROM swapped)")) {
+        {"SELECT m2 FROM (SELECT * FROM swapped)", "SELECT col3 FROM swapped", List.of("m2")},
+        // When `*` copies two columns with the query name `name`, it refers to the first one, as `col1` does
+        {"SELECT name, col1 FROM (SELECT * FROM renamed r JOIN renamed s ON r.col2 = s.col2 AND r.col1 <> s.col1)",
+            "SELECT r.col1, r.col1 FROM renamed r JOIN renamed s ON r.col2 = s.col2 AND r.col1 <> s.col1",
+            List.of("name", "col1")},
+        // Items grouped by ordinal keep the name the query wrote
+        {"SELECT name, COUNT(*) FROM (SELECT * FROM renamed) GROUP BY 1",
+            "SELECT col1, COUNT(*) FROM renamed GROUP BY col1", List.of("name", "EXPR$1")},
+        // Nothing reads the columns by name
+        {"SELECT COUNT(*) FROM (SELECT * FROM renamed)", "SELECT COUNT(*) FROM renamed", List.of("EXPR$0")}
+    };
+  }
+
+  @Test(dataProvider = "queryNamesThroughStar")
+  public void testQueryNamesThroughStar(String sql, String physicalSql, List<String> expectedColumns)
+      throws Exception {
+    assertQuery(sql, physicalSql, expectedColumns);
+  }
+
+  /// A field name comes before a query name, and a name that matches several columns only ignoring case is ambiguous,
+  /// as it is on a table
+  @Test
+  public void testQueryNamesThroughStarWithAColumnOfTheSameName()
+      throws Exception {
+    assertQuery("SELECT name, NAME FROM (SELECT *, col2 AS NAME FROM renamed)", "SELECT col1, col2 FROM renamed",
+        List.of("name", "NAME"));
+    Exception e =
+        expectThrows(Exception.class, () -> planQuery("SELECT Name FROM (SELECT *, col2 AS NAME FROM renamed)"));
+    assertTrue(e.getMessage().contains("ambiguous"), e.getMessage());
+  }
+
+  /// `PIVOT` and `UNPIVOT` keep the columns they do not use under their display names only, and find the columns they
+  /// use by the names the query wrote
+  @Test
+  public void testPivotRejectedOnQueryNames()
+      throws Exception {
+    for (String sql : List.of(
+        "SELECT col2 FROM renamed WHERE col2 IN (SELECT name FROM renamed PIVOT (COUNT(*) AS c FOR col3 IN (1 AS x)))",
+        "SELECT * FROM (SELECT * FROM renamed) PIVOT (COUNT(*) AS c FOR col3 IN (1 AS x, 2 AS y))",
+        "SELECT * FROM swapped PIVOT (SUM(m2) AS s FOR col1 IN ('foo' AS x))",
+        "SELECT * FROM renamed UNPIVOT (v FOR k IN (col1, col2))")) {
       Exception e = expectThrows(Exception.class, () -> planQuery(sql));
-      assertTrue(e.getMessage().contains("is not supported in a subquery or WITH clause"), sql + ": " + e.getMessage());
+      assertTrue(e.getMessage().contains("is not supported on a table whose schema resolves aliases"),
+          sql + ": " + e.getMessage());
     }
+    // The columns selected in a subquery first
+    assertQuery("SELECT name, x_c FROM (SELECT name, col3 FROM renamed) PIVOT (COUNT(*) AS c FOR col3 IN (1 AS x))",
+        "SELECT col1, COUNT(CASE WHEN col3 = 1 THEN 1 END) FROM renamed GROUP BY col1", List.of("name", "x_c"));
+    // The default mode
+    planQuery("SELECT * FROM a PIVOT (COUNT(*) AS c FOR col3 IN (1 AS x, 2 AS y))");
   }
 
   /// The physical optimizer maps the distribution of a set op input by position, whatever its row type
