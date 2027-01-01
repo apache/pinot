@@ -86,17 +86,28 @@ public class HelixInstanceDataManagerLifecycleTest {
     AtomicReference<ZNRecord> currentConfig = new AtomicReference<>(configRecord);
     AtomicLong creationTimeMs = new AtomicLong(100L);
     ZkHelixPropertyStore<ZNRecord> propertyStore = mock(ZkHelixPropertyStore.class);
-    when(propertyStore.get(eq(ZKMetadataProvider.constructPropertyStorePathForResourceConfig(table)), any(),
-        eq(AccessOption.PERSISTENT))).thenAnswer(invocation -> {
-          Stat stat = invocation.getArgument(1);
-          if (stat != null) {
-            stat.setCtime(creationTimeMs.get());
-          }
-          return currentConfig.get();
-        });
-    when(propertyStore.get(eq(ZKMetadataProvider.constructPropertyStorePathForSchema("deleted")), any(),
-        eq(AccessOption.PERSISTENT))).thenReturn(
-            SchemaSerDeUtils.toZNRecord(new Schema.SchemaBuilder().setSchemaName("deleted").build()));
+    String tableConfigPath = ZKMetadataProvider.constructPropertyStorePathForResourceConfig(table);
+    AtomicLong creationZxid = new AtomicLong(1L);
+    when(propertyStore.getStat(tableConfigPath, AccessOption.PERSISTENT)).thenAnswer(invocation -> {
+      if (currentConfig.get() == null) {
+        return null;
+      }
+      Stat stat = new Stat();
+      stat.setCtime(creationTimeMs.get());
+      stat.setCzxid(creationZxid.get());
+      return stat;
+    });
+    when(propertyStore.get(eq(tableConfigPath), any(), eq(AccessOption.PERSISTENT))).thenAnswer(invocation -> {
+      Stat stat = invocation.getArgument(1);
+      if (stat != null) {
+        stat.setCtime(creationTimeMs.get());
+        stat.setCzxid(creationZxid.get());
+      }
+      return currentConfig.get();
+    });
+    String schemaPath = ZKMetadataProvider.constructPropertyStorePathForSchema("deleted");
+    ZNRecord schema = SchemaSerDeUtils.toZNRecord(new Schema.SchemaBuilder().setSchemaName("deleted").build());
+    when(propertyStore.get(eq(schemaPath), any(), eq(AccessOption.PERSISTENT))).thenReturn(schema);
     TableDataManager oldManager = mock(TableDataManager.class);
     TableDataManager replacement = mock(TableDataManager.class);
     TableDataManagerProvider provider = mock(TableDataManagerProvider.class);
@@ -121,9 +132,21 @@ public class HelixInstanceDataManagerLifecycleTest {
     verify(provider, times(existingManager ? 1 : 0)).getTableDataManager(any(), any(), any(), any(), any(), any(),
         any(), any(), any(), anyBoolean(), any());
 
-    // A genuinely recreated table is allowed, but a failed start must retain the deletion guard.
+    // The orphaned schema must not be read before a replacement table exists.
+    verify(propertyStore, times(existingManager ? 1 : 0)).get(eq(schemaPath), any(), eq(AccessOption.PERSISTENT));
+
     currentConfig.set(configRecord);
     creationTimeMs.set(201L);
+    // Drop and recreate the replacement during the schema read, within the same millisecond.
+    when(propertyStore.get(eq(schemaPath), any(), eq(AccessOption.PERSISTENT))).thenAnswer(invocation -> {
+      creationZxid.incrementAndGet();
+      return schema;
+    }).thenReturn(schema);
+    assertThrows(IllegalStateException.class, () -> instance.addConsumingSegment(table, "recreated-during-read"));
+    verify(provider, times(existingManager ? 1 : 0)).getTableDataManager(any(), any(), any(), any(), any(), any(),
+        any(), any(), any(), anyBoolean(), any());
+
+    // A genuinely recreated table is allowed, but a failed start must retain the deletion guard.
     doThrow(new IllegalStateException("start failure")).doNothing().when(replacement).start();
     assertThrows(IllegalStateException.class, () -> instance.addConsumingSegment(table, "failed"));
     creationTimeMs.set(100L);

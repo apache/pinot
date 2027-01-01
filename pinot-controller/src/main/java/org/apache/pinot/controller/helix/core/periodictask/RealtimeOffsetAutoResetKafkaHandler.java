@@ -23,17 +23,23 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.pinot.common.exception.TableConfigBackwardIncompatibleException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
 import org.apache.pinot.controller.helix.core.realtime.PinotLLCRealtimeSegmentManager;
+import org.apache.pinot.spi.config.ConfigUtils;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.stream.StreamConfig;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.utils.IngestionConfigUtils;
+import org.apache.pinot.spi.utils.TableConfigDecoratorRegistry;
+import org.apache.pinot.spi.utils.builder.TableNameBuilder;
+import org.apache.zookeeper.data.Stat;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,6 +54,7 @@ public abstract class RealtimeOffsetAutoResetKafkaHandler implements RealtimeOff
   protected PinotHelixResourceManager _pinotHelixResourceManager;
   private Map<String, Integer> _topicNameToIndexMap;
   private static final Logger LOGGER = LoggerFactory.getLogger(RealtimeOffsetAutoResetKafkaHandler.class);
+  private static final int MAX_REGISTRATION_ATTEMPTS = 3;
   private static final String STREAM_TYPE = "kafka";
 
   /// @deprecated Use no-arg constructor + [#init] instead.
@@ -75,27 +82,47 @@ public abstract class RealtimeOffsetAutoResetKafkaHandler implements RealtimeOff
   @Override
   public boolean triggerBackfillJob(String tableNameWithType, StreamConfig streamConfig, String topicName,
       int partitionId, long fromOffset, long toOffset) {
-    // Trigger the data replication and get the new topic's stream config.
-    Map<String, String> newTopicStreamConfig =
-        triggerDataReplicationAndGetTopicInfo(tableNameWithType, streamConfig, topicName, partitionId, fromOffset,
-            toOffset);
-    if (newTopicStreamConfig == null) {
+    String schemaName = TableNameBuilder.extractRawTableName(tableNameWithType);
+    _pinotHelixResourceManager.prepareTableConfigUpdate(tableNameWithType);
+    Stat initial = _pinotHelixResourceManager.getTableStat(tableNameWithType);
+    if (initial == null) {
       return false;
     }
-    try {
-      // Add the new topic to the table config.
-      TableConfig currentTableConfig = _pinotHelixResourceManager.getTableConfig(tableNameWithType);
-      if (getOrAddBackfillTopic(newTopicStreamConfig, currentTableConfig)) {
-        _pinotHelixResourceManager.setExistingTableConfig(currentTableConfig);
+    long creationId = initial.getCzxid();
+    Map<String, String> topic = triggerDataReplicationAndGetTopicInfo(tableNameWithType, streamConfig, topicName,
+        partitionId, fromOffset, toOffset);
+    if (topic == null) {
+      return false;
+    }
+    // Replication has already started. Rebuild only the registration from each fresh, unresolved config.
+    for (int attempt = 0; attempt < MAX_REGISTRATION_ATTEMPTS; attempt++) {
+      // OFFLINE creation advances the shared generation without replacing this REALTIME table.
+      int generation = _pinotHelixResourceManager.getConfigMigrationGeneration(schemaName);
+      Pair<TableConfig, Integer> stored =
+          _pinotHelixResourceManager.getTableConfigWithVersion(tableNameWithType, false, false);
+      Stat current = _pinotHelixResourceManager.getTableStat(tableNameWithType);
+      if (stored == null || current == null || current.getCzxid() != creationId) {
+        return false;
       }
-    } catch (IOException e) {
-      LOGGER.error("Cannot add backfill topic to the table config", e);
-      return false;
-    } catch (TableConfigBackwardIncompatibleException e) {
-      LOGGER.error("Cannot change backfill job to the table config", e);
-      return false;
+      if (current.getVersion() != stored.getRight()) {
+        continue;
+      }
+      if (!getOrAddBackfillTopic(topic, stored.getLeft())) {
+        return true;
+      }
+      try {
+        _pinotHelixResourceManager.updateTableConfigAtVersion(stored.getLeft(), false, stored.getRight(), generation);
+        return true;
+      } catch (ConcurrentModificationException e) {
+        // A concurrent migration or edit won. Retry with a fresh generation and the same creation id.
+      } catch (IOException | TableConfigBackwardIncompatibleException e) {
+        LOGGER.error("Cannot register backfill topic for {} ({})", tableNameWithType, e.getClass().getSimpleName());
+        return false;
+      }
     }
-    return true;
+    LOGGER.warn("Backfill topic registration for {} failed after {} conflicts", tableNameWithType,
+        MAX_REGISTRATION_ATTEMPTS);
+    return false;
   }
 
   /// Override this method to trigger Kafka Ecosystem APIs and replicate skipped offsets to the new topic.
@@ -134,12 +161,14 @@ public abstract class RealtimeOffsetAutoResetKafkaHandler implements RealtimeOff
   /// @param tableConfig the table config to update
   /// @return true if the topic is newly added, false if the topic is already added and resumed
   private boolean getOrAddBackfillTopic(Map<String, String> streamConfig, TableConfig tableConfig) {
-    List<Map<String, String>> streamConfigs = IngestionConfigUtils.getStreamConfigMaps(tableConfig);
+    // Match the stream index used by ingestion, but never persist resolved values or decorator changes.
+    TableConfig effective = TableConfigDecoratorRegistry.applyDecorator(
+        ConfigUtils.applyConfigWithEnvVariablesAndSystemProperties(tableConfig));
     String topicNameKey = StreamConfigProperties.constructStreamProperty(
         STREAM_TYPE, StreamConfigProperties.STREAM_TOPIC_NAME);
     String topicName = streamConfig.get(topicNameKey);
     Preconditions.checkNotNull(topicName);
-    updateTopicIndexMap(streamConfigs);
+    updateTopicIndexMap(IngestionConfigUtils.getStreamConfigMaps(effective));
     if (_topicNameToIndexMap.containsKey(topicName)) {
       if (_llcRealtimeSegmentManager.isTopicConsumptionPaused(
           tableConfig.getTableName(), _topicNameToIndexMap.get(topicName))) {
@@ -149,15 +178,13 @@ public abstract class RealtimeOffsetAutoResetKafkaHandler implements RealtimeOff
       }
       return false;
     }
-    streamConfig.put(StreamConfigProperties.BACKFILL_TOPIC, String.valueOf(true));
-    IngestionConfigUtils.getStreamConfigMaps(tableConfig).add(streamConfig);
+    Map<String, String> backfill = new HashMap<>(streamConfig);
+    backfill.put(StreamConfigProperties.BACKFILL_TOPIC, String.valueOf(true));
+    IngestionConfigUtils.getStreamConfigMaps(tableConfig).add(backfill);
     return true;
   }
 
   private void updateTopicIndexMap(List<Map<String, String>> streamConfigs) {
-    if (streamConfigs.size() == _topicNameToIndexMap.size()) {
-      return;
-    }
     _topicNameToIndexMap.clear();
     for (int i = 0; i < streamConfigs.size(); i++) {
       String topicName = streamConfigs.get(i).get(

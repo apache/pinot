@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Set;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
+import org.apache.commons.lang3.tuple.ImmutablePair;
 import org.apache.helix.task.TaskState;
 import org.apache.pinot.common.exception.SchemaAlreadyExistsException;
 import org.apache.pinot.common.metadata.ZKMetadataProvider;
@@ -65,6 +66,8 @@ import org.testng.annotations.Test;
 import static org.apache.pinot.spi.utils.CommonConstants.DATABASE;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -129,7 +132,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(false);
     when(resource._pinotHelixResourceManager.getSchema(MATERIALIZED_VIEW_RAW)).thenReturn(null);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       Response response = resource.executeDdl(
           new DdlExecutionRequest(buildCreateMaterializedViewSql(true)), false, mockHeaders(),
           mockRequest());
@@ -149,7 +153,7 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
 
       verify(resource._pinotHelixResourceManager).addSchema(any(Schema.class), eq(false), eq(false));
       ArgumentCaptor<TableConfig> tableCaptor = ArgumentCaptor.forClass(TableConfig.class);
-      verify(resource._pinotHelixResourceManager).addTable(tableCaptor.capture());
+      verify(resource._pinotHelixResourceManager).addTable(tableCaptor.capture(), eq(List.of()), eq(0), eq(0));
 
       TableTaskConfig taskConfig = tableCaptor.getValue().getTaskConfig();
       assertTrue(taskConfig.getConfigsForTaskType(MaterializedViewTask.TASK_TYPE)
@@ -177,7 +181,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
 
       assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
       verify(resource._pinotHelixResourceManager, never()).addSchema(any(), anyBoolean(), anyBoolean());
-      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class), anyList(), anyInt(),
+          anyInt());
     }
   }
 
@@ -214,7 +219,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       ControllerApplicationException exception = expectThrows(ControllerApplicationException.class,
           () -> resource.executeDdl(request, false, headers, mockRequest()));
       assertEquals(exception.getResponse().getStatus(), Response.Status.FORBIDDEN.getStatusCode());
-      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class), anyList(), anyInt(),
+          anyInt());
     }
   }
 
@@ -342,14 +348,15 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(false);
     when(resource._pinotHelixResourceManager.getSchema(MATERIALIZED_VIEW_RAW)).thenReturn(null);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       Response response = resource.executeDdl(
           new DdlExecutionRequest(buildCreateMaterializedViewSql(false)), false, mockHeaders(),
           mockRequest());
 
       assertEquals(response.getStatus(), Response.Status.CREATED.getStatusCode());
       ArgumentCaptor<TableConfig> tableCaptor = ArgumentCaptor.forClass(TableConfig.class);
-      verify(resource._pinotHelixResourceManager).addTable(tableCaptor.capture());
+      verify(resource._pinotHelixResourceManager).addTable(tableCaptor.capture(), eq(List.of()), eq(0), eq(0));
 
       assertFalse(tableCaptor.getValue().getTaskConfig()
               .getConfigsForTaskType(MaterializedViewTask.TASK_TYPE)
@@ -369,7 +376,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(false);
     when(resource._pinotHelixResourceManager.getSchema(MATERIALIZED_VIEW_RAW)).thenReturn(null);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       Response response = resource.executeDdl(
           new DdlExecutionRequest(buildCreateMaterializedViewSql(true)), true, mockHeaders(),
           mockRequest());
@@ -380,7 +388,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       assertTrue(body.get("dryRun").asBoolean(),
           "Response must echo dryRun=true so the caller can distinguish from a live CREATE.");
       verify(resource._pinotHelixResourceManager, never()).addSchema(any(), any(Boolean.class), any(Boolean.class));
-      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class), anyList(), anyInt(),
+          anyInt());
     }
   }
 
@@ -396,7 +405,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     PinotDdlRestletResource resource = newResource();
     seedStoredMaterializedView(resource);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       Response response = resource.executeDdl(
           new DdlExecutionRequest(
               "CREATE MATERIALIZED VIEW IF NOT EXISTS " + commonMaterializedViewBody(true)),
@@ -407,7 +417,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       JsonNode body = readBody(response);
       assertTrue(body.get("message").asText().toLowerCase().contains("already exists"),
           "Message must communicate idempotent no-op; got " + body.get("message"));
-      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class), anyList(), anyInt(),
+          anyInt());
     }
   }
 
@@ -451,7 +462,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
         .getConfigsForTaskType(MaterializedViewTask.TASK_TYPE)
         .get(PinotTaskManager.SCHEDULE_KEY);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       String driftedBody = "CREATE MATERIALIZED VIEW IF NOT EXISTS " + MATERIALIZED_VIEW_RAW + " ("
           + "  ts TIMESTAMP DATETIME FORMAT '1:MILLISECONDS:TIMESTAMP' GRANULARITY '1:MILLISECONDS',"
           + "  city STRING DIMENSION,"
@@ -525,7 +537,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     PinotDdlRestletResource resource = newResource();
     seedStoredMaterializedView(resource);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
           () -> resource.executeDdl(new DdlExecutionRequest(buildCreateMaterializedViewSql(true)),
               false, mockHeaders(), mockRequest()));
@@ -552,7 +565,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
         .thenReturn(plainTable);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
           () -> resource.executeDdl(
               new DdlExecutionRequest(
@@ -566,7 +580,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       assertTrue(e.getMessage().contains("pick a different name")
               && e.getMessage().contains("drop the existing table"),
           "Error must surface both actionable resolutions; got: " + e.getMessage());
-      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class), anyList(), anyInt(),
+          anyInt());
     }
   }
 
@@ -584,7 +599,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.getOfflineTableConfig(MATERIALIZED_VIEW_RAW, false, false))
         .thenReturn(plainTable);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
           () -> resource.executeDdl(new DdlExecutionRequest(buildCreateMaterializedViewSql(true)),
               false, mockHeaders(), mockRequest()));
@@ -592,7 +608,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       assertEquals(e.getResponse().getStatus(), Response.Status.BAD_REQUEST.getStatusCode(),
           "Plain-table collision is a type mismatch (400), not a same-kind duplicate (409).");
       assertTrue(e.getMessage().contains("plain OFFLINE table"), e.getMessage());
-      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class), anyList(), anyInt(),
+          anyInt());
     }
   }
 
@@ -610,7 +627,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
         .thenReturn(null);
     when(resource._pinotHelixResourceManager.hasTable(realtimeNameWithType)).thenReturn(true);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
           () -> resource.executeDdl(new DdlExecutionRequest(buildCreateMaterializedViewSql(true)),
               false, mockHeaders(), mockRequest()));
@@ -621,7 +639,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       assertTrue(e.getMessage().contains("pick a different name")
               && e.getMessage().contains("drop the existing REALTIME table"),
           "Error must surface both actionable resolutions; got: " + e.getMessage());
-      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class));
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class), anyList(), anyInt(),
+          anyInt());
     }
   }
 
@@ -636,7 +655,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     Schema storedSchema = buildExpectedMaterializedViewSchema();
     when(resource._pinotHelixResourceManager.getSchema(MATERIALIZED_VIEW_RAW)).thenReturn(storedSchema);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       Response response = resource.executeDdl(
           new DdlExecutionRequest(buildCreateMaterializedViewSql(true)), false, mockHeaders(),
           mockRequest());
@@ -644,7 +664,28 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       assertEquals(response.getStatus(), Response.Status.CREATED.getStatusCode());
       verify(resource._pinotHelixResourceManager, never())
           .addSchema(any(Schema.class), any(Boolean.class), any(Boolean.class));
-      verify(resource._pinotHelixResourceManager).addTable(any(TableConfig.class));
+      verify(resource._pinotHelixResourceManager).addTable(any(TableConfig.class), anyList(), anyInt(), anyInt());
+    }
+  }
+
+  // Intentionally exercises a legacy schema transform that migration moves into existing table configs.
+  @SuppressWarnings("deprecation")
+  @Test
+  public void createRejectsSchemaMigrationAfterValidation()
+      throws Exception {
+    PinotDdlRestletResource resource = newResource();
+    Schema validatedSchema = buildExpectedMaterializedViewSchema();
+    validatedSchema.getFieldSpecFor("city").setTransformFunction("lower(raw_city)");
+    when(resource._pinotHelixResourceManager.getSchema(MATERIALIZED_VIEW_RAW)).thenReturn(validatedSchema);
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
+      // The current schema has had its transform cleared after validation used the legacy definition.
+      ControllerApplicationException failure = expectThrows(ControllerApplicationException.class,
+          () -> resource.executeDdl(new DdlExecutionRequest(buildCreateMaterializedViewSql(true)), false,
+              mockHeaders(), mockRequest()));
+      assertEquals(failure.getResponse().getStatus(), Response.Status.CONFLICT.getStatusCode());
+      verify(resource._pinotHelixResourceManager, never()).addTable(any(TableConfig.class), anyList(), anyInt(),
+          anyInt());
     }
   }
 
@@ -661,7 +702,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.getSchema(MATERIALIZED_VIEW_RAW))
         .thenReturn(mismatchedSchema);
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
           () -> resource.executeDdl(new DdlExecutionRequest(buildCreateMaterializedViewSql(true)),
               false, mockHeaders(), mockRequest()));
@@ -691,9 +733,10 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(false);
     when(resource._pinotHelixResourceManager.getSchema(MATERIALIZED_VIEW_RAW)).thenReturn(null);
     Mockito.doThrow(new TableAlreadyExistsException("race"))
-        .when(resource._pinotHelixResourceManager).addTable(any(TableConfig.class));
+        .when(resource._pinotHelixResourceManager).addTable(any(TableConfig.class), anyList(), anyInt(), anyInt());
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
           () -> resource.executeDdl(
               new DdlExecutionRequest(
@@ -714,9 +757,10 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     when(resource._pinotHelixResourceManager.hasTable(MATERIALIZED_VIEW_WITH_TYPE)).thenReturn(false);
     when(resource._pinotHelixResourceManager.getSchema(MATERIALIZED_VIEW_RAW)).thenReturn(null);
     Mockito.doThrow(new TableAlreadyExistsException("race"))
-        .when(resource._pinotHelixResourceManager).addTable(any(TableConfig.class));
+        .when(resource._pinotHelixResourceManager).addTable(any(TableConfig.class), anyList(), anyInt(), anyInt());
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       ControllerApplicationException e = expectThrows(ControllerApplicationException.class,
           () -> resource.executeDdl(new DdlExecutionRequest(buildCreateMaterializedViewSql(true)),
               false, mockHeaders(), mockRequest()));
@@ -741,7 +785,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
     Mockito.doThrow(new SchemaAlreadyExistsException("racing"))
         .when(resource._pinotHelixResourceManager).addSchema(any(Schema.class), eq(false), eq(false));
 
-    try (QuietValidationMocks ignored = new QuietValidationMocks()) {
+    try (QuietValidationMocks ignored = new QuietValidationMocks();
+        MockedStatic<ZKMetadataProvider> metadata = stubCurrentMaterializedViewSchema()) {
       Response response = resource.executeDdl(
           new DdlExecutionRequest(buildCreateMaterializedViewSql(true)), false, mockHeaders(),
           mockRequest());
@@ -751,7 +796,8 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       // Both addSchema (which threw) and the recovery's addTable must have been attempted.
       verify(resource._pinotHelixResourceManager, times(1))
           .addSchema(any(Schema.class), eq(false), eq(false));
-      verify(resource._pinotHelixResourceManager, times(1)).addTable(any(TableConfig.class));
+      verify(resource._pinotHelixResourceManager, times(1)).addTable(any(TableConfig.class), anyList(), anyInt(),
+          anyInt());
     }
   }
 
@@ -1333,6 +1379,13 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
         .thenReturn(Map.of());
   }
 
+  private static MockedStatic<ZKMetadataProvider> stubCurrentMaterializedViewSchema() {
+    MockedStatic<ZKMetadataProvider> metadata = Mockito.mockStatic(ZKMetadataProvider.class);
+    metadata.when(() -> ZKMetadataProvider.getSchemaWithVersion(null, MATERIALIZED_VIEW_RAW))
+        .thenReturn(ImmutablePair.of(buildExpectedMaterializedViewSchema(), 0));
+    return metadata;
+  }
+
   /// Returns an open [MockedStatic] that stubs
   /// [ZKMetadataProvider#getAllLogicalTableConfigs] to an empty list. `assertNoLogicalTable\
   /// References` calls into ZKMetadataProvider directly with the property store from
@@ -1402,6 +1455,7 @@ public class PinotDdlRestletResourceMaterializedViewUnitTest {
       MockedStatic<org.apache.pinot.controller.tuner.TableConfigTunerUtils> tuner = null;
       try {
         validation = Mockito.mockStatic(TableConfigValidationUtils.class);
+        validation.when(() -> TableConfigValidationUtils.getValidatedSchemaVersion(any(), any())).thenCallRealMethod();
         validation.when(() -> TableConfigValidationUtils.validateTableConfig(
             any(), any(), any(), any(), any(), any())).then(invocation -> null);
 
