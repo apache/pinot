@@ -169,6 +169,18 @@ public class HashJoinOperator extends BaseJoinOperator {
   }
 
   @Override
+  protected MseBlock buildJoinedDataBlock() {
+    assert _rightTable != null : "Right table should not be null when building joined data block";
+    if (_rightTable.size() == 0 && (_joinType == JoinRelType.INNER || _joinType == JoinRelType.SEMI)) {
+      LOGGER.debug("Terminating left input early because right table is empty for {} join", _joinType);
+      earlyTerminateLeftInput();
+      assert _eos != null : "EOS block should not be null after early terminating left input";
+      return _eos;
+    }
+    return super.buildJoinedDataBlock();
+  }
+
+  @Override
   protected List<Object[]> buildJoinedRows(MseBlock.Data leftBlock) {
     assert _rightTable != null : "Right table should not be null when building joined rows";
     switch (_joinType) {
