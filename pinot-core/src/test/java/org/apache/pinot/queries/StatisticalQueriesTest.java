@@ -61,6 +61,7 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 
@@ -430,6 +431,22 @@ public class StatisticalQueriesTest extends BaseQueriesTest {
     // Inter Segment with 4 distinct segments
     brokerResponse = getBrokerResponse(query);
     checkGroupByResultsForCovariance(brokerResponse, _expectedFinalResultVer2);
+  }
+
+  /// Adding a constant to a column does not change its covariance, and the covariance of a column with itself is its
+  /// variance.
+  @Test
+  public void testCovarianceOfLargeValues() {
+    String select = "SELECT COVAR_POP(intColumnX + 1700000000000, intColumnX + 1700000000000), VAR_POP(intColumnX), "
+        + "COVAR_SAMP(intColumnX + 1700000000000, intColumnX + 1700000000000), VAR_SAMP(intColumnX) FROM testTable";
+    for (String query : new String[]{select, select + " GROUP BY groupByColumn ORDER BY groupByColumn"}) {
+      List<Object[]> rows = getBrokerResponse(query).getResultTable().getRows();
+      assertFalse(rows.isEmpty());
+      for (Object[] row : rows) {
+        assertTrue(Precision.equalsWithRelativeTolerance((double) row[0], (double) row[1], RELATIVE_EPSILON));
+        assertTrue(Precision.equalsWithRelativeTolerance((double) row[2], (double) row[3], RELATIVE_EPSILON));
+      }
+    }
   }
 
   @Test

@@ -37,15 +37,15 @@ import org.apache.pinot.segment.spi.AggregationFunctionType;
 
 
 /// Aggregation function which returns the population covariance of 2 expressions.
-/// COVAR_POP(exp1, exp2) = mean(exp1 \* exp2) - mean(exp1) \* mean(exp2)
-/// COVAR_SAMP(exp1, exp2) = (sum(exp1 \* exp2) - sum(exp1) \* sum(exp2)) / (count - 1)
+/// COVAR_POP(exp1, exp2) = sum((exp1 - mean(exp1)) \* (exp2 - mean(exp2))) / count
+/// COVAR_SAMP(exp1, exp2) = sum((exp1 - mean(exp1)) \* (exp2 - mean(exp2))) / (count - 1)
 ///
 /// Population covariance between two random variables X and Y is defined as either
 /// covarPop(X,Y) = E\[(X - E\[X\]) \* (Y - E\[Y\])\] or
 /// covarPop(X,Y) = E\[X\*Y\] - E\[X\] \* E\[Y\],
 /// here E\[X\] represents mean of X
 /// @see <a href="https://en.wikipedia.org/wiki/Covariance">Covariance</a>
-/// The calculations here are based on the second definition shown above.
+/// The calculations here are based on the first definition shown above, see [CovarianceTuple] for the reason.
 /// Sample covariance = covarPop(X, Y) \* besselCorrection
 /// @see <a href="https://en.wikipedia.org/wiki/Bessel%27s_correction">Bessel's correction</a>
 public class CovarianceAggregationFunction extends BaseAggregationFunction<CovarianceTuple, Double> {
@@ -101,45 +101,35 @@ public class CovarianceAggregationFunction extends BaseAggregationFunction<Covar
     double[] values1 = StatisticalAggregationFunctionUtils.getValSet(blockValSetMap, _expression1);
     double[] values2 = StatisticalAggregationFunctionUtils.getValSet(blockValSetMap, _expression2);
 
-    CovarianceTuple tuple = new CovarianceTuple(0.0, 0.0, 0.0, 0L);
+    CovarianceTuple tuple = new CovarianceTuple();
     forEachNotNull(length, blockValSetMap.get(_expression1), blockValSetMap.get(_expression2), (from, to) -> {
-      double sumX = 0.0;
-      double sumY = 0.0;
-      double sumXY = 0.0;
+      // Add up each range on its own, as older versions do, so that an older broker gets the same sums
+      CovarianceTuple rangeTuple = new CovarianceTuple();
       for (int i = from; i < to; i++) {
-        sumX += values1[i];
-        sumY += values2[i];
-        sumXY += values1[i] * values2[i];
+        rangeTuple.apply(values1[i], values2[i]);
       }
-      tuple.apply(sumX, sumY, sumXY, to - from);
+      tuple.apply(rangeTuple);
     });
 
     // Leaving the holder untouched is how "nothing was aggregated" reaches extractFinalResult
     if (_nullHandlingEnabled && tuple.getCount() == 0L) {
       return;
     }
-    setAggregationResult(aggregationResultHolder, tuple.getSumX(), tuple.getSumY(), tuple.getSumXY(),
-        tuple.getCount());
-  }
-
-  protected void setAggregationResult(AggregationResultHolder aggregationResultHolder, double sumX, double sumY,
-      double sumXY, long count) {
     CovarianceTuple covarianceTuple = aggregationResultHolder.getResult();
     if (covarianceTuple == null) {
-      aggregationResultHolder.setValue(new CovarianceTuple(sumX, sumY, sumXY, count));
+      aggregationResultHolder.setValue(tuple);
     } else {
-      covarianceTuple.apply(sumX, sumY, sumXY, count);
+      covarianceTuple.apply(tuple);
     }
   }
 
-  protected void setGroupByResult(int groupKey, GroupByResultHolder groupByResultHolder, double sumX, double sumY,
-      double sumXY, long count) {
+  protected void setGroupByResult(int groupKey, GroupByResultHolder groupByResultHolder, double x, double y) {
     CovarianceTuple covarianceTuple = groupByResultHolder.getResult(groupKey);
     if (covarianceTuple == null) {
-      groupByResultHolder.setValueForKey(groupKey, new CovarianceTuple(sumX, sumY, sumXY, count));
-    } else {
-      covarianceTuple.apply(sumX, sumY, sumXY, count);
+      covarianceTuple = new CovarianceTuple();
+      groupByResultHolder.setValueForKey(groupKey, covarianceTuple);
     }
+    covarianceTuple.apply(x, y);
   }
 
   @Override
@@ -149,7 +139,7 @@ public class CovarianceAggregationFunction extends BaseAggregationFunction<Covar
     double[] values2 = StatisticalAggregationFunctionUtils.getValSet(blockValSetMap, _expression2);
     forEachNotNull(length, blockValSetMap.get(_expression1), blockValSetMap.get(_expression2), (from, to) -> {
       for (int i = from; i < to; i++) {
-        setGroupByResult(groupKeyArray[i], groupByResultHolder, values1[i], values2[i], values1[i] * values2[i], 1L);
+        setGroupByResult(groupKeyArray[i], groupByResultHolder, values1[i], values2[i]);
       }
     });
   }
@@ -162,7 +152,7 @@ public class CovarianceAggregationFunction extends BaseAggregationFunction<Covar
     forEachNotNull(length, blockValSetMap.get(_expression1), blockValSetMap.get(_expression2), (from, to) -> {
       for (int i = from; i < to; i++) {
         for (int groupKey : groupKeysArray[i]) {
-          setGroupByResult(groupKey, groupByResultHolder, values1[i], values2[i], values1[i] * values2[i], 1L);
+          setGroupByResult(groupKey, groupByResultHolder, values1[i], values2[i]);
         }
       }
     });
@@ -216,18 +206,14 @@ public class CovarianceAggregationFunction extends BaseAggregationFunction<Covar
     if (count == 0L) {
       return _nullHandlingEnabled ? null : DEFAULT_FINAL_RESULT;
     } else {
-      double sumX = covarianceTuple.getSumX();
-      double sumY = covarianceTuple.getSumY();
-      double sumXY = covarianceTuple.getSumXY();
       if (_isSample) {
         // A sample covariance divides by count - 1, so a single contributing row leaves it undefined
         if (count - 1 == 0L) {
           return _nullHandlingEnabled ? null : DEFAULT_FINAL_RESULT;
         }
-        // sample cov = population cov * (count / (count - 1))
-        return (sumXY / (count - 1)) - (sumX * sumY) / (count * (count - 1));
+        return covarianceTuple.getSampleCovariance();
       }
-      return (sumXY / count) - (sumX * sumY) / (count * count);
+      return covarianceTuple.getPopulationCovariance();
     }
   }
 
