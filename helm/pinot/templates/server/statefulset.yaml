@@ -121,7 +121,7 @@ spec:
           successThreshold: {{ .Values.server.probes.startup.successThreshold | default .Values.probes.successThreshold }}
           timeoutSeconds: {{ .Values.server.probes.startup.timeoutSeconds | default .Values.probes.timeoutSeconds }}
           httpGet:
-            path: {{ .Values.server.probes.liveness.endpoint | default .Values.server.probes.endpoint }}
+            path: {{ .Values.server.probes.startup.endpoint | default .Values.server.probes.liveness.endpoint | default .Values.server.probes.endpoint }}
             port: {{ .Values.server.service.adminPort }}
         {{- end }}
         volumeMounts:

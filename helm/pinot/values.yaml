@@ -129,6 +129,7 @@ controller:
       periodSeconds: 10
 
     startup:
+      # endpoint: when unset, the startup probe uses probes.endpoint.
       initialDelaySeconds: 60
       failureThreshold: 10
       timeoutSeconds: 10
@@ -289,6 +290,7 @@ broker:
       periodSeconds: 10
 
     startup:
+      # endpoint: when unset, the startup probe uses probes.endpoint.
       initialDelaySeconds: 60
       failureThreshold: 10
       timeoutSeconds: 10
@@ -427,7 +429,7 @@ server:
       periodSeconds: 10
 
     startup:
-      endpoint: "/health/liveness"
+      # endpoint: when unset, the startup probe uses liveness.endpoint, then probes.endpoint.
       initialDelaySeconds: 60
       failureThreshold: 10
       timeoutSeconds: 10
@@ -559,6 +561,7 @@ minion:
       periodSeconds: 10
 
     startup:
+      # endpoint: when unset, the startup probe uses probes.endpoint.
       initialDelaySeconds: 60
       failureThreshold: 10
       timeoutSeconds: 10
@@ -681,6 +684,7 @@ minionStateless:
       periodSeconds: 10
 
     startup:
+      # endpoint: when unset, the startup probe uses probes.endpoint.
       initialDelaySeconds: 60
       failureThreshold: 10
       timeoutSeconds: 10
