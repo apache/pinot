@@ -18,19 +18,24 @@
  */
 package org.apache.pinot.segment.local.segment.creator.impl.stats;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.annotations.VisibleForTesting;
 import com.yscope.clp.compressorfrontend.BuiltInVariableHandlingRuleVersions;
 import com.yscope.clp.compressorfrontend.EncodedMessage;
 import com.yscope.clp.compressorfrontend.MessageEncoder;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.pinot.segment.spi.creator.StatsCollectorConfig;
 import org.apache.pinot.segment.spi.partition.PartitionFunction;
 import org.apache.pinot.spi.config.table.FieldConfig;
+import org.apache.pinot.spi.config.table.FieldConfig.CompressionCodec;
 import org.apache.pinot.spi.data.FieldSpec;
+import org.apache.pinot.spi.utils.JsonUtils;
 import org.apache.pinot.spi.utils.Utf8Utils;
 
 
@@ -47,7 +52,7 @@ public class StringColumnPreIndexStatsCollector extends AbstractColumnStatistics
 
   public StringColumnPreIndexStatsCollector(String column, StatsCollectorConfig statsCollectorConfig) {
     super(column, statsCollectorConfig);
-    if (_fieldConfig != null && _fieldConfig.getCompressionCodec() == FieldConfig.CompressionCodec.CLP) {
+    if (getCompressionCodec(_fieldConfig) == CompressionCodec.CLP) {
       _clpStatsCollector = new CLPStatsCollector();
     }
   }
@@ -55,8 +60,32 @@ public class StringColumnPreIndexStatsCollector extends AbstractColumnStatistics
   public StringColumnPreIndexStatsCollector(FieldSpec fieldSpec, @Nullable FieldConfig fieldConfig,
       @Nullable PartitionFunction partitionFunction) {
     super(fieldSpec, fieldConfig, partitionFunction);
-    if (_fieldConfig != null && _fieldConfig.getCompressionCodec() == FieldConfig.CompressionCodec.CLP) {
+    if (getCompressionCodec(_fieldConfig) == CompressionCodec.CLP) {
       _clpStatsCollector = new CLPStatsCollector();
+    }
+  }
+
+  // Legacy codec access is required when reading configs that have not been migrated.
+  @Nullable
+  @SuppressWarnings("removal")
+  private static CompressionCodec getCompressionCodec(@Nullable FieldConfig fieldConfig) {
+    if (fieldConfig == null) {
+      return null;
+    }
+    Map<String, String> properties = fieldConfig.getProperties();
+    if (properties != null && Boolean.parseBoolean(properties.get(FieldConfig.FORWARD_INDEX_DISABLED))) {
+      // The legacy disable flag takes precedence over settings in the forward block.
+      return fieldConfig.getCompressionCodec();
+    }
+    JsonNode forward = fieldConfig.getIndexes().get("forward");
+    JsonNode codec = forward != null ? forward.get("compressionCodec") : null;
+    if (codec == null || codec.isNull()) {
+      return fieldConfig.getCompressionCodec();
+    }
+    try {
+      return JsonUtils.jsonNodeToObject(codec, CompressionCodec.class);
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
     }
   }
 

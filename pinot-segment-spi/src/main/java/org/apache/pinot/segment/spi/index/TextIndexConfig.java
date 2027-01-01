@@ -247,6 +247,7 @@ public class TextIndexConfig extends IndexConfig {
     return CsvParser.parse(value.toString(), escapeComma, trim);
   }
 
+  @JsonProperty("rawValue")
   @Nullable
   public Object getRawValueForTextIndex() {
     return _rawValueForTextIndex;
@@ -255,6 +256,7 @@ public class TextIndexConfig extends IndexConfig {
   /// Whether Lucene query result cache should be enabled.
   ///
   /// While it helps a lot with performance for repeated queries, on the downside it causes heap issues.
+  @JsonProperty("queryCache")
   public boolean isEnableQueryCache() {
     return _enableQueryCache;
   }

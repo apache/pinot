@@ -1107,7 +1107,8 @@ public class PinotTableRestletResource {
         throw new SchemaNotFoundException("Failed to find schema for table: " + tableNameWithType);
       }
       TableConfigUtils.validateUnresolved(tableConfig, schema, skipTypes,
-          getUnresolvedTableConfig(_pinotHelixResourceManager, tableNameWithType));
+          getUnresolvedTableConfig(_pinotHelixResourceManager, tableNameWithType),
+          _controllerConf.isAutoMigrateLegacyFieldConfigsEnabled());
       TaskConfigUtils.validateTaskConfigs(tableConfig, schema, _pinotTaskManager, skipTypes);
       TableConfigValidatorRegistry.validate(tableConfig, schema);
       ObjectNode tableConfigValidateStr = JsonUtils.newObjectNode();
