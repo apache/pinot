@@ -956,7 +956,8 @@ public class StringFunctions {
   /// Returns the substring before (positive count) or after (negative count) the Nth delimiter occurrence.
   ///
   /// MySQL-compatible semantics: `substringIndex("a.b.c.d", ".", 2)` returns `"a.b"`.
-  /// Negative count counts from the right: `substringIndex("a.b.c.d", ".", -2)` returns `"c.d"`.
+  /// Delimiters are matched from left to right without overlap. Negative counts select from the right:
+  /// `substringIndex("a.b.c.d", ".", -2)` returns `"c.d"`.
   ///
   /// @param input the input string
   /// @param delimiter the delimiter to search for
@@ -967,13 +968,24 @@ public class StringFunctions {
     if (count == 0 || delimiter.isEmpty()) {
       return "";
     }
-    if (count > 0) {
-      int idx = StringUtils.ordinalIndexOf(input, delimiter, count);
-      return idx == -1 ? input : input.substring(0, idx);
-    } else {
+    if (count < 0 && delimiter.length() == 1) {
       int idx = StringUtils.lastOrdinalIndexOf(input, delimiter, -count);
-      return idx == -1 ? input : input.substring(idx + delimiter.length());
+      return idx == -1 ? input : input.substring(idx + 1);
     }
+    // A reverse search can split "a:::b" at a different "::" than a forward search.
+    int occurrence = count > 0 ? count : StringUtils.countMatches(input, delimiter) + count + 1;
+    if (occurrence <= 0) {
+      return input;
+    }
+    int offset = 0;
+    for (int i = 0; i < occurrence; i++) {
+      int index = input.indexOf(delimiter, offset);
+      if (index < 0) {
+        return input;
+      }
+      offset = index + delimiter.length();
+    }
+    return count > 0 ? input.substring(0, offset - delimiter.length()) : input.substring(offset);
   }
 
   /// Returns the first line of the input string (up to the first line terminator).

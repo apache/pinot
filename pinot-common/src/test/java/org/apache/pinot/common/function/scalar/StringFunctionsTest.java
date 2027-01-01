@@ -510,6 +510,18 @@ public class StringFunctionsTest {
     assertEquals(StringFunctions.substringIndex("a::b::c", "::", -1), "c");
   }
 
+  @Test
+  public void testSubstringIndexOverlappingDelimiters() {
+    // One complete delimiter separates "a" from ":b".
+    assertEquals(StringFunctions.substringIndex("a:::b", "::", 2), "a:::b");
+    assertEquals(StringFunctions.substringIndex("a:::b", "::", -2), "a:::b");
+    assertEquals(StringFunctions.substringIndex("a:::b", "::", -1), ":b");
+    assertEquals(StringFunctions.substringIndex("a::::b", "::", 2), "a::");
+    assertEquals(StringFunctions.substringIndex("a::::b", "::", -2), "::b");
+    assertEquals(StringFunctions.substringIndex("ababa", "aba", -1), "ba");
+    assertEquals(StringFunctions.substringIndex("ababa", "aba", Integer.MIN_VALUE), "ababa");
+  }
+
   // ==================== Tests for firstLine ====================
 
   @Test
