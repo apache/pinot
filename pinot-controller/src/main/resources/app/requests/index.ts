@@ -212,8 +212,8 @@ export const getJobDetail = (tableName: string, taskType: string): Promise<Axios
 export const getMinionMeta = (tableName: string, taskType: string): Promise<AxiosResponse<OperationResponse>> =>
   baseApi.get(`/tasks/${taskType}/${tableName}/metadata`, { headers: { ...headers, Accept: 'application/json' } });
 
-export const getTasks = (tableName: string, taskType: string): Promise<AxiosResponse<OperationResponse>> =>
-  baseApi.get(`/tasks/${taskType}/${tableName}/state`, { headers: { ...headers, Accept: 'application/json' } });
+export const getTasks = (tableName: string, taskType: string): Promise<AxiosResponse<Record<string, string>>> =>
+  baseApiWithErrors.get(`/tasks/${taskType}/${tableName}/state`, { headers: { ...headers, Accept: 'application/json' } });
 
 export const getTaskRuntimeConfig = (taskName: string): Promise<AxiosResponse<TaskRuntimeConfig>> =>
   baseApi.get(`/tasks/task/${taskName}/runtime/config`, { headers: { ...headers, Accept: 'application/json' }});
