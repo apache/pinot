@@ -739,7 +739,7 @@ public class BaseSingleStageBrokerRequestHandlerTest {
       for (int request = 1; request <= 2; request++) {
         assertSingleException(handleRequest(handler, sql, null), QueryErrorCode.QUERY_VALIDATION,
             "Second argument of GROOVY must be a string literal");
-        parser.verify(() -> CalciteSqlParser.compileToPinotQuery(innerSql), times(request));
+        parser.verify(() -> CalciteSqlParser.compileWithoutIntervals(innerSql), times(request));
       }
     }
   }
@@ -3552,6 +3552,11 @@ public class BaseSingleStageBrokerRequestHandlerTest {
     subquery.getFunctionCall().setOperands(List.of(column,
         RequestUtils.getLiteralExpression("SELECT ID_SET(col) FROM tbl")));
     Assert.assertTrue(BaseSingleStageBrokerRequestHandler.extractLookupTableNames(query).isEmpty());
+
+    subquery.getFunctionCall().setOperands(List.of(column,
+        RequestUtils.getLiteralExpression("SELECT IDSET(id) FROM events WHERE elapsedMs < INTERVAL '30' DAY")));
+    expectThrows(BadQueryRequestException.class,
+        () -> BaseSingleStageBrokerRequestHandler.extractLookupTableNames(query));
 
     subquery.getFunctionCall().setOperands(List.of(column, column));
     expectThrows(BadQueryRequestException.class,

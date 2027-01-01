@@ -21,6 +21,8 @@ package org.apache.pinot.sql.parsers;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -40,6 +42,7 @@ import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlDelete;
 import org.apache.calcite.sql.SqlExplain;
 import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlIntervalLiteral;
 import org.apache.calcite.sql.SqlJoin;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
@@ -56,6 +59,7 @@ import org.apache.calcite.sql.fun.SqlCase;
 import org.apache.calcite.sql.fun.SqlLikeOperator;
 import org.apache.calcite.sql.parser.SqlAbstractParserImpl;
 import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.util.SqlBasicVisitor;
 import org.apache.calcite.sql.validate.SqlConformanceEnum;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.pinot.common.function.scalar.arithmetic.NegateScalarFunction;
@@ -340,6 +344,30 @@ public class CalciteSqlParser {
   public static PinotQuery compileToPinotQuery(String sql)
       throws SqlCompilationException {
     return compileToPinotQuery(compileToSqlNodeAndOptions(sql));
+  }
+
+  /// Stored MV definitions and partitioned subqueries can also be compiled by an older node that drops the unit.
+  public static PinotQuery compileWithoutIntervals(String sql) {
+    SqlNodeAndOptions parsed = compileToSqlNodeAndOptions(sql);
+    parsed.getSqlNode().accept(new SqlBasicVisitor<Void>() {
+      @Override
+      public Void visit(SqlCall call) {
+        if (call.getKind() == SqlKind.INTERVAL) {
+          throw new SqlCompilationException("Use explicit milliseconds or TIMESTAMPADD instead of INTERVAL");
+        }
+        return super.visit(call);
+      }
+
+      @Override
+      public Void visit(SqlLiteral literal) {
+        if (literal instanceof SqlIntervalLiteral) {
+          throw new SqlCompilationException("INTERVAL is unsafe in SQL recompiled across versions. Use explicit "
+              + "milliseconds or TIMESTAMPADD instead");
+        }
+        return null;
+      }
+    });
+    return compileToPinotQuery(parsed);
   }
 
   /// Should only be used for testing query rewriters.
@@ -1332,6 +1360,21 @@ public class CalciteSqlParser {
         }
         caseOperands.add(elseExpression);
         return RequestUtils.getFunctionExpression("case", caseOperands);
+      case PLUS:
+      case MINUS:
+        Expression arithmetic = compileIntervalArithmetic((SqlBasicCall) node);
+        return arithmetic != null ? arithmetic : compileFunctionExpression((SqlBasicCall) node);
+      case TIMES:
+      case DIVIDE:
+        Long millis = fixedIntervalMillis(node);
+        return millis != null ? RequestUtils.getLiteralExpression(millis)
+            : compileFunctionExpression((SqlBasicCall) node);
+      case CAST:
+        // In standard SQL, INTERVAL '7' DAY casts to the number 7 and not to its milliseconds
+        if (isInterval(((SqlBasicCall) node).operand(0))) {
+          throw new SqlCompilationException("Unsupported cast of an interval: " + node);
+        }
+        return compileFunctionExpression((SqlBasicCall) node);
       default:
         if (node instanceof SqlDataTypeSpec) {
           // This is to handle expression like: CAST(col AS INT)
@@ -1433,6 +1476,135 @@ public class CalciteSqlParser {
       return RequestUtils.getFunctionExpression(FilterKind.NOT.name(), functionExpression);
     } else {
       return functionExpression;
+    }
+  }
+
+  /// Fold constant interval arithmetic before a decimal factor is lowered to DOUBLE.
+  @Nullable
+  private static Long fixedIntervalMillis(SqlNode node) {
+    if (!isInterval(node)) {
+      return null;
+    }
+    try {
+      BigDecimal value = constantValue(node);
+      return value == null ? null : value.longValueExact();
+    } catch (ArithmeticException e) {
+      throw new SqlCompilationException("Invalid interval scaling: " + node, e);
+    }
+  }
+
+  @Nullable
+  private static BigDecimal constantValue(SqlNode node) {
+    if (node instanceof SqlIntervalLiteral && !RequestUtils.isYearMonthInterval(node)) {
+      return BigDecimal.valueOf(RequestUtils.getIntervalValue((SqlIntervalLiteral) node));
+    }
+    if (node instanceof SqlNumericLiteral) {
+      return ((SqlNumericLiteral) node).bigDecimalValue();
+    }
+    if (!(node instanceof SqlCall)) {
+      return null;
+    }
+    SqlCall call = (SqlCall) node;
+    switch (call.getKind()) {
+      case PLUS_PREFIX:
+        return constantValue(call.operand(0));
+      case MINUS_PREFIX:
+        BigDecimal operand = constantValue(call.operand(0));
+        return operand == null ? null : operand.negate();
+      case PLUS:
+      case MINUS:
+      case TIMES:
+      case DIVIDE:
+        BigDecimal left = constantValue(call.operand(0));
+        BigDecimal right = constantValue(call.operand(1));
+        if (left == null || right == null) {
+          return null;
+        }
+        BigDecimal result = switch (call.getKind()) {
+          case PLUS -> left.add(right);
+          case MINUS -> left.subtract(right);
+          case TIMES -> left.multiply(right);
+          default -> isInterval(node) ? left.divide(right, 0, RoundingMode.DOWN) : left.divide(right);
+        };
+        // Calcite drops fractional milliseconds at each interval operation.
+        return isInterval(node) ? result.setScale(0, RoundingMode.DOWN) : result;
+      default:
+        return null;
+    }
+  }
+
+  /// Use TIMESTAMPADD for calendar units and for fixed durations that would otherwise wrap in LONG arithmetic.
+  @Nullable
+  private static Expression compileIntervalArithmetic(SqlBasicCall functionNode) {
+    if (functionNode.operandCount() != 2) {
+      return null;
+    }
+    boolean subtract = functionNode.getKind() == SqlKind.MINUS;
+    SqlNode time = functionNode.operand(0);
+    SqlNode interval = functionNode.operand(1);
+    if (!subtract && isInterval(time)) {
+      time = functionNode.operand(1);
+      interval = functionNode.operand(0);
+    }
+    if (!isInterval(interval) || isInterval(time)) {
+      return null;
+    }
+    boolean calendar = RequestUtils.isYearMonthInterval(interval);
+    Expression timeExpression = toExpression(time);
+    if (!calendar && !isIntegralTime(timeExpression)) {
+      // Preserve numeric arithmetic (e.g. AVG) without compiling a chain of additions twice at each level.
+      Expression duration = toExpression(interval);
+      return functionNode.operand(0) == interval ? RequestUtils.getFunctionExpression("plus", duration, timeExpression)
+          : RequestUtils.getFunctionExpression(subtract ? "minus" : "plus", timeExpression, duration);
+    }
+    Expression offset;
+    if (calendar) {
+      long months = RequestUtils.getIntervalValue((SqlIntervalLiteral) interval);
+      offset = RequestUtils.getLiteralExpression(
+          SqlLiteral.createExactNumeric(Long.toString(subtract ? -months : months), SqlParserPos.ZERO));
+    } else {
+      offset = toExpression(interval);
+      if (subtract) {
+        offset = RequestUtils.getFunctionExpression(NegateScalarFunction.FUNCTION_NAME, offset);
+      }
+    }
+    return RequestUtils.getFunctionExpression("timestampadd",
+        RequestUtils.getLiteralExpression(calendar ? "MONTH" : "MILLISECOND"), offset, timeExpression);
+  }
+
+  /// These expressions use unchecked LONG arithmetic during constant folding or post-aggregation.
+  private static boolean isIntegralTime(Expression time) {
+    if (time.isSetLiteral()) {
+      return time.getLiteral().isSetLongValue() || time.getLiteral().isSetIntValue();
+    }
+    if (time.isSetFunctionCall()) {
+      String name = time.getFunctionCall().getOperator();
+      return name.equals("minlong") || name.equals("maxlong") || name.equals("sumlong") || name.equals("timestampadd");
+    }
+    return false;
+  }
+
+  /// Returns whether the node is an interval, e.g. `INTERVAL '1' DAY * 2`, and not a time like `ts - INTERVAL '1' DAY`.
+  private static boolean isInterval(SqlNode node) {
+    if (node instanceof SqlCase) {
+      SqlCase sqlCase = (SqlCase) node;
+      return sqlCase.getThenOperands().stream().anyMatch(CalciteSqlParser::isInterval)
+          || (sqlCase.getElseOperand() != null && isInterval(sqlCase.getElseOperand()));
+    }
+    if (node instanceof SqlCall && ((SqlCall) node).getOperator().getName().equalsIgnoreCase("COALESCE")) {
+      return ((SqlCall) node).getOperandList().stream().anyMatch(CalciteSqlParser::isInterval);
+    }
+    switch (node.getKind()) {
+      case PLUS:
+      case MINUS:
+        return ((SqlCall) node).getOperandList().stream().allMatch(CalciteSqlParser::isInterval);
+      case TIMES:
+      case DIVIDE:
+      case MINUS_PREFIX:
+      case PLUS_PREFIX:
+        return ((SqlCall) node).getOperandList().stream().anyMatch(CalciteSqlParser::isInterval);
+      default:
+        return node instanceof SqlIntervalLiteral;
     }
   }
 

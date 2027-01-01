@@ -30,6 +30,24 @@ import static org.testng.Assert.assertEquals;
 public class PostAggregationHandlerTest {
 
   @Test
+  public void testFixedIntervalOverflow() {
+    QueryContext query = QueryContextConverterUtils.getQueryContext(
+        "SELECT MINLONG(ts) - INTERVAL '1' DAY, MAXLONG(ts) + INTERVAL '1' DAY + INTERVAL '1' DAY FROM events");
+    DataSchema schema = new DataSchema(new String[]{"minlong(ts)", "maxlong(ts)"},
+        new ColumnDataType[]{ColumnDataType.LONG, ColumnDataType.LONG});
+    PostAggregationHandler handler = new PostAggregationHandler(query, schema);
+    Object[] extremes = {Long.MIN_VALUE, Long.MAX_VALUE};
+    assertEquals(handler.getResult(extremes.clone()), extremes);
+    assertEquals(handler.getResult(new Object[]{0L, 0L}), new Object[]{-86400000L, 172800000L});
+    query = QueryContextConverterUtils.getQueryContext(
+        "SELECT MINLONG(ts) - (INTERVAL '1' DAY + INTERVAL '1' DAY), AVG(ts) - INTERVAL '1' DAY FROM events");
+    schema = new DataSchema(new String[]{"minlong(ts)", "avg(ts)"},
+        new ColumnDataType[]{ColumnDataType.LONG, ColumnDataType.DOUBLE});
+    assertEquals(new PostAggregationHandler(query, schema).getResult(new Object[]{Long.MIN_VALUE, 86400000.5}),
+        new Object[]{Long.MIN_VALUE, 0.5});
+  }
+
+  @Test
   public void testPostAggregation() {
     // Regular aggregation only
     {

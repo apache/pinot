@@ -2843,7 +2843,7 @@ public abstract class BaseSingleStageBrokerRequestHandler extends BaseBrokerRequ
   private static PinotQuery compilePartitionedSubquery(String sql) {
     PinotQuery subquery;
     try {
-      subquery = CalciteSqlParser.compileToPinotQuery(sql);
+      subquery = CalciteSqlParser.compileWithoutIntervals(sql);
     } catch (RuntimeException e) {
       throw new BadQueryRequestException("Cannot compile partitioned subquery", e);
     }

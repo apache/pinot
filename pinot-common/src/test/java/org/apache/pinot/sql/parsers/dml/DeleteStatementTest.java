@@ -313,8 +313,8 @@ public class DeleteStatementTest {
   public void testParseRejectsPredicatesTheExpressionDoesNotKeep() {
     // The round-trip check compares compiled expressions, which do not keep everything the SQL says: the nodes it
     // cannot tell apart from supported ones are rejected on the parsed WHERE clause, before compiling it
-    // A quoted interval literal compiles to its bare value, losing its unit; an unquoted one (which the parser also
-    // accepts) compiles to a call of a function `interval` that no engine evaluates
+    // A quoted interval literal loses its unit where an older version compiles the predicate again; an unquoted one
+    // (which the parser also accepts) compiles to a call of a function `interval` that no engine evaluates
     for (String predicate : List.of(
         "ts < CAST(now() AS TIMESTAMP) - INTERVAL '30' DAY",
         "ts > now() - INTERVAL '30' MINUTE",
@@ -325,7 +325,7 @@ public class DeleteStatementTest {
         "ts < now() - INTERVAL col DAY",
         "a = 1 OR INTERVAL 1 DAY > 0")) {
       assertInvalid("DELETE FROM myTable WHERE " + predicate,
-          "interval literals are not supported in a DELETE predicate, their unit is lost");
+          "interval literals are not supported in a DELETE predicate: use TIMESTAMPADD or a millisecond value");
     }
     // BETWEEN SYMMETRIC compiles to a plain BETWEEN, which never matches an inverted range
     for (String predicate : List.of(

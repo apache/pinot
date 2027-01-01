@@ -55,6 +55,16 @@ public class QueryOptimizerTest {
           .addMultiValueDimension("mvString", DataType.STRING).build();
 
   @Test
+  public void testExactIntervalScale() {
+    String prefix = "SELECT * FROM testTable WHERE long = ";
+    PinotQuery scaled = CalciteSqlParser.compileToPinotQuery(prefix + "INTERVAL '1' DAY * 0.7");
+    PinotQuery exact = CalciteSqlParser.compileToPinotQuery(prefix + "INTERVAL '16:48' HOUR TO MINUTE");
+    OPTIMIZER.optimize(scaled, SCHEMA);
+    OPTIMIZER.optimize(exact, SCHEMA);
+    assertEquals(scaled.getFilterExpression(), exact.getFilterExpression());
+  }
+
+  @Test
   public void testNoFilter() {
     String query = "SELECT * FROM testTable";
     PinotQuery pinotQuery = CalciteSqlParser.compileToPinotQuery(query);

@@ -831,6 +831,17 @@ public class DateTimeFunctionsTest {
     testFunction("timestampAdd(MINUTE, 14370, timeCol)", arguments, row, timestampHalfHourBack);
   }
 
+  /// `Long.MIN_VALUE` is the value of a missing time when null handling is disabled, so a month before it must not be
+  /// in the far future.
+  @Test
+  public void testTimestampAddMonthsStaysInLongRange() {
+    assertEquals(DateTimeFunctions.timestampAdd("MONTH", -1, Long.MIN_VALUE), Long.MIN_VALUE);
+    assertEquals(DateTimeFunctions.timestampAdd("QUARTER", -8, Long.MIN_VALUE + 1), Long.MIN_VALUE);
+    assertEquals(DateTimeFunctions.timestampAdd("MONTH", 1, Long.MAX_VALUE), Long.MAX_VALUE);
+    assertEquals(DateTimeFunctions.timestampAdd("QUARTER", 8, Long.MAX_VALUE - 1), Long.MAX_VALUE);
+    assertEquals(DateTimeFunctions.timestampAdd("MONTH", 0, Long.MIN_VALUE), Long.MIN_VALUE);
+  }
+
   @Test
   private void testTimestampDiff() {
     long currentTimestamp = System.currentTimeMillis();

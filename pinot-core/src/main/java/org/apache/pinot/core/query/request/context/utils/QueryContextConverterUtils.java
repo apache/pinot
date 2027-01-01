@@ -59,7 +59,8 @@ public class QueryContextConverterUtils {
 
   /// Compiles a partitioned subquery under the same execution restrictions as its parent.
   public static QueryContext getSubqueryContext(String sql, QueryContext parent) {
-    QueryContext subquery = getQueryContext(CalciteSqlParser.compileToPinotQuery(sql), parent.isGroovyDisabled());
+    QueryContext subquery =
+        getQueryContext(CalciteSqlParser.compileWithoutIntervals(sql), parent.isGroovyDisabled());
     subquery.setEndTimeMs(parent.getEndTimeMs());
     return subquery;
   }

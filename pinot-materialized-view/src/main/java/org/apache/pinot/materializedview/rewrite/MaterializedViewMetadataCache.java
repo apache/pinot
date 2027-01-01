@@ -326,7 +326,9 @@ public class MaterializedViewMetadataCache {
     String definedSql = definition.getDefinedSql();
     if (definedSql != null && !definedSql.isEmpty()) {
       try {
-        compiledQuery = CalciteSqlParser.compileToPinotQuery(definedSql);
+        // There is no interval semantics version on persisted partitions. Never match a newly interpreted
+        // definition against data built with the old cutoff, even when a watermark is present.
+        compiledQuery = CalciteSqlParser.compileWithoutIntervals(definedSql);
       } catch (Exception e) {
         /// ERROR (not WARN): a null compiledQuery silently disables MV rewrite for this view —
         /// every match attempt returns null without logging. Operators must be alerted at
