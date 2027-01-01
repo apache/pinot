@@ -75,7 +75,7 @@ public final class TraceContext {
       }
     }
 
-    void log(String key, Object value) {
+    synchronized void log(String key, Object value) {
       _logs.add(new LogEntry(key, value));
     }
 
@@ -84,9 +84,20 @@ public final class TraceContext {
     }
 
     JsonNode toJson() {
+      // A worker can still be logging when the request thread collects traces. Don't hold the
+      // lock while serializing arbitrary values, which can themselves wait on the worker.
+      List<LogEntry> snapshot;
+      synchronized (this) {
+        snapshot = List.copyOf(_logs);
+      }
       ArrayNode jsonLogs = JsonUtils.newArrayNode();
-      for (LogEntry log : _logs) {
-        jsonLogs.add(log.toJson());
+      for (LogEntry log : snapshot) {
+        try {
+          jsonLogs.add(log.toJson());
+        } catch (RuntimeException e) {
+          // A bad trace value should not fail the query or hide the remaining entries.
+          jsonLogs.addObject().put(log._key != null ? log._key : "traceError", "<serialization failed>");
+        }
       }
       return JsonUtils.newObjectNode().set(_traceId, jsonLogs);
     }
@@ -174,7 +185,12 @@ public final class TraceContext {
         jsonTraces.add(trace.toJson());
       }
     }
-    return jsonTraces.toString();
+    try {
+      return jsonTraces.toString();
+    } catch (RuntimeException e) {
+      // The enclosing trace can exceed Jackson's write limits even when individual values fit.
+      return "[{\"0\":[{\"traceError\":\"<serialization failed>\"}]}]";
+    }
   }
 
   /// Get the [TraceEntry] for the current thread.
