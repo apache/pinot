@@ -178,8 +178,9 @@ public class StringFunctions {
     int endIndex = length;
     if (end.equals("BOTH") || end.equals("LEADING")) {
       while (startIndex < endIndex) {
-        if (characters.indexOf(value.charAt(startIndex)) >= 0) {
-          startIndex++;
+        int codePoint = value.codePointAt(startIndex);
+        if (characters.indexOf(codePoint) >= 0) {
+          startIndex += Character.charCount(codePoint);
         } else {
           break;
         }
@@ -187,8 +188,9 @@ public class StringFunctions {
     }
     if (end.equals("BOTH") || end.equals("TRAILING")) {
       while (startIndex < endIndex) {
-        if (characters.indexOf(value.charAt(endIndex - 1)) >= 0) {
-          endIndex--;
+        int codePoint = value.codePointBefore(endIndex);
+        if (characters.indexOf(codePoint) >= 0) {
+          endIndex -= Character.charCount(codePoint);
         } else {
           break;
         }

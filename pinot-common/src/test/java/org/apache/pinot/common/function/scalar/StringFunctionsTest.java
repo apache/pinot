@@ -32,6 +32,19 @@ import static org.testng.Assert.assertTrue;
 
 public class StringFunctionsTest {
 
+  @Test
+  public void testTrimSupplementaryCharacters() {
+    String target = "\uD83D\uDE00";
+    String sameHigh = "\uD83D\uDE01";
+    String sameLow = "\uD83E\uDE00";
+    String value = sameHigh + "abc" + sameLow;
+    assertEquals(StringFunctions.trim("LEADING", target, target + value), value);
+    assertEquals(StringFunctions.trim("TRAILING", target, value + target), value);
+    assertEquals(StringFunctions.trim("BOTH", "x" + target, "x" + target + value + target + "x"), value);
+    assertEquals(StringFunctions.trim("BOTH", target, target + target), "");
+    assertEquals(StringFunctions.trim("BOTH", "", value), value);
+  }
+
   @DataProvider(name = "splitPartTestCases")
   public static Object[][] splitPartTestCases() {
     return new Object[][]{
