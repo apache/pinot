@@ -136,6 +136,10 @@ public class PinotTypeCoercion extends TypeCoercionImpl {
       boolean nullable = type1.isNullable() || type2.isNullable();
       RelDataType bigint = factory.createTypeWithNullability(factory.createSqlType(SqlTypeName.BIGINT), nullable);
       if (SqlTypeUtil.isTimestamp(type1) && SqlTypeUtil.isNumeric(type2)) {
+        // A TIMESTAMP(0) cast would round both integer bounds down to the same second.
+        if (SqlTypeUtil.isIntType(type2) && type1.getPrecision() < 3) {
+          return bigint;
+        }
         return SqlTypeUtil.isIntType(type2) ? factory.createTypeWithNullability(type1, nullable)
             : super.commonTypeForBinaryComparison(bigint, type2);
       }

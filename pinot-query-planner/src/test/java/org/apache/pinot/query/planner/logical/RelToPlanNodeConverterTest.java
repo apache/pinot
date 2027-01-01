@@ -48,6 +48,7 @@ import org.apache.calcite.sql.type.ObjectSqlType;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
 import org.apache.pinot.query.planner.plannode.FilterNode;
 import org.apache.pinot.query.planner.plannode.PlanNode;
 import org.apache.pinot.query.planner.plannode.UnnestNode;
@@ -55,6 +56,10 @@ import org.apache.pinot.query.type.TypeFactory;
 import org.apache.pinot.spi.utils.CommonConstants;
 import org.testng.Assert;
 import org.testng.annotations.Test;
+
+import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 
 
 public class RelToPlanNodeConverterTest {
@@ -122,18 +127,18 @@ public class RelToPlanNodeConverterTest {
     for (SqlTypeName typeName : SqlTypeName.DAY_INTERVAL_TYPES) {
       RelDataType type = new IntervalSqlType(RelDataTypeSystem.DEFAULT,
           new SqlIntervalQualifier(typeName.getStartUnit(), typeName.getEndUnit(), SqlParserPos.ZERO), true);
-      Assert.assertEquals(type.getSqlTypeName(), typeName);
-      Assert.assertEquals(RelToPlanNodeConverter.convertToColumnDataType(type), DataSchema.ColumnDataType.LONG);
-      Assert.assertEquals(RelToPlanNodeConverter.convertToColumnDataType(new ArraySqlType(type, true)),
-          DataSchema.ColumnDataType.LONG_ARRAY);
+      assertEquals(type.getSqlTypeName(), typeName);
+      assertEquals(RelToPlanNodeConverter.convertToColumnDataType(type), ColumnDataType.LONG);
+      assertEquals(RelToPlanNodeConverter.convertToColumnDataType(new ArraySqlType(type, true)),
+          ColumnDataType.LONG_ARRAY);
     }
     for (SqlTypeName typeName : SqlTypeName.YEAR_INTERVAL_TYPES) {
       RelDataType type = new IntervalSqlType(RelDataTypeSystem.DEFAULT,
           new SqlIntervalQualifier(typeName.getStartUnit(), typeName.getEndUnit(), SqlParserPos.ZERO), true);
-      Assert.assertEquals(type.getSqlTypeName(), typeName);
-      IllegalArgumentException exception = Assert.expectThrows(IllegalArgumentException.class,
+      assertEquals(type.getSqlTypeName(), typeName);
+      IllegalArgumentException exception = expectThrows(IllegalArgumentException.class,
           () -> RelToPlanNodeConverter.convertToColumnDataType(type));
-      Assert.assertTrue(exception.getMessage().contains("interval of months, quarters or years"),
+      assertTrue(exception.getMessage().contains("interval of months, quarters or years"),
           exception.getMessage());
     }
   }

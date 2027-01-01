@@ -75,15 +75,17 @@ public class IntervalPlanningTest extends QueryEnvironmentTestBase {
         {"ts + INTERVAL -7 DAY", timestamp("PLUS($7, -6.048E8:DOUBLE):LONG")},
         {"ts + INTERVAL -7 MONTH", timestamp("TIMESTAMP_ADD(MONTH:STRING, -7:LONG, $7):LONG")},
         {"ts + INTERVAL '1' DAY * col3",
-            timestamp("PLUS($7, CAST(TIMES(86400000:LONG, $2):LONG, DOUBLE:STRING):DOUBLE):LONG")},
+            timestamp("PLUS($7, CAST(CAST(TIMES(86400000:LONG, $2):LONG, LONG:STRING):LONG, "
+                + "DOUBLE:STRING):DOUBLE):LONG")},
         {"ts + INTERVAL col3 DAY",
-            timestamp("PLUS($7, CAST(TIMES($2, 86400000:LONG):LONG, DOUBLE:STRING):DOUBLE):LONG")},
+            timestamp("PLUS($7, CAST(CAST(TIMES($2, 86400000:LONG):LONG, LONG:STRING):LONG, "
+                + "DOUBLE:STRING):DOUBLE):LONG")},
         // An interval that is null
         {"ts + CASE WHEN 1 > 2 THEN INTERVAL '1' DAY END", timestamp("PLUS($7, null:DOUBLE):LONG")},
         {"ts - NULLIF(INTERVAL '1' MONTH, INTERVAL '1' MONTH)",
             timestamp("TIMESTAMP_ADD(MONTH:STRING, null:LONG, $7):LONG")},
         // The result is a number already
-        {"CAST(ts + INTERVAL '7' DAY AS BIGINT)", "PLUS($7, 6.048E8:DOUBLE):LONG"},
+        {"CAST(ts + INTERVAL '7' DAY AS BIGINT)", "CAST(PLUS($7, 6.048E8:DOUBLE):LONG, LONG:STRING):LONG"},
         {"CAST(ts - INTERVAL '1' MONTH AS BIGINT)", "TIMESTAMP_ADD(MONTH:STRING, -1:LONG, $7):LONG"},
         // A DATE has no time of day, and only the whole days of an interval count
         {"CAST(ts_timestamp AS DATE) + INTERVAL '36' HOUR", timestamp(
@@ -106,7 +108,7 @@ public class IntervalPlanningTest extends QueryEnvironmentTestBase {
         // Not next to a time
         {"INTERVAL '7' DAY", "604800000:LONG"},
         {"-INTERVAL '7' DAY", "-604800000:LONG"},
-        {"INTERVAL '1' DAY * col3", "TIMES(86400000:LONG, $2):LONG"},
+        {"INTERVAL '1' DAY * col3", "CAST(TIMES(86400000:LONG, $2):LONG, LONG:STRING):LONG"},
         {"CASE WHEN col3 > 0 THEN INTERVAL '1' DAY ELSE INTERVAL '1' HOUR END",
             "CASE(GREATER_THAN($2, 0:INT):BOOLEAN, 86400000:LONG, 3600000:LONG):LONG"}
     };
@@ -126,7 +128,7 @@ public class IntervalPlanningTest extends QueryEnvironmentTestBase {
     return new Object[][]{
         // The comparison needs no cast
         {"ts - INTERVAL '7' DAY < 1700000000000",
-            "LESS_THAN(MINUS($7, 6.048E8:DOUBLE):LONG, 1700000000000:LONG):BOOLEAN"},
+            "LESS_THAN(CAST(MINUS($7, 6.048E8:DOUBLE):LONG, LONG:STRING):LONG, 1700000000000:LONG):BOOLEAN"},
         {"ts + INTERVAL '1' MONTH >= ts_timestamp", "GREATER_THAN_OR_EQUAL("
             + timestamp("TIMESTAMP_ADD(MONTH:STRING, 1:LONG, $7):LONG") + ", $8):BOOLEAN"},
         // The column stays without a cast
@@ -141,7 +143,8 @@ public class IntervalPlanningTest extends QueryEnvironmentTestBase {
         {"ts_timestamp < 253402300800000", "LESS_THAN($8, " + timestamp("253402300800000:LONG") + "):BOOLEAN"},
         {"ts_timestamp BETWEEN 0 AND 253402300800000", "AND(GREATER_THAN_OR_EQUAL($8, 0:TIMESTAMP):BOOLEAN, "
             + "LESS_THAN_OR_EQUAL($8, " + timestamp("253402300800000:LONG") + "):BOOLEAN):BOOLEAN"},
-        {"ts < INTERVAL 2932897 DAY", "LESS_THAN($7, PLUS(0:TIMESTAMP, 2.534023008E14:DOUBLE):LONG):BOOLEAN"},
+        {"ts < INTERVAL 2932897 DAY",
+            "LESS_THAN($7, CAST(PLUS(0:TIMESTAMP, 2.534023008E14:DOUBLE):LONG, LONG:STRING):LONG):BOOLEAN"},
         // An interval compared with a number of milliseconds
         {"ts - 1700000000000 < INTERVAL '7' DAY",
             "LESS_THAN(MINUS($7, 1700000000000:LONG):LONG, 604800000:LONG):BOOLEAN"},
@@ -152,11 +155,12 @@ public class IntervalPlanningTest extends QueryEnvironmentTestBase {
         {"ts - 1700000000000 IN (INTERVAL '1' DAY, INTERVAL '7' DAY)",
             "IN(MINUS($7, 1700000000000:LONG):LONG, 86400000:LONG, 604800000:LONG):BOOLEAN"},
         {"INTERVAL '1' DAY * col3 IN (86400000, 604800000)",
-            "IN(" + timestamp("PLUS(0:TIMESTAMP, CAST(TIMES(86400000:LONG, $2):LONG, DOUBLE:STRING):DOUBLE):LONG")
+            "IN(" + timestamp("PLUS(0:TIMESTAMP, CAST(CAST(TIMES(86400000:LONG, $2):LONG, "
+                + "LONG:STRING):LONG, DOUBLE:STRING):DOUBLE):LONG")
                 + ", 86400000:TIMESTAMP, 604800000:TIMESTAMP):BOOLEAN"},
         // Two intervals
         {"INTERVAL '1' HOUR * col3 > INTERVAL '1' DAY",
-            "GREATER_THAN(TIMES(3600000:LONG, $2):LONG, 86400000:LONG):BOOLEAN"}
+            "GREATER_THAN(CAST(TIMES(3600000:LONG, $2):LONG, LONG:STRING):LONG, 86400000:LONG):BOOLEAN"}
     };
   }
 
@@ -180,7 +184,7 @@ public class IntervalPlanningTest extends QueryEnvironmentTestBase {
         {"GREATEST(a.ts, b.ts) - (-INTERVAL '1' YEAR) > a.ts",
             "GREATER_THAN(TIMESTAMP_ADD(MONTH:STRING, 12:LONG, GREATEST($1, $3):LONG):LONG, $1):BOOLEAN"},
         {"GREATEST(a.ts, b.ts) + INTERVAL 2 DAY > a.ts",
-            "GREATER_THAN(PLUS(GREATEST($1, $3):LONG, 1.728E8:DOUBLE):LONG, $1):BOOLEAN"}
+            "GREATER_THAN(CAST(PLUS(GREATEST($1, $3):LONG, 1.728E8:DOUBLE):LONG, LONG:STRING):LONG, $1):BOOLEAN"}
     };
   }
 

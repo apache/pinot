@@ -266,6 +266,33 @@
       }
     ]
   },
+  "interval_arithmetic_precision": {
+    "tables": {
+      "events": {
+        "schema": [
+          {"name": "ts_ms", "type": "LONG"},
+          {"name": "n", "type": "INT"}
+        ],
+        "inputs": [
+          [1000, 3]
+        ]
+      }
+    },
+    "queries": [
+      {
+        "sql": "SELECT CAST(CAST(ts_ms + INTERVAL '1' SECOND AS BIGINT) AS VARCHAR), CAST(ts_ms - (INTERVAL '1' SECOND / 3) AS BIGINT), CAST(ts_ms - (INTERVAL '1' SECOND / n) AS BIGINT), CAST(ts_ms - ((INTERVAL '1' SECOND / n) * 3) AS BIGINT) FROM {events}",
+        "outputs": [
+          ["2000", 667, 667, 1]
+        ]
+      },
+      {
+        "sql": "SELECT CAST(CAST(MIN(ts_ms) + INTERVAL '1' SECOND AS BIGINT) AS VARCHAR), CAST(MIN(ts_ms) - (INTERVAL '1' SECOND / MIN(n)) AS BIGINT) FROM {events}",
+        "outputs": [
+          ["2000", 667]
+        ]
+      }
+    ]
+  },
   "interval_arithmetic_missing_time": {
     "tables": {
       "events": {

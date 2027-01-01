@@ -356,8 +356,10 @@ public class RexExpressionUtils {
         return handleSearch(rexCall.operands.get(0), (RexLiteral) rexCall.operands.get(1));
       case CHECKED_TIMES:
         // Calcite converts `INTERVAL 7 DAY`, without quotes, to `7 * INTERVAL '1' DAY` with this operator
-        return new RexExpression.FunctionCall(RelToPlanNodeConverter.convertToColumnDataType(rexCall.type),
-            SqlKind.TIMES.name(), fromRexNodes(rexCall.operands));
+        RexExpression product = new RexExpression.FunctionCall(
+            RelToPlanNodeConverter.convertToColumnDataType(rexCall.type), SqlKind.TIMES.name(),
+            fromRexNodes(rexCall.operands));
+        return SqlTypeUtil.isInterval(rexCall.type) ? cast(product, ColumnDataType.LONG) : product;
       case MINUS_PREFIX:
         // Without this explicit case the default branch calls getFunctionName(), which returns
         // SqlKind.MINUS_PREFIX.name() = "MINUS_PREFIX". That canonicalizes to "minusprefix", which is
@@ -376,8 +378,14 @@ public class RexExpressionUtils {
             && rexCall.operands.get(3) instanceof RexLiteral) {
           operands.set(3, fromJsonExtractScalarDefaultLiteral((RexLiteral) rexCall.operands.get(3)));
         }
-        return new RexExpression.FunctionCall(RelToPlanNodeConverter.convertToColumnDataType(rexCall.type),
-            functionName, operands);
+        RexExpression result = new RexExpression.FunctionCall(
+            RelToPlanNodeConverter.convertToColumnDataType(rexCall.type), functionName, operands);
+        // The leaf evaluator ignores the result type on arithmetic. Truncate each interval before its next use.
+        if (SqlTypeUtil.isInterval(rexCall.type) && (rexCall.getKind() == SqlKind.DIVIDE
+            || rexCall.getKind() == SqlKind.TIMES)) {
+          return cast(result, ColumnDataType.LONG);
+        }
+        return result;
     }
   }
 
@@ -510,7 +518,10 @@ public class RexExpressionUtils {
     RexExpression.FunctionCall millis = addInterval((RexCall) evaluated);
     // The servers compute a LONG or a DOUBLE, but some functions, for example `CASE` and a `CAST` to STRING, check the
     // type of their arguments at runtime
-    return resultType == ColumnDataType.LONG ? millis : cast(millis, resultType);
+    if (resultType == ColumnDataType.LONG && isYearMonthInterval(rexCall.getOperands().get(1).getType())) {
+      return millis;
+    }
+    return cast(millis, resultType);
   }
 
   /// Converts `datetime + interval` or `datetime - interval` to functions on numbers, because the servers do not have

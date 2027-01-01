@@ -193,6 +193,14 @@ public class PinotTypeCoercionTest extends QueryEnvironmentTestBase {
     }
   }
 
+  @Test
+  public void testTimestampZeroPrecisionKeepsMillisecondBounds() {
+    for (String condition : List.of("BETWEEN 1700000000001 AND 1700000000999", "IN (1700000000001, 1700000000999)")) {
+      String plan = explain("SELECT ts FROM a WHERE CAST(ts AS TIMESTAMP(0)) " + condition);
+      assertTrue(plan.contains("1700000000001") && plan.contains("1700000000999"), plan);
+    }
+  }
+
   /// Symmetric case: `BETWEEN` and `IN` cast the TIMESTAMP literals and not the BIGINT column.
   @Test
   public void testBigintColumnBetweenOrInTimestampLiteralsKeepsColumnUnwrapped() {
