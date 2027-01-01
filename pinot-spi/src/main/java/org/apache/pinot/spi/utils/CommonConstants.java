@@ -1457,7 +1457,8 @@ public class CommonConstants {
 
     /// Set of planner rules that will be disabled by default
     /// and could be enabled by setting
-    /// [CommonConstants.Broker.Request.QueryOptionKey#USE_PLANNER_RULES].
+    /// [CommonConstants.Broker.Request.QueryOptionKey#USE_PLANNER_RULES] in a query,
+    /// or the config of the rule in the broker, see [#mseRuleEnabledKey(String)].
     ///
     /// If a rule is enabled and disabled at the same time,
     /// it will be disabled
@@ -1474,7 +1475,28 @@ public class CommonConstants {
         PlannerRuleNames.SORT_PROJECT_TRANSPOSE
     );
 
+    /// Comma-separated list of the planner rules that are disabled by default. It replaces [#DEFAULT_DISABLED_RULES].
+    /// To change single rules, use [#mseRuleEnabledKey(String)] instead.
     public static final String CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES = "pinot.broker.mse.planner.disabled.rules";
+
+    /// Prefix of the configs of single planner rules. See [#mseRuleEnabledKey(String)].
+    public static final String MSE_PLANNER_RULE_CONFIG_PREFIX = "pinot.broker.mse.planner.rule";
+    /// Suffix of the config that enables or disables a single planner rule. See [#mseRuleEnabledKey(String)].
+    public static final String MSE_PLANNER_RULE_ENABLED_CONFIG_SUFFIX = ".enabled";
+
+    /// Returns the key of the boolean config that enables (`true`) or disables (`false`) one planner rule by default,
+    /// for example `pinot.broker.mse.planner.rule.SortJoinCopy.enabled`. The broker reads it only at startup, and
+    /// ignores any other value.
+    ///
+    /// It takes precedence over [#CONFIG_OF_BROKER_MSE_PLANNER_DISABLED_RULES] and [#DEFAULT_DISABLED_RULES], also
+    /// when it comes from the cluster config and the list comes from the instance config. It does not change other
+    /// rules. The query options that enable or disable rules (`usePlannerRules`, `skipPlannerRules` and
+    /// `autoRewriteAggregationType`) take precedence over it.
+    ///
+    /// @param ruleName name of the rule, see [PlannerRuleNames]
+    public static String mseRuleEnabledKey(String ruleName) {
+      return MSE_PLANNER_RULE_CONFIG_PREFIX + "." + ruleName + MSE_PLANNER_RULE_ENABLED_CONFIG_SUFFIX;
+    }
 
     public static class FailureDetector {
       public enum Type {

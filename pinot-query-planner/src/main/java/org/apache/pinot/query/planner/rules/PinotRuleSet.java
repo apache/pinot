@@ -49,6 +49,9 @@ import org.apache.pinot.spi.plugin.PluginManager;
 /// `QueryEnvironment` reads `rulesFor(phase)` and applies per-query
 /// `usePlannerRules` / `skipPlannerRules` filters on top.
 public final class PinotRuleSet {
+  /// The phases whose rules `QueryEnvironment#getOptProgram` filters by name. Keep both in sync.
+  private static final List<Phase> CONFIGURABLE_PHASES =
+      List.of(Phase.BASIC, Phase.FILTER_PUSHDOWN, Phase.PROJECT_PUSHDOWN, Phase.PRUNE);
 
   private final Map<Phase, List<RelOptRule>> _rulesByPhase;
 
@@ -119,6 +122,18 @@ public final class PinotRuleSet {
   /// `QueryEnvironment#getOptProgram`).
   public List<RelOptRule> rulesFor(Phase phase) {
     return _rulesByPhase.getOrDefault(phase, List.of());
+  }
+
+  /// Returns the names of the rules that can be enabled and disabled by name. The rules of the post-logical phases are
+  /// not included, because the planner does not filter them by name.
+  public Set<String> getConfigurableRuleNames() {
+    Set<String> names = new LinkedHashSet<>();
+    for (Phase phase : CONFIGURABLE_PHASES) {
+      for (RelOptRule rule : rulesFor(phase)) {
+        names.add(rule.toString());
+      }
+    }
+    return names;
   }
 
   private static final class DefaultInstanceHolder {
