@@ -48,6 +48,7 @@ import org.testng.annotations.Test;
 
 import static org.mockito.Mockito.mock;
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
 
@@ -234,6 +235,46 @@ public class BrokerReduceServiceTest {
       assertEquals(response.isApproximatedResult(), threshold == 1, params);
     }
     brokerReduceService.shutDown();
+  }
+
+  /// When the broker routes a group-by query to one server, the server returns final results and the broker reduces
+  /// them in a separate path. That path must restore null group keys and null aggregation results from the DataTable
+  /// null bitmaps, the same as the path that merges the results of several servers.
+  @Test
+  public void testGroupByNullsFromSingleServerFinalResult()
+      throws IOException {
+    BrokerReduceService brokerReduceService =
+        new BrokerReduceService(new PinotConfiguration(Map.of(Broker.CONFIG_OF_MAX_REDUCE_THREADS_PER_QUERY, 2)));
+    BrokerRequest brokerRequest =
+        CalciteSqlCompiler.compileToBrokerRequest("SELECT k, n, SUM(v) FROM testTable GROUP BY k, n");
+    brokerRequest.getPinotQuery().putToQueryOptions(Broker.Request.QueryOptionKey.ENABLE_NULL_HANDLING, "true");
+    brokerRequest.getPinotQuery().putToQueryOptions(Broker.Request.QueryOptionKey.SERVER_RETURN_FINAL_RESULT, "true");
+    DataSchema dataSchema = new DataSchema(new String[]{"k", "n", "sum(v)"},
+        new ColumnDataType[]{ColumnDataType.STRING, ColumnDataType.LONG, ColumnDataType.DOUBLE});
+    DataTableBuilder dataTableBuilder = DataTableBuilderFactory.getDataTableBuilder(dataSchema);
+    dataTableBuilder.startRow();
+    dataTableBuilder.setColumn(0, "a");
+    dataTableBuilder.setColumn(1, 1L);
+    dataTableBuilder.setColumn(2, 1.0);
+    dataTableBuilder.finishRow();
+    dataTableBuilder.startRow();
+    dataTableBuilder.setNull(0);
+    dataTableBuilder.setNull(1);
+    dataTableBuilder.setNull(2);
+    dataTableBuilder.finishRow();
+    Map<ServerRoutingInstance, DataTable> dataTableMap =
+        Map.of(new ServerRoutingInstance("localhost", 12345, TableType.OFFLINE), dataTableBuilder.build());
+
+    BrokerResponseNative brokerResponse = reduce(brokerReduceService, brokerRequest, dataTableMap, 10_000L);
+    brokerReduceService.shutDown();
+
+    assertEquals(brokerResponse.getExceptions().size(), 0, brokerResponse.getExceptions().toString());
+    List<Object[]> rows = brokerResponse.getResultTable().getRows();
+    assertEquals(rows.size(), 2);
+    assertEquals(rows.get(0), new Object[]{"a", 1L, 1.0});
+    assertNull(rows.get(1)[0]);
+    assertNull(rows.get(1)[1]);
+    assertNull(rows.get(1)[2]);
   }
 
   /// A server that extracted final results itself reports an approximate result in its metadata.

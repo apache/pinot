@@ -29,6 +29,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.CustomObject;
 import org.apache.pinot.common.Utils;
 import org.apache.pinot.common.datatable.DataTable;
@@ -292,17 +293,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
         public void runJob() {
           try {
             for (DataTable dataTable : reduceGroup) {
-              // Nulls are restored regardless of the query's null-handling option: a DataTable carries a null bitmap
-              // whenever the producer wrote a null, which happens in both modes. Tables without nulls have no bitmap
-              // section at all, so getNullRowIds() returns null for every column and the per-row restore is skipped.
-              RoaringBitmap[] nullBitmaps = new RoaringBitmap[_numColumns];
-              boolean restoreNulls = false;
-              for (int i = 0; i < _numColumns; i++) {
-                RoaringBitmap nullBitmap = dataTable.getNullRowIds(i);
-                nullBitmaps[i] = nullBitmap;
-                restoreNulls |= nullBitmap != null;
-              }
-
+              RoaringBitmap[] nullBitmaps = getNullBitmaps(dataTable);
               int numRows = dataTable.getNumberOfRows();
               for (int rowId = 0; rowId < numRows; rowId++) {
                 // Terminate when thread is interrupted.
@@ -369,7 +360,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
                       throw new IllegalStateException();
                   }
                 }
-                if (restoreNulls) {
+                if (nullBitmaps != null) {
                   for (int colId = 0; colId < _numColumns; colId++) {
                     if (nullBitmaps[colId] != null && nullBitmaps[colId].contains(rowId)) {
                       values[colId] = null;
@@ -434,6 +425,23 @@ public class GroupByDataTableReducer implements DataTableReducer {
     }
   }
 
+  /// Returns the null bitmap of each column, or `null` when no column has one.
+  ///
+  /// Nulls are restored regardless of the query's null-handling option: a DataTable carries a null bitmap whenever the
+  /// producer wrote a null, which happens in both modes. Tables without nulls have no bitmap section at all, so
+  /// `getNullRowIds()` returns `null` for every column and the per-row restore is skipped.
+  @Nullable
+  private RoaringBitmap[] getNullBitmaps(DataTable dataTable) {
+    RoaringBitmap[] nullBitmaps = new RoaringBitmap[_numColumns];
+    boolean hasNullBitmap = false;
+    for (int colId = 0; colId < _numColumns; colId++) {
+      RoaringBitmap nullBitmap = dataTable.getNullRowIds(colId);
+      nullBitmaps[colId] = nullBitmap;
+      hasNullBitmap |= nullBitmap != null;
+    }
+    return hasNullBitmap ? nullBitmaps : null;
+  }
+
   private void processSingleFinalResult(DataSchema dataSchema, DataTable dataTable,
       BrokerResponseNative brokerResponseNative) {
     PostAggregationHandler postAggregationHandler = new PostAggregationHandler(_queryContext, dataSchema);
@@ -448,6 +456,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
     }
 
     // Calculate rows before post-aggregation
+    RoaringBitmap[] nullBitmaps = getNullBitmaps(dataTable);
     List<Object[]> rows;
     FilterContext havingFilter = _queryContext.getHavingFilter();
     if (havingFilter != null) {
@@ -455,7 +464,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
       HavingFilterHandler havingFilterHandler = new HavingFilterHandler(havingFilter, postAggregationHandler,
           _queryContext.requiresNullAwareKeyEvaluation());
       for (int i = 0; i < numRows; i++) {
-        Object[] row = getConvertedRowWithFinalResult(dataTable, i);
+        Object[] row = getConvertedRowWithFinalResult(dataTable, i, nullBitmaps);
         if (havingFilterHandler.isMatch(row)) {
           rows.add(row);
           if (rows.size() == limit) {
@@ -467,7 +476,7 @@ public class GroupByDataTableReducer implements DataTableReducer {
       numRows = Math.min(numRows, limit);
       rows = new ArrayList<>(numRows);
       for (int i = 0; i < numRows; i++) {
-        rows.add(getConvertedRowWithFinalResult(dataTable, i));
+        rows.add(getConvertedRowWithFinalResult(dataTable, i, nullBitmaps));
       }
     }
 
@@ -496,10 +505,14 @@ public class GroupByDataTableReducer implements DataTableReducer {
     return resultRows;
   }
 
-  private Object[] getConvertedRowWithFinalResult(DataTable dataTable, int rowId) {
+  private Object[] getConvertedRowWithFinalResult(DataTable dataTable, int rowId,
+      @Nullable RoaringBitmap[] nullBitmaps) {
     Object[] row = new Object[_numColumns];
     ColumnDataType[] columnDataTypes = dataTable.getDataSchema().getColumnDataTypes();
     for (int i = 0; i < _numColumns; i++) {
+      if (nullBitmaps != null && nullBitmaps[i] != null && nullBitmaps[i].contains(rowId)) {
+        continue;
+      }
       if (i < _numKeyColumns) {
         row[i] = getConvertedKey(dataTable, columnDataTypes[i], rowId, i);
       } else {
