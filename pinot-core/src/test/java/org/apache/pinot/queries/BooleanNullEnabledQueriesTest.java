@@ -181,6 +181,12 @@ public class BooleanNullEnabledQueriesTest extends BaseQueriesTest {
     queryOptions.put("enableNullHandling", "true");
     HashSet<Integer> trueIndices = new HashSet<Integer>(Arrays.asList(1, 3, 5));
     {
+      // Comparing a predicate to FALSE must not match rows where the predicate is UNKNOWN.
+      String query = "SELECT COUNT(*) FROM testTable WHERE (booleanColumn = TRUE) = FALSE";
+      BrokerResponseNative response = getBrokerResponse(query, queryOptions);
+      assertEquals(response.getResultTable().getRows().get(0)[0], (long) _falseValuesCount * 4);
+    }
+    {
       String query = String.format("SELECT %s FROM testTable WHERE %s is null LIMIT 5000",
           BOOLEAN_COLUMN, BOOLEAN_COLUMN);
       BrokerResponseNative brokerResponse = getBrokerResponse(query, queryOptions);
