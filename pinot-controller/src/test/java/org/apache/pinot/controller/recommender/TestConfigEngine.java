@@ -18,10 +18,12 @@
  */
 package org.apache.pinot.controller.recommender;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.File;
 import java.io.IOException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -32,6 +34,7 @@ import org.apache.commons.io.FileUtils;
 import org.apache.pinot.controller.recommender.exceptions.InvalidInputException;
 import org.apache.pinot.controller.recommender.io.ConfigManager;
 import org.apache.pinot.controller.recommender.io.InputManager;
+import org.apache.pinot.controller.recommender.realtime.provisioning.MemoryEstimator;
 import org.apache.pinot.controller.recommender.rules.AbstractRule;
 import org.apache.pinot.controller.recommender.rules.RulesToExecute;
 import org.apache.pinot.controller.recommender.rules.impl.InvertedSortedIndexJointRule;
@@ -459,9 +462,69 @@ public class TestConfigEngine {
   @Test
   void testRealtimeProvisioningRuleWithHighIngestionRate()
       throws Exception {
-    // Total memory for some of the options are greater than the provided max memory in a host.
-    // For those option, the returned values is "NA"
-    testRealtimeProvisioningRule("recommenderInput/RealtimeProvisioningInput_highIngestionRate.json");
+    // Total memory for some options exceeds max usable host memory. Those cells keep their value with the
+    // over-limit marker, and the WARNINGS entry calls them out (see #8339). Every numHours value (2..12) is within
+    // the 24h retention, so no cell may be NA.
+    ConfigManager output = runRecommenderDriver("recommenderInput/RealtimeProvisioningInput_highIngestionRate.json");
+    Map<String, Map<String, String>> recommendations = output.getRealtimeProvisioningRecommendations();
+    for (String matrixKey : List.of(OPTIMAL_SEGMENT_SIZE, NUM_ROWS_IN_SEGMENT, NUM_SEGMENTS_QUERIED_PER_HOST,
+        CONSUMING_MEMORY_PER_HOST, TOTAL_MEMORY_USED_PER_HOST)) {
+      Map<String, String> matrix = recommendations.get(matrixKey);
+      assertRealtimeProvisioningRecommendation(matrix);
+      for (String cell : getMatrixCells(matrix)) {
+        assertNotEquals(cell, MemoryEstimator.NOT_APPLICABLE, matrixKey);
+      }
+    }
+    List<String> totalMemoryCells = getMatrixCells(recommendations.get(TOTAL_MEMORY_USED_PER_HOST));
+    assertTrue(totalMemoryCells.stream().anyMatch(cell -> cell.endsWith(MemoryEstimator.OVER_HOST_MEMORY_MARKER)),
+        "Expected at least one over-limit total-memory cell: " + totalMemoryCells);
+
+    Map<String, String> warnings = recommendations.get(WARNINGS);
+    assertNotNull(warnings, "High ingestion rate should produce WARNINGS");
+    List<String> expectedKeys = new ArrayList<>();
+    for (int i = 1; i <= warnings.size(); i++) {
+      expectedKeys.add(String.valueOf(i));
+    }
+    assertEquals(new ArrayList<>(warnings.keySet()), expectedKeys);
+    assertTrue(warnings.values().stream().anyMatch(warning -> warning.contains("exceeds max usable host memory")),
+        warnings.toString());
+  }
+
+  @Test
+  void testRealtimeProvisioningRuleWithoutMaxUsableHostMemory()
+      throws Exception {
+    // maxUsableHostMemory is optional: without it the rule still returns every estimate, but marks no cell and
+    // does not warn about host memory. Same input as the high ingestion rate test, minus that field.
+    ObjectNode input = (ObjectNode) JsonUtils.stringToJsonNode(
+        readInputToStr("recommenderInput/RealtimeProvisioningInput_highIngestionRate.json"));
+    ((ObjectNode) input.get("realtimeProvisioningRuleParams")).remove("maxUsableHostMemory");
+    ConfigManager output =
+        JsonUtils.stringToObject(RecommenderDriver.run(input.toString()), ConfigManager.class);
+    Map<String, Map<String, String>> recommendations = output.getRealtimeProvisioningRecommendations();
+    for (String matrixKey : List.of(OPTIMAL_SEGMENT_SIZE, NUM_ROWS_IN_SEGMENT, NUM_SEGMENTS_QUERIED_PER_HOST,
+        CONSUMING_MEMORY_PER_HOST, TOTAL_MEMORY_USED_PER_HOST)) {
+      Map<String, String> matrix = recommendations.get(matrixKey);
+      assertRealtimeProvisioningRecommendation(matrix);
+      for (String cell : getMatrixCells(matrix)) {
+        assertNotEquals(cell, MemoryEstimator.NOT_APPLICABLE, matrixKey);
+        assertFalse(cell.contains(MemoryEstimator.OVER_HOST_MEMORY_MARKER), matrixKey + ": " + cell);
+      }
+    }
+    Map<String, String> warnings = recommendations.get(WARNINGS);
+    if (warnings != null) {
+      assertTrue(warnings.values().stream().noneMatch(warning -> warning.contains("max usable host memory")),
+          warnings.toString());
+    }
+  }
+
+  @Test
+  void testRealtimeProvisioningRuleOmitsWarningsWhenNoneApply()
+      throws Exception {
+    // Low ingestion rate, 72h retention and 60G hosts: nothing to report, so there is no WARNINGS entry.
+    ConfigManager output = runRecommenderDriver("recommenderInput/RealtimeProvisioningInput_timeColumn.json");
+    Map<String, Map<String, String>> recommendations = output.getRealtimeProvisioningRecommendations();
+    assertNotNull(recommendations.get(TOTAL_MEMORY_USED_PER_HOST));
+    assertFalse(recommendations.containsKey(WARNINGS), String.valueOf(recommendations.get(WARNINGS)));
   }
 
   @Test
@@ -535,5 +598,19 @@ public class TestConfigEngine {
     String numHostsRow = matrix.get("numHosts -   ");
     String[] numHosts = numHostsRow.replaceAll("\\s+", ",").split(",");
     assertEquals(numHosts, new String[]{"3", "6", "9", "12", "15", "18", "21"});
+  }
+
+  /// Returns every cell of the numHours rows; each row must have one cell per numHosts value.
+  private static List<String> getMatrixCells(Map<String, String> matrix) {
+    int numHosts = matrix.get("numHosts -   ").trim().split("\\s+").length;
+    List<String> cells = new ArrayList<>();
+    for (Map.Entry<String, String> entry : matrix.entrySet()) {
+      if (entry.getKey().startsWith("numHours")) {
+        String[] rowCells = entry.getValue().trim().split("\\s+");
+        assertEquals(rowCells.length, numHosts, entry.getKey());
+        cells.addAll(Arrays.asList(rowCells));
+      }
+    }
+    return cells;
   }
 }

@@ -22,6 +22,7 @@ package org.apache.pinot.controller.recommender.rules.io.params;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonSetter;
 import com.fasterxml.jackson.annotation.Nulls;
+import javax.annotation.Nullable;
 
 
 /// Parameters used in RealtimeProvisioningRule
@@ -40,9 +41,10 @@ public class RealtimeProvisioningRuleParams {
   private int _realtimeTableRetentionHours =
       RecommenderConstants.RealtimeProvisioningRule.DEFAULT_REAL_TIME_TABLE_RETENTION_HOURS;
 
-  // Available memory of the host
+  // Optional memory per host available for Pinot data (e.g. 64G). The estimates do not depend on it. When set, the
+  // "Total Memory Used per Host" cells over it are marked and a warning is added; when not set, neither happens.
   @JsonProperty("maxUsableHostMemory")
-  private String _maxUsableHostMemory = RecommenderConstants.RealtimeProvisioningRule.DEFAULT_MAX_USABLE_HOST_MEMORY;
+  private String _maxUsableHostMemory;
 
   // Different values for `number of hosts` parameter
   @JsonProperty("numHosts")
@@ -83,6 +85,7 @@ public class RealtimeProvisioningRuleParams {
     _realtimeTableRetentionHours = realtimeTableRetentionHours;
   }
 
+  @Nullable
   public String getMaxUsableHostMemory() {
     return _maxUsableHostMemory;
   }
