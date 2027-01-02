@@ -949,20 +949,18 @@ public abstract class BinaryOperatorTransformFunction extends BaseTransformFunct
     }
   }
 
-  private int compare(long left, double right) {
-    if (Math.abs(left) <= 1L << 53) {
-      return Double.compare(left, right);
-    } else {
-      return BigDecimal.valueOf(left).compareTo(BigDecimal.valueOf(right));
+  private static int compare(long left, double right) {
+    int comparison = Double.compare(left, right);
+    if (comparison != 0) {
+      return comparison;
     }
+    // Widening the long can round it to the same double as a different integer. Break ties in the long domain.
+    // The only possible tie outside the long range is 2^63, which narrows to Long.MAX_VALUE.
+    return right == 0x1p63 ? -1 : Long.compare(left, (long) right);
   }
 
-  private int compare(double left, long right) {
-    if (Math.abs(right) <= 1L << 53) {
-      return Double.compare(left, right);
-    } else {
-      return BigDecimal.valueOf(left).compareTo(BigDecimal.valueOf(right));
-    }
+  private static int compare(double left, long right) {
+    return -compare(right, left);
   }
 
   private int getIntResult(int comparisonResult) {
