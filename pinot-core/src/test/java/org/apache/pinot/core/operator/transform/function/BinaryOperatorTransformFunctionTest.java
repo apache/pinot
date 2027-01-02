@@ -257,6 +257,39 @@ public abstract class BinaryOperatorTransformFunctionTest extends BaseTransformF
     testTransformFunctionWithNull(transformFunction, expectedValues, bitmap);
   }
 
+  @DataProvider
+  public Object[][] longAndDoubleComparisons() {
+    return new Object[][]{
+        {1L << 60, 0x1p60, 0},
+        {(1L << 60) - 1, 0x1p60, -1},
+        {(1L << 60) + 1, 0x1p60, 1},
+        {-(1L << 60), -0x1p60, 0},
+        {Long.MAX_VALUE, 0x1p63, -1},
+        {Long.MIN_VALUE, -0x1p63, 0},
+        {Long.MIN_VALUE + 1, -0x1p63, 1},
+        {Long.MAX_VALUE, Double.POSITIVE_INFINITY, -1},
+        {Long.MAX_VALUE, Double.NEGATIVE_INFINITY, 1},
+        {Long.MAX_VALUE, Double.NaN, -1}
+    };
+  }
+
+  @Test(dataProvider = "longAndDoubleComparisons")
+  public void testLongAndDoubleComparisons(long longValue, double doubleValue, int comparison) {
+    // Cast both operands so neither is evaluated as a literal predicate.
+    String integral = "CAST('" + longValue + "' AS LONG)";
+    String floating = "CAST('" + doubleValue + "' AS DOUBLE)";
+    checkComparison(integral, floating, comparison);
+    checkComparison(floating, integral, -comparison);
+  }
+
+  private void checkComparison(String left, String right, int comparison) {
+    String expression = String.format("%s(%s, %s)", getFunctionName(), left, right);
+    ExpressionContext context = RequestContextUtils.getExpression(expression);
+    TransformFunction function = TransformFunctionFactory.get(context, _dataSourceMap);
+    int result = function.transformToIntValuesSV(_projectionBlock)[0];
+    assertEquals(result, getExpectedValue(comparison) ? 1 : 0, expression);
+  }
+
   @Test
   public void testBinaryOperatorTransformFunctionUUID() {
     String functionName = getFunctionName();

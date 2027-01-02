@@ -72,8 +72,7 @@ public class ObjectFunctions {
 
   /// Compares two numbers by value, so that numbers of different types (e.g. `Integer` and `Long`) can be equal. This
   /// is close to `BinaryOperatorTransformFunction`, which runs `isDistinctFrom` in the single-stage engine and in the
-  /// multi-stage leaf stage. It differs only in two edge cases: a `long` above 2^53 is compared exactly with a
-  /// floating point number, and NaN or infinity compared with a `BigDecimal` does not throw.
+  /// multi-stage leaf stage. Here, comparing NaN or infinity with a `BigDecimal` does not throw.
   ///   - Two integers are compared as `long`.
   ///   - Two floating point numbers are compared with [Double#compare], like [Double#equals]: a `float` is widened
   ///     (`1.1f` does not equal `1.1`), NaN equals NaN, and `-0.0` does not equal `0.0`.
