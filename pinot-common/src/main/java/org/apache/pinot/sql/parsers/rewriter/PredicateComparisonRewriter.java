@@ -104,6 +104,19 @@ public class PredicateComparisonRewriter implements QueryRewriter {
           Expression firstOperand = operands.get(0);
           Expression secondOperand = operands.get(1);
 
+          // Keep predicates in the filter plan. Evaluating a comparison as a scalar function loses
+          // multi-value matching and prevents the use of inverted indexes.
+          if (filterKind == FilterKind.EQUALS || filterKind == FilterKind.NOT_EQUALS) {
+            Expression literal = firstOperand.isSetLiteral() ? firstOperand : secondOperand;
+            Expression predicate = firstOperand.isSetLiteral() ? secondOperand : firstOperand;
+            if (literal.isSetLiteral() && literal.getLiteral().isSetBoolValue() && isFilterPredicate(predicate)) {
+              Expression rewritten = updatePredicate(predicate);
+              return literal.getLiteral().getBoolValue() == (filterKind == FilterKind.EQUALS)
+                  ? rewritten
+                  : RequestUtils.getFunctionExpression(FilterKind.NOT.name(), rewritten);
+            }
+          }
+
           // Handle predicate like '10 = a' -> 'a = 10'
           if (firstOperand.isSetLiteral()) {
             if (!secondOperand.isSetLiteral()) {
@@ -187,6 +200,25 @@ public class PredicateComparisonRewriter implements QueryRewriter {
     }
 
     return expression;
+  }
+
+  // Limit the rewrite to SQL operators. Functions such as REGEXP_LIKE can also be evaluated as scalars.
+  private static boolean isFilterPredicate(Expression expression) {
+    if (!expression.isSetFunctionCall()) {
+      return false;
+    }
+    Function function = expression.getFunctionCall();
+    FilterKind kind = EnumUtils.getEnum(FilterKind.class, function.getOperator());
+    List<Expression> operands = function.getOperands();
+    return kind != null && switch (kind) {
+      case AND, OR, NOT -> operands.stream().allMatch(PredicateComparisonRewriter::isFilterPredicate);
+      // A NULL literal is valid in an expression but not in a filter.
+      case EQUALS, NOT_EQUALS, GREATER_THAN, GREATER_THAN_OR_EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL ->
+          operands.stream().noneMatch(op -> op.isSetLiteral() && op.getLiteral().isSetNullValue());
+      case IN, NOT_IN, BETWEEN, LIKE -> operands.subList(1, operands.size()).stream()
+          .allMatch(op -> op.isSetLiteral() && !op.getLiteral().isSetNullValue());
+      default -> false;
+    };
   }
 
   /// Rewrite predicates to boolean expressions with EQUALS operator

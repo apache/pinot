@@ -44,6 +44,23 @@ public class InterSegmentAggregationMultiValueQueriesTest extends BaseMultiValue
   private static final double PERCENTILE_TDIGEST_DELTA = 0.05 * Integer.MAX_VALUE;
 
   @Test
+  public void testCountWithBooleanTestOfMultiValuePredicate() {
+    String query = "SELECT COUNT(*) FROM testTable WHERE ";
+    BrokerResponseNative direct = getBrokerResponse(query + "column7 = 225");
+    long matches = (long) direct.getResultTable().getRows().get(0)[0];
+    assertTrue(matches > 0);
+    for (String filter : List.of("(column7 = 225) = TRUE", "FALSE <> (column7 = 225)",
+        "(column7 = 225 AND column7 IN (225, 226)) = TRUE")) {
+      BrokerResponseNative response = getBrokerResponse(query + filter);
+      assertTrue(response.getExceptions().isEmpty(), filter + ": " + response.getExceptions());
+      assertEquals(response.getResultTable().getRows().get(0)[0], matches, filter);
+      assertEquals(response.getNumEntriesScannedInFilter(), direct.getNumEntriesScannedInFilter(), filter);
+    }
+    BrokerResponseNative negated = getBrokerResponse(query + "(column7 = 225) = FALSE");
+    assertEquals(negated.getResultTable().getRows().get(0)[0], direct.getTotalDocs() - matches);
+  }
+
+  @Test
   public void testCountMV() {
     String query = "SELECT COUNTMV(column6) FROM testTable";
 

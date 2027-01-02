@@ -18,6 +18,7 @@
  */
 package org.apache.pinot.sql.parsers.rewriter;
 
+import java.util.List;
 import org.apache.pinot.common.request.PinotQuery;
 import org.apache.pinot.sql.parsers.CalciteSqlParser;
 import org.apache.pinot.sql.parsers.SqlCompilationException;
@@ -47,6 +48,35 @@ public class PredicateComparisonRewriterTest {
     Assert.assertTrue(
         rewrittenQuery.getFilterExpression().getFunctionCall().getOperands().get(1).getLiteral().getBoolValue());
     assertTrue(rewrittenQuery.getFilterExpression().getFunctionCall().getOperands().get(1).getLiteral().getBoolValue());
+  }
+
+  @Test
+  public void testBooleanComparisonOfPredicates() {
+    String prefix = "SELECT * FROM mytable WHERE ";
+    String[][] cases = {
+        {"(col1 = 1) = TRUE", "col1 = 1"},
+        {"FALSE <> (1 = col1)", "col1 = 1"},
+        {"(col1 > 1) = FALSE", "NOT (col1 > 1)"},
+        {"TRUE <> (col1 IN (1, 2))", "NOT (col1 IN (1, 2))"},
+        {"((col1 = col2) = TRUE) = TRUE", "col1 = col2"},
+        {"(col1 = 1 AND col2 = 2) = TRUE", "col1 = 1 AND col2 = 2"}
+    };
+    for (String[] testCase : cases) {
+      PinotQuery actual = CalciteSqlParser.compileToPinotQueryWithoutRewrites(prefix + testCase[0]);
+      PinotQuery expected = CalciteSqlParser.compileToPinotQueryWithoutRewrites(prefix + testCase[1]);
+      assertEquals(_predicateComparisonRewriter.rewrite(actual).getFilterExpression(),
+          _predicateComparisonRewriter.rewrite(expected).getFilterExpression(), testCase[0]);
+    }
+  }
+
+  @Test
+  public void testBooleanComparisonKeepsScalarExpressions() {
+    for (String filter : List.of("(col1 = 1) = 1", "(col1 = NULL) = TRUE", "(col1 IN (1, NULL)) = TRUE",
+        "(col1 = 1 AND col2 = NULL) = TRUE", "REGEXP_LIKE(col1, 'abc') = FALSE")) {
+      PinotQuery query = CalciteSqlParser.compileToPinotQueryWithoutRewrites("SELECT * FROM mytable WHERE " + filter);
+      PinotQuery original = query.deepCopy();
+      assertEquals(_predicateComparisonRewriter.rewrite(query), original, filter);
+    }
   }
 
   @Test
